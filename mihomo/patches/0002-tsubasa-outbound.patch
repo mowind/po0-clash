@@ -1,0 +1,2071 @@
+diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
+new file mode 100644
+index 0000000..267a107
+--- /dev/null
++++ b/adapter/outbound/tsubasa.go
+@@ -0,0 +1,1062 @@
++package outbound
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	tsubasacrypto "github.com/AFK-in-RL/tsubasa/crypto"
++	"github.com/AFK-in-RL/tsubasa/relay"
++	"github.com/AFK-in-RL/tsubasa/streamconn"
++	"github.com/metacubex/mihomo/common/contextutils"
++	"github.com/metacubex/mihomo/common/pool"
++	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/dns"
++	"github.com/metacubex/mihomo/log"
++	"golang.org/x/sync/semaphore"
++)
++
++const (
++	tsubasaDefaultIP               = "10.9.0.2/24"
++	tsubasaDefaultMTU              = 1380
++	tsubasaDefaultMaxWire          = 1452
++	tsubasaDefaultKeepalive        = 15
++	tsubasaDefaultFECGen           = 16
++	tsubasaDefaultFECMin           = 1
++	tsubasaDefaultHandshakeTimeout = 15
++	tsubasaAutoUDPTimeout          = 8 * time.Second
++	tsubasaDatagramMaxFlows        = 256
++	tsubasaDatagramIdle            = 2 * time.Minute
++	tsubasaPacketQueueCap          = 512
++	tsubasaDatagramRecvCap         = 256
++)
++
++var tsubasaPSKCache = struct {
++	mu   sync.Mutex
++	keys map[string][]byte
++}{keys: make(map[string][]byte)}
++
++// Tsubasa derives a 64 MiB Argon2id key per password; serialize and memoize
++// across proxy instances so parsing or concurrent dials never multiply memory.
++func tsubasaPSKFor(password string) []byte {
++	tsubasaPSKCache.mu.Lock()
++	defer tsubasaPSKCache.mu.Unlock()
++	if key, ok := tsubasaPSKCache.keys[password]; ok {
++		return key
++	}
++	key := tsubasacrypto.DerivePSK(password)
++	tsubasaPSKCache.keys[password] = key
++	return key
++}
++
++type Tsubasa struct {
++	*Base
++	option     TsubasaOption
++	baseCfg    relay.Config
++	transport  string
++	keepalive  time.Duration
++	handshake  time.Duration
++	streamsTCP bool
++	streamsUDP bool
++	has6       bool
++
++	tunDevice ipStack
++	packetIO  *tsubasaPacketIO
++	resolver  resolver.Resolver
++
++	runCtx       context.Context
++	runCancel    context.CancelFunc
++	runLock      *semaphore.Weighted
++	running      atomic.Bool
++	runDevice    atomic.Bool
++	pumpDone     chan struct{}
++	closeOnce    sync.Once
++	closeErr     error
++	clientMu     sync.Mutex
++	client       relay.Transport
++	clientCancel context.CancelFunc
++}
++
++type TsubasaOption struct {
++	BasicOption
++	Name             string        `proxy:"name"`
++	Server           string        `proxy:"server"`
++	Port             int           `proxy:"port"`
++	Password         string        `proxy:"password"`
++	Transport        string        `proxy:"transport,omitempty"`
++	SNI              string        `proxy:"sni,omitempty"`
++	SkipCertVerify   bool          `proxy:"skip-cert-verify,omitempty"`
++	Obfs             any           `proxy:"obfs,omitempty"`
++	ObfsPrefix       string        `proxy:"obfs-prefix,omitempty"`
++	Ip               string        `proxy:"ip,omitempty"`
++	Ipv6             string        `proxy:"ipv6,omitempty"`
++	MTU              int           `proxy:"mtu,omitempty"`
++	MaxWire          int           `proxy:"max-wire,omitempty"`
++	Window           string        `proxy:"window,omitempty"`
++	Policy           string        `proxy:"policy,omitempty"`
++	Calibrate        *bool         `proxy:"calibrate,omitempty"`
++	PMTU             *bool         `proxy:"pmtu,omitempty"`
++	Keepalive        int           `proxy:"keepalive,omitempty"`
++	Reorder          *bool         `proxy:"reorder,omitempty"`
++	Paths            int           `proxy:"paths,omitempty"`
++	FEC              bool          `proxy:"fec,omitempty"`
++	FECGen           int           `proxy:"fec-gen,omitempty"`
++	FECMin           int           `proxy:"fec-min,omitempty"`
++	FECTarget        float64       `proxy:"fec-target,omitempty"`
++	FECHARQ          *bool         `proxy:"fec-harq,omitempty"`
++	CC               bool          `proxy:"cc,omitempty"`
++	CCCompete        bool          `proxy:"cc-compete,omitempty"`
++	StreamsTCP       *bool         `proxy:"streams-tcp,omitempty"`
++	StreamsUDP       bool          `proxy:"streams-udp,omitempty"`
++	UDP              *bool         `proxy:"udp,omitempty"`
++	HandshakeTimeout int           `proxy:"handshake-timeout,omitempty"`
++	IPStack          IPStackOption `proxy:"ip-stack,omitempty"`
++	RemoteDnsResolve bool          `proxy:"remote-dns-resolve,omitempty"`
++	Dns              []string      `proxy:"dns,omitempty"`
++}
++
++func (option TsubasaOption) Prefixes() ([]netip.Prefix, error) {
++	ipStr := strings.TrimSpace(option.Ip)
++	ipv6Str := strings.TrimSpace(option.Ipv6)
++	if ipStr == "" && ipv6Str == "" {
++		ipStr = tsubasaDefaultIP
++	}
++	localPrefixes := make([]netip.Prefix, 0, 2)
++	if ipStr != "" {
++		if !strings.Contains(ipStr, "/") {
++			ipStr += "/32"
++		}
++		prefix, err := netip.ParsePrefix(ipStr)
++		if err != nil {
++			return nil, fmt.Errorf("tsubasa ip address parse error: %w", err)
++		}
++		localPrefixes = append(localPrefixes, prefix)
++	}
++	if ipv6Str != "" {
++		if !strings.Contains(ipv6Str, "/") {
++			ipv6Str += "/128"
++		}
++		prefix, err := netip.ParsePrefix(ipv6Str)
++		if err != nil {
++			return nil, fmt.Errorf("tsubasa ipv6 address parse error: %w", err)
++		}
++		localPrefixes = append(localPrefixes, prefix)
++	}
++	return localPrefixes, nil
++}
++
++func boolOrDefault(v *bool, def bool) bool {
++	if v == nil {
++		return def
++	}
++	return *v
++}
++
++func parseTsubasaTransport(raw string) (string, error) {
++	tp := strings.ToLower(strings.TrimSpace(raw))
++	if tp == "" {
++		return "udp", nil
++	}
++	switch tp {
++	case "udp", "tcp", "auto", "faketcp", "faketcp-auto":
++		return tp, nil
++	default:
++		return "", fmt.Errorf("tsubasa: invalid transport %q", raw)
++	}
++}
++
++func relayTransportFor(tp string) string {
++	switch tp {
++	case "faketcp":
++		return "faketcp"
++	case "faketcp-auto":
++		return "auto"
++	default:
++		return "udp"
++	}
++}
++
++func parseTsubasaObfs(raw any, prefixRaw string) (bool, string, error) {
++	prefix := strings.ToLower(strings.TrimSpace(prefixRaw))
++	switch prefix {
++	case "", "none", "tls":
++	default:
++		return false, "", fmt.Errorf("tsubasa: invalid obfs-prefix %q", prefixRaw)
++	}
++	if raw == nil {
++		if prefix == "" {
++			prefix = "none"
++		}
++		return false, prefix, nil
++	}
++	switch v := raw.(type) {
++	case bool:
++		if prefix == "" {
++			prefix = "none"
++		}
++		return v, prefix, nil
++	case string:
++		switch strings.ToLower(strings.TrimSpace(v)) {
++		case "", "none", "false", "0":
++			if prefix == "" {
++				prefix = "none"
++			}
++			return false, prefix, nil
++		case "true", "1", "plain":
++			if prefix == "" {
++				prefix = "none"
++			}
++			return true, prefix, nil
++		case "tls":
++			if prefix == "none" {
++				return false, "", errors.New("tsubasa: obfs \"tls\" conflicts with obfs-prefix \"none\"")
++			}
++			return true, "tls", nil
++		default:
++			return false, "", fmt.Errorf("tsubasa: invalid obfs %q", v)
++		}
++	default:
++		return false, "", fmt.Errorf("tsubasa: obfs must be bool or string, got %T", raw)
++	}
++}
++
++func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
++	option.Server = strings.TrimSpace(option.Server)
++	if option.Server == "" {
++		return nil, errors.New("tsubasa: server is required")
++	}
++	if option.Port <= 0 || option.Port > 0xFFFF {
++		return nil, fmt.Errorf("tsubasa: invalid port %d", option.Port)
++	}
++	if option.Password == "" {
++		return nil, errors.New("tsubasa: password is required")
++	}
++	if option.Keepalive < 0 {
++		return nil, errors.New("tsubasa: keepalive must be non-negative")
++	}
++	if option.HandshakeTimeout < 0 {
++		return nil, errors.New("tsubasa: handshake-timeout must be non-negative")
++	}
++	tp, err := parseTsubasaTransport(option.Transport)
++	if err != nil {
++		return nil, err
++	}
++	obfsEnabled, obfsPrefix, err := parseTsubasaObfs(option.Obfs, option.ObfsPrefix)
++	if err != nil {
++		return nil, err
++	}
++	win, err := relay.ParseWindowIPTotal(option.Window)
++	if err != nil {
++		return nil, fmt.Errorf("tsubasa window: %w", err)
++	}
++	pol, err := relay.ParsePolicy(option.Policy)
++	if err != nil {
++		return nil, fmt.Errorf("tsubasa policy: %w", err)
++	}
++	mtu := option.MTU
++	if mtu == 0 {
++		mtu = tsubasaDefaultMTU
++	}
++	if mtu < 0 || mtu > 0xFFFF {
++		return nil, fmt.Errorf("tsubasa: invalid mtu %d", mtu)
++	}
++	maxWire := option.MaxWire
++	if maxWire == 0 {
++		maxWire = tsubasaDefaultMaxWire
++	}
++	paths := option.Paths
++	if paths == 0 {
++		paths = 1
++	}
++	fecGen := option.FECGen
++	if fecGen == 0 {
++		fecGen = tsubasaDefaultFECGen
++	}
++	fecMin := option.FECMin
++	if fecMin == 0 {
++		fecMin = tsubasaDefaultFECMin
++	}
++	keepaliveSec := option.Keepalive
++	if keepaliveSec == 0 {
++		keepaliveSec = tsubasaDefaultKeepalive
++	}
++	hsSec := option.HandshakeTimeout
++	if hsSec == 0 {
++		hsSec = tsubasaDefaultHandshakeTimeout
++	}
++
++	option.IPStack.normalize()
++	if err := option.IPStack.validate(); err != nil {
++		return nil, err
++	}
++	prefixes, err := option.Prefixes()
++	if err != nil {
++		return nil, err
++	}
++
++	baseCfg := relay.Config{
++		PSK:        make([]byte, tsubasacrypto.PSKSize),
++		Win:        win,
++		MaxWire:    maxWire,
++		Policy:     pol,
++		Calibrate:  boolOrDefault(option.Calibrate, true),
++		CC:         option.CC,
++		CCCompete:  option.CCCompete,
++		Measure:    option.CC,
++		Obfs:       obfsEnabled,
++		ObfsPrefix: obfsPrefix,
++		Reorder:    boolOrDefault(option.Reorder, true),
++		Paths:      paths,
++		Transport:  relayTransportFor(tp),
++		FEC: relay.FECConfig{
++			Enabled:        option.FEC,
++			MaxGen:         fecGen,
++			MinRedundancy:  fecMin,
++			ResidualTarget: option.FECTarget,
++			HARQ:           boolOrDefault(option.FECHARQ, true),
++		},
++	}
++	baseCfg.Calib.DiscoverMTU = boolOrDefault(option.PMTU, true)
++	if err := baseCfg.Validate(); err != nil {
++		return nil, err
++	}
++	baseCfg.PSK = nil
++
++	tunDevice, err := newIPStack(option.IPStack, prefixes, uint32(mtu))
++	if err != nil {
++		return nil, fmt.Errorf("tsubasa create device: %w", err)
++	}
++	var has6 bool
++	for _, pfx := range prefixes {
++		if !pfx.Addr().Unmap().Is4() {
++			has6 = true
++			break
++		}
++	}
++
++	outbound := &Tsubasa{
++		Base: NewBase(BaseOption{
++			Name:         option.Name,
++			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
++			Type:         C.Tsubasa,
++			ProviderName: option.ProviderName,
++			UDP:          boolOrDefault(option.UDP, true),
++			Interface:    option.Interface,
++			RoutingMark:  option.RoutingMark,
++			Prefer:       option.IPVersion,
++		}),
++		option:     option,
++		baseCfg:    baseCfg,
++		transport:  tp,
++		keepalive:  time.Duration(keepaliveSec) * time.Second,
++		handshake:  time.Duration(hsSec) * time.Second,
++		streamsTCP: boolOrDefault(option.StreamsTCP, true),
++		streamsUDP: option.StreamsUDP,
++		has6:       has6,
++		tunDevice:  tunDevice,
++		packetIO:   newTsubasaPacketIO(tunDevice),
++		runLock:    semaphore.NewWeighted(1),
++	}
++	outbound.dialer = option.NewDialer(outbound.DialOptions())
++	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
++
++	if option.RemoteDnsResolve && len(option.Dns) > 0 {
++		nss, err := dns.ParseNameServer(option.Dns)
++		if err != nil {
++			_ = tunDevice.Close()
++			return nil, err
++		}
++		for i := range nss {
++			nss[i].ProxyAdapter = outbound
++		}
++		outbound.resolver = dns.NewResolver(dns.Config{
++			Main: nss,
++			IPv6: has6,
++		})
++	}
++
++	return outbound, nil
++}
++
++func (t *Tsubasa) run(ctx context.Context) error {
++	if t.running.Load() {
++		return nil
++	}
++	runCtx, cancel := context.WithCancel(ctx)
++	stop := contextutils.AfterFunc(t.runCtx, cancel)
++	defer func() {
++		stop()
++		cancel()
++	}()
++
++	if err := t.runLock.Acquire(runCtx, 1); err != nil {
++		return err
++	}
++	releaseRunLock := true
++	defer func() {
++		if releaseRunLock {
++			t.runLock.Release(1)
++		}
++	}()
++
++	if t.running.Load() {
++		return nil
++	}
++	if t.runCtx.Err() != nil {
++		return t.runCtx.Err()
++	}
++
++	releaseRunLock = false
++	resultCh := make(chan error, 1)
++	go func() {
++		defer t.runLock.Release(1)
++		hsCtx, hsCancel := context.WithTimeout(t.runCtx, t.handshake)
++		defer hsCancel()
++		resultCh <- t.startLocked(hsCtx)
++	}()
++
++	select {
++	case err := <-resultCh:
++		return err
++	case <-runCtx.Done():
++		return runCtx.Err()
++	}
++}
++
++func (t *Tsubasa) startLocked(waitCtx context.Context) error {
++	if !t.runDevice.Load() {
++		if err := t.tunDevice.Start(); err != nil {
++			return err
++		}
++		t.runDevice.Store(true)
++		t.pumpDone = make(chan struct{})
++		go t.pumpStack(t.pumpDone)
++	}
++
++	cfg := t.baseCfg
++	cfg.PSK = tsubasaPSKFor(t.option.Password)
++
++	var (
++		client       relay.Transport
++		clientCancel context.CancelFunc
++		err          error
++	)
++	switch t.transport {
++	case "tcp":
++		client, clientCancel, err = t.startStream(waitCtx, cfg)
++	case "auto":
++		client, clientCancel, err = t.startAuto(waitCtx, cfg)
++	default:
++		client, clientCancel, err = t.startPacket(waitCtx, cfg)
++	}
++	if err != nil {
++		return err
++	}
++
++	t.clientMu.Lock()
++	if t.runCtx.Err() != nil {
++		t.clientMu.Unlock()
++		stopTsubasaClient(client, clientCancel)
++		return t.runCtx.Err()
++	}
++	t.client = client
++	t.clientCancel = clientCancel
++	t.running.Store(true)
++	t.clientMu.Unlock()
++	return nil
++}
++
++func (t *Tsubasa) startPacket(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, error) {
++	ip, err := resolveIPWithResolver(waitCtx, t.option.Server, t.prefer, resolver.ProxyServerHostResolver)
++	if err != nil {
++		return nil, nil, fmt.Errorf("tsubasa resolve %s: %w", t.option.Server, err)
++	}
++	ip = ip.Unmap()
++	udpAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(t.option.Port)))
++	if t.option.DialerProxy == "" {
++		cfg.Control = dialer.NewSocketControl(ip, t.DialOptions()...)
++	}
++	cli := relay.NewPacketClient(t.packetIO, []*net.UDPAddr{udpAddr}, cfg, t.keepalive)
++	return t.launchClient(waitCtx, cli)
++}
++
++func (t *Tsubasa) startStream(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, error) {
++	cfg.Transport = "udp"
++	cli := relay.NewStreamPacketClient(t.packetIO, t.streamDialer(), cfg)
++	return t.launchClient(waitCtx, cli)
++}
++
++func (t *Tsubasa) startAuto(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, error) {
++	udpWaitCtx, udpWaitCancel := context.WithTimeout(waitCtx, tsubasaAutoUDPTimeout)
++	cli, cancel, err := t.startPacket(udpWaitCtx, cfg)
++	udpWaitCancel()
++	if err == nil {
++		return cli, cancel, nil
++	}
++	if waitCtx.Err() != nil {
++		return nil, nil, waitCtx.Err()
++	}
++	log.Warnln("[Tsubasa](%s) UDP startup failed (%v), falling back to TCP", t.name, err)
++	return t.startStream(waitCtx, cfg)
++}
++
++func (t *Tsubasa) launchClient(waitCtx context.Context, cli relay.Transport) (relay.Transport, context.CancelFunc, error) {
++	// relay.Client/StreamClient govern their background workers with the ctx passed
++	// to Start, so derive from t.runCtx rather than the bounded handshake waitCtx.
++	clientCtx, clientCancel := context.WithCancel(t.runCtx)
++	errc := make(chan error, 1)
++	go func() {
++		errc <- cli.Start(clientCtx)
++	}()
++	select {
++	case err := <-errc:
++		if err != nil {
++			clientCancel()
++			if w, ok := cli.(interface{ Wait() }); ok {
++				w.Wait()
++			}
++			return nil, nil, err
++		}
++		return cli, clientCancel, nil
++	case <-waitCtx.Done():
++		clientCancel()
++		<-errc
++		if w, ok := cli.(interface{ Wait() }); ok {
++			w.Wait()
++		}
++		return nil, nil, waitCtx.Err()
++	}
++}
++
++func (t *Tsubasa) streamDialer() func(context.Context) (net.Conn, error) {
++	var tlsConf *tls.Config
++	if t.option.SNI != "" {
++		tlsConf = streamconn.ClientTLSConfig(t.option.SNI, t.option.SkipCertVerify)
++	}
++	return func(ctx context.Context) (net.Conn, error) {
++		c, err := t.dialer.DialContext(ctx, "tcp", t.addr)
++		if err != nil {
++			return nil, err
++		}
++		if tlsConf == nil {
++			return c, nil
++		}
++		tc := tls.Client(c, tlsConf)
++		if err := tc.HandshakeContext(ctx); err != nil {
++			_ = c.Close()
++			return nil, err
++		}
++		return tc, nil
++	}
++}
++
++func (t *Tsubasa) pumpStack(done chan struct{}) {
++	defer close(done)
++	buf := pool.Get(pool.UDPBufferSize)
++	defer pool.Put(buf)
++	bufs := [][]byte{buf}
++	sizes := []int{0}
++	for t.runCtx.Err() == nil {
++		n, err := t.tunDevice.Read(bufs, sizes, 0)
++		if err != nil {
++			if t.runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, os.ErrClosed) {
++				log.Debugln("[Tsubasa](%s) stack read ended: %v", t.name, err)
++			}
++			return
++		}
++		if n > 0 && sizes[0] > 0 {
++			t.packetIO.enqueue(buf[:sizes[0]])
++		}
++	}
++}
++
++func stopTsubasaClient(client relay.Transport, cancel context.CancelFunc) {
++	if cancel != nil {
++		cancel()
++	}
++	if w, ok := client.(interface{ Wait() }); ok {
++		w.Wait()
++	}
++}
++
++func (t *Tsubasa) Close() error {
++	t.closeOnce.Do(func() {
++		t.runCancel()
++		t.packetIO.close()
++		_ = t.runLock.Acquire(context.Background(), 1)
++
++		t.clientMu.Lock()
++		client := t.client
++		cancel := t.clientCancel
++		t.client = nil
++		t.clientCancel = nil
++		t.running.Store(false)
++		t.clientMu.Unlock()
++		pumpDone := t.pumpDone
++		t.runLock.Release(1)
++
++		stopTsubasaClient(client, cancel)
++		t.closeErr = t.tunDevice.Close()
++		if pumpDone != nil {
++			<-pumpDone
++		}
++	})
++	return t.closeErr
++}
++
++type tsubasaStreamOpener interface {
++	StreamsAvailable() bool
++	OpenStream(addr string) (net.Conn, error)
++}
++
++type tsubasaDatagramOpener interface {
++	DatagramsAvailable() bool
++	OpenUDP(addr string) (relay.DatagramFlow, error)
++}
++
++func (t *Tsubasa) activeClient() relay.Transport {
++	t.clientMu.Lock()
++	defer t.clientMu.Unlock()
++	return t.client
++}
++
++func (t *Tsubasa) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
++	if err = t.run(ctx); err != nil {
++		return nil, err
++	}
++	if t.streamsTCP {
++		if so, ok := t.activeClient().(tsubasaStreamOpener); ok && so.StreamsAvailable() {
++			conn, serr := so.OpenStream(metadata.RemoteAddress())
++			if serr == nil {
++				return NewConn(conn, t), nil
++			}
++			if !errors.Is(serr, relay.ErrNoStreams) {
++				return nil, serr
++			}
++		}
++	}
++	var conn net.Conn
++	if !metadata.Resolved() || t.resolver != nil {
++		r := resolver.DefaultResolver
++		if t.resolver != nil {
++			r = t.resolver
++		}
++		options := t.DialOptions()
++		options = append(options, dialer.WithResolver(r))
++		options = append(options, dialer.WithNetDialer(ipStackNetDialer{stack: t.tunDevice}))
++		if !t.has6 {
++			options = append(options, dialer.WithOnlySingleStack(true))
++		}
++		conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", metadata.RemoteAddress())
++	} else {
++		conn, err = t.tunDevice.DialTCP(ctx, "tcp", netip.AddrPort{}, metadata.AddrPort())
++	}
++	if err != nil {
++		return nil, err
++	}
++	if conn == nil {
++		return nil, errors.New("conn is nil")
++	}
++	return NewConn(conn, t), nil
++}
++
++func (t *Tsubasa) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
++	if err = t.run(ctx); err != nil {
++		return nil, err
++	}
++	if err = t.ResolveUDP(ctx, metadata); err != nil {
++		return nil, err
++	}
++	if t.streamsUDP {
++		if do, ok := t.activeClient().(tsubasaDatagramOpener); ok && do.DatagramsAvailable() {
++			return NewPacketConn(newTsubasaDatagramPacketConn(t.runCtx, do), t), nil
++		}
++	}
++	pc, err := t.tunDevice.ListenUDP(ctx, "udp", netip.AddrPort{})
++	if err != nil {
++		return nil, err
++	}
++	if pc == nil {
++		return nil, errors.New("packetConn is nil")
++	}
++	return NewPacketConn(pc, t), nil
++}
++
++func (t *Tsubasa) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
++	if (!metadata.Resolved() || t.resolver != nil) && metadata.Host != "" {
++		r := resolver.DefaultResolver
++		if t.resolver != nil {
++			r = t.resolver
++		}
++		prefer := t.prefer
++		if !t.has6 {
++			prefer = C.IPv4Only
++		}
++		ip, err := resolveIPWithResolver(ctx, metadata.Host, prefer, r)
++		if err != nil {
++			return fmt.Errorf("can't resolve ip: %w", err)
++		}
++		metadata.DstIP = ip
++	}
++	return nil
++}
++
++func (t *Tsubasa) ProxyInfo() C.ProxyInfo {
++	info := t.Base.ProxyInfo()
++	info.DialerProxy = t.option.DialerProxy
++	return info
++}
++
++func (t *Tsubasa) IsL3Protocol(*C.Metadata) bool {
++	return true
++}
++
++type tsubasaPacketIO struct {
++	tun       ipStack
++	q         chan []byte
++	done      chan struct{}
++	closeOnce sync.Once
++}
++
++func newTsubasaPacketIO(tun ipStack) *tsubasaPacketIO {
++	return &tsubasaPacketIO{
++		tun:  tun,
++		q:    make(chan []byte, tsubasaPacketQueueCap),
++		done: make(chan struct{}),
++	}
++}
++
++func (p *tsubasaPacketIO) enqueue(pkt []byte) {
++	copied := append([]byte(nil), pkt...)
++	select {
++	case p.q <- copied:
++	case <-p.done:
++	default:
++	}
++}
++
++func (p *tsubasaPacketIO) ReadPacket() ([]byte, error) {
++	timer := time.NewTimer(200 * time.Millisecond)
++	defer timer.Stop()
++	select {
++	case pkt := <-p.q:
++		return pkt, nil
++	case <-p.done:
++		return nil, relay.ErrNoPacket
++	case <-timer.C:
++		return nil, relay.ErrNoPacket
++	}
++}
++
++func (p *tsubasaPacketIO) WritePacket(pkt []byte) error {
++	select {
++	case <-p.done:
++		return nil
++	default:
++	}
++	_, _ = p.tun.Write([][]byte{pkt}, 0)
++	return nil
++}
++
++func (p *tsubasaPacketIO) close() {
++	p.closeOnce.Do(func() {
++		close(p.done)
++	})
++}
++
++func (p *tsubasaPacketIO) Close() error {
++	p.close()
++	return nil
++}
++
++type tsubasaDGItem struct {
++	data []byte
++	addr net.Addr
++}
++
++type tsubasaDGFlow struct {
++	dst    string
++	addr   net.Addr
++	flow   relay.DatagramFlow
++	lastRX atomic.Int64
++	lastTX atomic.Int64
++}
++
++type tsubasaDatagramPacketConn struct {
++	opener     tsubasaDatagramOpener
++	ctx        context.Context
++	cancel     context.CancelFunc
++	recvCh     chan tsubasaDGItem
++	closed     chan struct{}
++	closeOnce  sync.Once
++	mu         sync.Mutex
++	flows      map[string]*tsubasaDGFlow
++	deadline   time.Time
++	deadlineCh chan struct{}
++	wg         sync.WaitGroup
++}
++
++func newTsubasaDatagramPacketConn(parent context.Context, opener tsubasaDatagramOpener) *tsubasaDatagramPacketConn {
++	ctx, cancel := context.WithCancel(parent)
++	pc := &tsubasaDatagramPacketConn{
++		opener:     opener,
++		ctx:        ctx,
++		cancel:     cancel,
++		recvCh:     make(chan tsubasaDGItem, tsubasaDatagramRecvCap),
++		closed:     make(chan struct{}),
++		flows:      make(map[string]*tsubasaDGFlow),
++		deadlineCh: make(chan struct{}),
++	}
++	pc.wg.Add(1)
++	go pc.sweepLoop()
++	return pc
++}
++
++func normalizeDGTarget(addr net.Addr) (string, net.Addr) {
++	if ua, ok := addr.(*net.UDPAddr); ok {
++		if ip, ok := netip.AddrFromSlice(ua.IP); ok {
++			ap := netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port))
++			return ap.String(), net.UDPAddrFromAddrPort(ap)
++		}
++	}
++	dst := addr.String()
++	if ap, err := netip.ParseAddrPort(dst); err == nil {
++		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
++		return ap.String(), net.UDPAddrFromAddrPort(ap)
++	}
++	return dst, addr
++}
++
++func (c *tsubasaDatagramPacketConn) getOrOpenFlow(addr net.Addr) (*tsubasaDGFlow, error) {
++	dst, normAddr := normalizeDGTarget(addr)
++	c.mu.Lock()
++	if f := c.flows[dst]; f != nil {
++		c.mu.Unlock()
++		return f, nil
++	}
++	if len(c.flows) >= tsubasaDatagramMaxFlows {
++		c.mu.Unlock()
++		return nil, errors.New("tsubasa: datagram flow limit reached")
++	}
++	c.mu.Unlock()
++
++	flow, err := c.opener.OpenUDP(dst)
++	if err != nil {
++		return nil, err
++	}
++
++	c.mu.Lock()
++	select {
++	case <-c.closed:
++		c.mu.Unlock()
++		_ = flow.Close()
++		return nil, net.ErrClosed
++	default:
++	}
++	if existing := c.flows[dst]; existing != nil {
++		c.mu.Unlock()
++		_ = flow.Close()
++		return existing, nil
++	}
++	now := time.Now().UnixNano()
++	entry := &tsubasaDGFlow{dst: dst, addr: normAddr, flow: flow}
++	entry.lastRX.Store(now)
++	entry.lastTX.Store(now)
++	c.flows[dst] = entry
++	c.wg.Add(1)
++	c.mu.Unlock()
++
++	go c.readFlow(entry)
++	return entry, nil
++}
++
++func (c *tsubasaDatagramPacketConn) readFlow(entry *tsubasaDGFlow) {
++	defer c.wg.Done()
++	defer func() {
++		_ = entry.flow.Close()
++		c.mu.Lock()
++		if c.flows[entry.dst] == entry {
++			delete(c.flows, entry.dst)
++		}
++		c.mu.Unlock()
++	}()
++	for {
++		select {
++		case <-c.closed:
++			return
++		case <-c.ctx.Done():
++			return
++		default:
++		}
++		_ = entry.flow.SetReadDeadline(time.Now().Add(10 * time.Second))
++		data, err := entry.flow.ReadDatagram()
++		if err != nil {
++			if errors.Is(err, os.ErrDeadlineExceeded) {
++				continue
++			}
++			return
++		}
++		entry.lastRX.Store(time.Now().UnixNano())
++		copied := append([]byte(nil), data...)
++		select {
++		case c.recvCh <- tsubasaDGItem{data: copied, addr: entry.addr}:
++		case <-c.closed:
++			return
++		case <-c.ctx.Done():
++			return
++		}
++	}
++}
++
++func (c *tsubasaDatagramPacketConn) sweepLoop() {
++	defer c.wg.Done()
++	ticker := time.NewTicker(30 * time.Second)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-c.closed:
++			return
++		case <-c.ctx.Done():
++			_ = c.Close()
++			return
++		case now := <-ticker.C:
++			cutoff := now.Add(-tsubasaDatagramIdle).UnixNano()
++			var stale []*tsubasaDGFlow
++			c.mu.Lock()
++			for dst, f := range c.flows {
++				if f.lastRX.Load() < cutoff && f.lastTX.Load() < cutoff {
++					delete(c.flows, dst)
++					stale = append(stale, f)
++				}
++			}
++			c.mu.Unlock()
++			for _, f := range stale {
++				_ = f.flow.Close()
++			}
++		}
++	}
++}
++
++func (c *tsubasaDatagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	for {
++		c.mu.Lock()
++		deadline := c.deadline
++		deadlineCh := c.deadlineCh
++		c.mu.Unlock()
++
++		var timeout <-chan time.Time
++		var timer *time.Timer
++		if !deadline.IsZero() {
++			wait := time.Until(deadline)
++			if wait <= 0 {
++				select {
++				case item := <-c.recvCh:
++					n := copy(p, item.data)
++					return n, item.addr, nil
++				default:
++					return 0, nil, os.ErrDeadlineExceeded
++				}
++			}
++			timer = time.NewTimer(wait)
++			timeout = timer.C
++		}
++
++		select {
++		case item := <-c.recvCh:
++			if timer != nil {
++				timer.Stop()
++			}
++			n := copy(p, item.data)
++			return n, item.addr, nil
++		case <-c.closed:
++			if timer != nil {
++				timer.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		case <-c.ctx.Done():
++			if timer != nil {
++				timer.Stop()
++			}
++			return 0, nil, net.ErrClosed
++		case <-deadlineCh:
++			if timer != nil {
++				timer.Stop()
++			}
++		case <-timeout:
++			return 0, nil, os.ErrDeadlineExceeded
++		}
++	}
++}
++
++func (c *tsubasaDatagramPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	select {
++	case <-c.closed:
++		return 0, net.ErrClosed
++	case <-c.ctx.Done():
++		return 0, net.ErrClosed
++	default:
++	}
++	entry, err := c.getOrOpenFlow(addr)
++	if err != nil {
++		return 0, err
++	}
++	entry.lastTX.Store(time.Now().UnixNano())
++	if err := entry.flow.SendDatagram(p); err != nil {
++		if errors.Is(err, relay.ErrDatagramTooLarge) {
++			return len(p), nil
++		}
++		return 0, err
++	}
++	return len(p), nil
++}
++
++func (c *tsubasaDatagramPacketConn) Close() error {
++	c.closeOnce.Do(func() {
++		close(c.closed)
++		c.cancel()
++		c.mu.Lock()
++		flows := make([]*tsubasaDGFlow, 0, len(c.flows))
++		for _, f := range c.flows {
++			flows = append(flows, f)
++		}
++		clear(c.flows)
++		c.mu.Unlock()
++		for _, f := range flows {
++			_ = f.flow.Close()
++		}
++	})
++	c.wg.Wait()
++	return nil
++}
++
++func (c *tsubasaDatagramPacketConn) LocalAddr() net.Addr {
++	return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
++}
++
++func (c *tsubasaDatagramPacketConn) SetDeadline(t time.Time) error {
++	return c.SetReadDeadline(t)
++}
++
++func (c *tsubasaDatagramPacketConn) SetReadDeadline(t time.Time) error {
++	c.mu.Lock()
++	c.deadline = t
++	close(c.deadlineCh)
++	c.deadlineCh = make(chan struct{})
++	c.mu.Unlock()
++	return nil
++}
++
++func (c *tsubasaDatagramPacketConn) SetWriteDeadline(time.Time) error {
++	return nil
++}
+diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
+new file mode 100644
+index 0000000..349b7be
+--- /dev/null
++++ b/adapter/outbound/tsubasa_test.go
+@@ -0,0 +1,525 @@
++package outbound
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"io"
++	"math/big"
++	"net"
++	"net/netip"
++	"os"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/AFK-in-RL/tsubasa/link"
++	"github.com/AFK-in-RL/tsubasa/relay"
++	"github.com/AFK-in-RL/tsubasa/sizing"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func boolPtr(v bool) *bool { return &v }
++
++func TestTsubasaValidation(t *testing.T) {
++	base := func() TsubasaOption {
++		return TsubasaOption{
++			Name:     "ts",
++			Server:   "127.0.0.1",
++			Port:     15300,
++			Password: "secret",
++		}
++	}
++
++	cases := []struct {
++		name    string
++		mutate  func(*TsubasaOption)
++		wantErr bool
++	}{
++		{name: "minimal", mutate: func(o *TsubasaOption) {}},
++		{name: "missing server", mutate: func(o *TsubasaOption) { o.Server = "" }, wantErr: true},
++		{name: "bad port", mutate: func(o *TsubasaOption) { o.Port = 0 }, wantErr: true},
++		{name: "missing password", mutate: func(o *TsubasaOption) { o.Password = "" }, wantErr: true},
++		{name: "bad transport", mutate: func(o *TsubasaOption) { o.Transport = "quic" }, wantErr: true},
++		{name: "bad obfs string", mutate: func(o *TsubasaOption) { o.Obfs = "xor" }, wantErr: true},
++		{name: "conflicting obfs tls and none", mutate: func(o *TsubasaOption) { o.Obfs = "tls"; o.ObfsPrefix = "none" }, wantErr: true},
++		{name: "obfs bool true", mutate: func(o *TsubasaOption) { o.Obfs = true; o.ObfsPrefix = "tls" }},
++		{name: "obfs string tls", mutate: func(o *TsubasaOption) { o.Obfs = "tls" }},
++		{name: "obfs string plain", mutate: func(o *TsubasaOption) { o.Obfs = "plain" }},
++		{name: "negative keepalive", mutate: func(o *TsubasaOption) { o.Keepalive = -1 }, wantErr: true},
++		{name: "negative handshake timeout", mutate: func(o *TsubasaOption) { o.HandshakeTimeout = -1 }, wantErr: true},
++		{name: "bad paths on tcp", mutate: func(o *TsubasaOption) { o.Transport = "faketcp"; o.Paths = 2 }, wantErr: true},
++		{name: "bad window", mutate: func(o *TsubasaOption) { o.Window = "500-200" }, wantErr: true},
++		{name: "bad policy", mutate: func(o *TsubasaOption) { o.Policy = "unknown" }, wantErr: true},
++		{name: "bad ip", mutate: func(o *TsubasaOption) { o.Ip = "not-an-ip" }, wantErr: true},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			opt := base()
++			tc.mutate(&opt)
++			out, err := NewTsubasa(opt)
++			if tc.wantErr {
++				if err == nil {
++					_ = out.Close()
++					t.Fatalf("expected error, got nil")
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("unexpected error: %v", err)
++			}
++			defer out.Close()
++			if out.Type() != C.Tsubasa || out.Type().String() != "Tsubasa" {
++				t.Fatalf("unexpected type: %v", out.Type())
++			}
++			if !out.IsL3Protocol(&C.Metadata{}) {
++				t.Fatal("expected IsL3Protocol to be true")
++			}
++		})
++	}
++}
++
++func startEchoIPStack(t *testing.T, ctx context.Context, serverIP string, tcpPort, udpPort uint16) *net.UDPAddr {
++	t.Helper()
++	stack, err := newIPStack(IPStackOption{Mode: ipStackAuto}, []netip.Prefix{netip.MustParsePrefix(serverIP + "/24")}, 1380)
++	if err != nil {
++		t.Fatalf("newIPStack: %v", err)
++	}
++	if err := stack.Start(); err != nil {
++		_ = stack.Close()
++		t.Fatalf("stack.Start: %v", err)
++	}
++	t.Cleanup(func() { _ = stack.Close() })
++
++	tcpLn, err := stack.ListenTCP(ctx, "tcp4", netip.AddrPortFrom(netip.MustParseAddr(serverIP), tcpPort))
++	if err != nil {
++		t.Fatalf("ListenTCP: %v", err)
++	}
++	t.Cleanup(func() { _ = tcpLn.Close() })
++	go func() {
++		for {
++			c, err := tcpLn.Accept()
++			if err != nil {
++				return
++			}
++			go func(conn net.Conn) {
++				defer conn.Close()
++				_, _ = io.Copy(conn, conn)
++			}(c)
++		}
++	}()
++
++	udpLn, err := stack.ListenUDP(ctx, "udp4", netip.AddrPortFrom(netip.MustParseAddr(serverIP), udpPort))
++	if err != nil {
++		t.Fatalf("ListenUDP: %v", err)
++	}
++	t.Cleanup(func() { _ = udpLn.Close() })
++	go func() {
++		buf := make([]byte, 4096)
++		for {
++			n, addr, err := udpLn.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			_, _ = udpLn.WriteTo(buf[:n], addr)
++		}
++	}()
++
++	upstream, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++	if err != nil {
++		t.Fatalf("ListenUDP upstream: %v", err)
++	}
++	t.Cleanup(func() { _ = upstream.Close() })
++
++	var clientMu sync.Mutex
++	var relayPeer *net.UDPAddr
++
++	go func() {
++		buf := make([]byte, 65535)
++		for {
++			n, from, err := upstream.ReadFromUDP(buf)
++			if err != nil {
++				return
++			}
++			clientMu.Lock()
++			relayPeer = from
++			clientMu.Unlock()
++			_, _ = stack.Write([][]byte{append([]byte(nil), buf[:n]...)}, 0)
++		}
++	}()
++
++	go func() {
++		buf := make([]byte, 65535)
++		bufs := [][]byte{buf}
++		sizes := []int{0}
++		for ctx.Err() == nil {
++			n, err := stack.Read(bufs, sizes, 0)
++			if err != nil {
++				return
++			}
++			if n <= 0 || sizes[0] <= 0 {
++				continue
++			}
++			clientMu.Lock()
++			peer := relayPeer
++			clientMu.Unlock()
++			if peer != nil {
++				_, _ = upstream.WriteToUDP(buf[:sizes[0]], peer)
++			}
++		}
++	}()
++
++	return upstream.LocalAddr().(*net.UDPAddr)
++}
++
++func TestTsubasaLoopbackUDPTunnel(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7777, 7778)
++	pw := "tsubasa-loopback-test-password"
++	srvCfg := relay.Config{
++		PSK:        tsubasaPSKFor(pw),
++		MaxWire:    1452,
++		Policy:     sizing.Auto,
++		Obfs:       true,
++		ObfsPrefix: "tls",
++		FEC:        relay.FECConfig{Enabled: true, MaxGen: 16, MinRedundancy: 1, HARQ: true},
++	}
++	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++	if err != nil {
++		t.Fatalf("ListenUDP server: %v", err)
++	}
++	defer srvConn.Close()
++	srv := relay.NewServer(srvConn, upstreamAddr, srvCfg)
++	go func() { _ = srv.Run(ctx) }()
++
++	out, err := NewTsubasa(TsubasaOption{
++		Name:      "udp-loopback",
++		Server:    "127.0.0.1",
++		Port:      srvConn.LocalAddr().(*net.UDPAddr).Port,
++		Password:  pw,
++		Obfs:      "tls",
++		FEC:       true,
++		Calibrate: boolPtr(false),
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer out.Close()
++
++	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
++	defer dialCancel()
++
++	cConn, err := out.DialContext(dialCtx, &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("10.9.0.1"),
++		DstPort: 7777,
++	})
++	if err != nil {
++		t.Fatalf("DialContext: %v", err)
++	}
++	defer cConn.Close()
++
++	msg := []byte("hello tsubasa tcp")
++	if _, err := cConn.Write(msg); err != nil {
++		t.Fatalf("tcp Write: %v", err)
++	}
++	got := make([]byte, len(msg))
++	if _, err := io.ReadFull(cConn, got); err != nil {
++		t.Fatalf("tcp ReadFull: %v", err)
++	}
++	if !bytes.Equal(got, msg) {
++		t.Fatalf("tcp echo mismatch: got %q want %q", got, msg)
++	}
++
++	pc, err := out.ListenPacketContext(dialCtx, &C.Metadata{
++		NetWork: C.UDP,
++		DstIP:   netip.MustParseAddr("10.9.0.1"),
++		DstPort: 7778,
++	})
++	if err != nil {
++		t.Fatalf("ListenPacketContext: %v", err)
++	}
++	defer pc.Close()
++
++	udpMsg := []byte("hello tsubasa udp")
++	dstAddr := &net.UDPAddr{IP: net.IPv4(10, 9, 0, 1), Port: 7778}
++	if _, err := pc.WriteTo(udpMsg, dstAddr); err != nil {
++		t.Fatalf("udp WriteTo: %v", err)
++	}
++	_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	buf := make([]byte, 128)
++	n, _, err := pc.ReadFrom(buf)
++	if err != nil {
++		t.Fatalf("udp ReadFrom: %v", err)
++	}
++	if !bytes.Equal(buf[:n], udpMsg) {
++		t.Fatalf("udp echo mismatch: got %q want %q", buf[:n], udpMsg)
++	}
++}
++
++func testSelfSignedTLSConfig(t *testing.T, dnsName string) *tls.Config {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatalf("GenerateKey: %v", err)
++	}
++	tpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		DNSNames:     []string{dnsName},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatalf("CreateCertificate: %v", err)
++	}
++	return &tls.Config{
++		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
++		MinVersion:   tls.VersionTLS12,
++	}
++}
++
++func TestTsubasaLoopbackTCPAndAutoFallback(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7780, 7781)
++	pw := "tsubasa-tcp-test-password"
++	tlsCfg := testSelfSignedTLSConfig(t, "tsubasa.test")
++	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("Listen tcp: %v", err)
++	}
++	tlsLn := tls.NewListener(rawLn, tlsCfg)
++	defer tlsLn.Close()
++
++	srv := relay.NewStreamServer(tlsLn, upstreamAddr, relay.Config{
++		PSK:     tsubasaPSKFor(pw),
++		MaxWire: 1452,
++		Policy:  sizing.Auto,
++	})
++	go func() { _ = srv.Run(ctx) }()
++
++	port := rawLn.Addr().(*net.TCPAddr).Port
++	for _, transport := range []string{"tcp", "auto"} {
++		t.Run(transport, func(t *testing.T) {
++			out, err := NewTsubasa(TsubasaOption{
++				Name:             "tcp-" + transport,
++				Server:           "127.0.0.1",
++				Port:             port,
++				Password:         pw,
++				Transport:        transport,
++				SNI:              "tsubasa.test",
++				SkipCertVerify:   true,
++				HandshakeTimeout: 12,
++			})
++			if err != nil {
++				t.Fatalf("NewTsubasa: %v", err)
++			}
++			defer out.Close()
++
++			dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
++			defer dialCancel()
++			cConn, err := out.DialContext(dialCtx, &C.Metadata{
++				NetWork: C.TCP,
++				DstIP:   netip.MustParseAddr("10.9.0.1"),
++				DstPort: 7780,
++			})
++			if err != nil {
++				t.Fatalf("DialContext(%s): %v", transport, err)
++			}
++			defer cConn.Close()
++
++			msg := []byte("hello stream " + transport)
++			if _, err := cConn.Write(msg); err != nil {
++				t.Fatalf("Write: %v", err)
++			}
++			got := make([]byte, len(msg))
++			if _, err := io.ReadFull(cConn, got); err != nil {
++				t.Fatalf("ReadFull: %v", err)
++			}
++			if !bytes.Equal(got, msg) {
++				t.Fatalf("echo mismatch: got %q want %q", got, msg)
++			}
++		})
++	}
++}
++
++type fakeStreamClient struct {
++	streamsOK  bool
++	openErr    error
++	openConn   net.Conn
++	openCalled bool
++
++	dgOK     bool
++	flow     *fakeDGFlow
++	lastAddr string
++}
++
++func (f *fakeStreamClient) Start(context.Context) error  { return nil }
++func (f *fakeStreamClient) Stats() relay.Stats           { return relay.Stats{} }
++func (f *fakeStreamClient) Hops() []link.HopStatus       { return nil }
++func (f *fakeStreamClient) ActiveServer() int            { return 0 }
++func (f *fakeStreamClient) ServerCount() int             { return 1 }
++func (f *fakeStreamClient) SwitchTo(int) error           { return nil }
++func (f *fakeStreamClient) StreamsAvailable() bool       { return f.streamsOK }
++func (f *fakeStreamClient) DatagramsAvailable() bool     { return f.dgOK }
++func (f *fakeStreamClient) OpenStream(addr string) (net.Conn, error) {
++	f.openCalled = true
++	f.lastAddr = addr
++	if f.openErr != nil {
++		return nil, f.openErr
++	}
++	return f.openConn, nil
++}
++func (f *fakeStreamClient) OpenUDP(addr string) (relay.DatagramFlow, error) {
++	f.lastAddr = addr
++	return f.flow, nil
++}
++
++type fakeDGFlow struct {
++	recv chan []byte
++	sent [][]byte
++	mu   sync.Mutex
++	done chan struct{}
++	once sync.Once
++}
++
++func newFakeDGFlow() *fakeDGFlow {
++	return &fakeDGFlow{recv: make(chan []byte, 4), done: make(chan struct{})}
++}
++
++func (f *fakeDGFlow) SendDatagram(p []byte) error {
++	if len(p) > 1200 {
++		return relay.ErrDatagramTooLarge
++	}
++	f.mu.Lock()
++	f.sent = append(f.sent, append([]byte(nil), p...))
++	f.mu.Unlock()
++	f.recv <- append([]byte(nil), p...)
++	return nil
++}
++
++func (f *fakeDGFlow) ReadDatagram() ([]byte, error) {
++	select {
++	case b := <-f.recv:
++		return b, nil
++	case <-f.done:
++		return nil, net.ErrClosed
++	}
++}
++
++func (f *fakeDGFlow) SetReadDeadline(time.Time) error { return nil }
++func (f *fakeDGFlow) Close() error {
++	f.once.Do(func() { close(f.done) })
++	return nil
++}
++
++func TestTsubasaStreamsAndDatagrams(t *testing.T) {
++	out, err := NewTsubasa(TsubasaOption{
++		Name:       "streams-test",
++		Server:     "127.0.0.1",
++		Port:       15300,
++		Password:   "pw",
++		StreamsUDP: true,
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer out.Close()
++
++	c1, c2 := net.Pipe()
++	defer c1.Close()
++	defer c2.Close()
++
++	dgFlow := newFakeDGFlow()
++	fc := &fakeStreamClient{
++		streamsOK: true,
++		openConn:  c2,
++		dgOK:      true,
++		flow:      dgFlow,
++	}
++	out.client = fc
++	out.running.Store(true)
++
++	conn, err := out.DialContext(context.Background(), &C.Metadata{
++		NetWork: C.TCP,
++		Host:    "example.com",
++		DstPort: 443,
++	})
++	if err != nil {
++		t.Fatalf("DialContext stream: %v", err)
++	}
++	if !fc.openCalled || fc.lastAddr != "example.com:443" {
++		t.Fatalf("unexpected OpenStream call: called=%v addr=%q", fc.openCalled, fc.lastAddr)
++	}
++	go func() {
++		buf := make([]byte, 16)
++		n, _ := c1.Read(buf)
++		_, _ = c1.Write(buf[:n])
++	}()
++	if _, err := conn.Write([]byte("ping")); err != nil {
++		t.Fatalf("stream Write: %v", err)
++	}
++	reply := make([]byte, 4)
++	if _, err := io.ReadFull(conn, reply); err != nil {
++		t.Fatalf("stream ReadFull: %v", err)
++	}
++	if string(reply) != "ping" {
++		t.Fatalf("stream reply mismatch: %q", reply)
++	}
++	_ = conn.Close()
++
++	fc.openErr = relay.ErrNoStreams
++	if _, err := out.DialContext(context.Background(), &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("10.9.0.1"),
++		DstPort: 80,
++	}); err == nil || errors.Is(err, relay.ErrNoStreams) {
++		t.Fatalf("expected L3 fallback attempt when ErrNoStreams, got %v", err)
++	}
++
++	pc, err := out.ListenPacketContext(context.Background(), &C.Metadata{
++		NetWork: C.UDP,
++		DstIP:   netip.MustParseAddr("8.8.8.8"),
++		DstPort: 53,
++	})
++	if err != nil {
++		t.Fatalf("ListenPacketContext datagram: %v", err)
++	}
++	defer pc.Close()
++
++	dst := &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}
++	if _, err := pc.WriteTo([]byte("dns-q"), dst); err != nil {
++		t.Fatalf("WriteTo: %v", err)
++	}
++	if fc.lastAddr != "8.8.8.8:53" {
++		t.Fatalf("unexpected OpenUDP addr: %q", fc.lastAddr)
++	}
++	// Oversized datagram should be treated like a dropped packet on the wire.
++	oversized := make([]byte, 1500)
++	if n, err := pc.WriteTo(oversized, dst); err != nil || n != len(oversized) {
++		t.Fatalf("oversized WriteTo: n=%d err=%v", n, err)
++	}
++
++	rbuf := make([]byte, 64)
++	n, from, err := pc.ReadFrom(rbuf)
++	if err != nil {
++		t.Fatalf("ReadFrom: %v", err)
++	}
++	if string(rbuf[:n]) != "dns-q" || from.String() != "8.8.8.8:53" {
++		t.Fatalf("unexpected ReadFrom: %q from %v", rbuf[:n], from)
++	}
++	_ = pc.SetReadDeadline(time.Now())
++	if _, _, err := pc.ReadFrom(rbuf); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expected deadline exceeded, got %v", err)
++	}
++}
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 68bccdb..8aa7e43 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -223,6 +223,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 			break
+ 		}
+ 		proxy, err = outbound.NewEasyTier(*easyTierOption)
++	case "tsubasa":
++		tsubasaOption := &outbound.TsubasaOption{BasicOption: basicOption}
++		err = decoder.Decode(mapping, tsubasaOption)
++		if err != nil {
++			break
++		}
++		proxy, err = outbound.NewTsubasa(*tsubasaOption)
+ 	default:
+ 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
+ 	}
+diff --git a/common/convert/converter.go b/common/convert/converter.go
+index 2db43ca..d8f6f9c 100644
+--- a/common/convert/converter.go
++++ b/common/convert/converter.go
+@@ -706,6 +706,80 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 
+ 				proxies = append(proxies, mieru)
+ 			}
++
++		case "tsubasa":
++			link, err := url.Parse(line)
++			if err != nil {
++				continue
++			}
++			server := link.Hostname()
++			portStr := link.Port()
++			if server == "" || portStr == "" {
++				continue
++			}
++			portNum, err := strconv.Atoi(portStr)
++			if err != nil || portNum <= 0 || portNum > 0xFFFF {
++				continue
++			}
++			password := link.User.Username()
++			if suffix, ok := link.User.Password(); ok {
++				password += ":" + suffix
++			}
++			if password == "" {
++				continue
++			}
++			query := link.Query()
++			transport := strings.ToLower(strings.TrimSpace(query.Get("transport")))
++			switch transport {
++			case "", "udp", "tcp", "auto", "faketcp", "faketcp-auto":
++			default:
++				continue
++			}
++			obfsRaw := strings.ToLower(strings.TrimSpace(query.Get("obfs")))
++			var obfsEnabled bool
++			var obfsPrefix string
++			switch obfsRaw {
++			case "", "none", "false", "0":
++			case "tls":
++				obfsEnabled = true
++				obfsPrefix = "tls"
++			case "plain", "true", "1":
++				obfsEnabled = true
++				obfsPrefix = "none"
++			default:
++				continue
++			}
++
++			remarks := link.Fragment
++			if remarks == "" {
++				remarks = fmt.Sprintf("%s:%s", server, portStr)
++			}
++			name := uniqueName(names, remarks)
++			tsubasa := make(map[string]any, 12)
++			tsubasa["name"] = name
++			tsubasa["type"] = "tsubasa"
++			tsubasa["server"] = server
++			tsubasa["port"] = portStr
++			tsubasa["password"] = password
++			tsubasa["udp"] = true
++			if transport != "" {
++				tsubasa["transport"] = transport
++			}
++			if obfsEnabled {
++				tsubasa["obfs"] = true
++				tsubasa["obfs-prefix"] = obfsPrefix
++			}
++			if sni := query.Get("sni"); sni != "" {
++				tsubasa["sni"] = sni
++			}
++			if insecure := strings.ToLower(strings.TrimSpace(query.Get("insecure"))); insecure == "1" || insecure == "true" {
++				tsubasa["skip-cert-verify"] = true
++			}
++			if fec := strings.ToLower(strings.TrimSpace(query.Get("fec"))); fec == "1" || fec == "true" {
++				tsubasa["fec"] = true
++			}
++
++			proxies = append(proxies, tsubasa)
+ 		}
+ 	}
+ 
+diff --git a/common/convert/converter_test.go b/common/convert/converter_test.go
+index c33fb91..162092d 100644
+--- a/common/convert/converter_test.go
++++ b/common/convert/converter_test.go
+@@ -329,3 +329,57 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
+ 	_, err = adapter.ParseProxy(proxies[0])
+ 	assert.NoError(t, err)
+ }
++
++func TestConvertsV2RayTsubasa(t *testing.T) {
++	full := "tsubasa://secret@tokyo.example:443?transport=tcp&obfs=tls&sni=www.example.com&insecure=1&fec=1#Tokyo"
++	minimal := "tsubasa://pw1@1.2.3.4:15300"
++	colonPw := "tsubasa://user:pass@host.example:15300?obfs=plain#Colon"
++	v6 := "tsubasa://pw2@[::1]:15300"
++	badTransport := "tsubasa://pw@host.example:15300?transport=quic#Bad"
++	badObfs := "tsubasa://pw@host.example:15300?obfs=xor#BadObfs"
++
++	input := full + "\n" + minimal + "\n" + colonPw + "\n" + v6 + "\n" + badTransport + "\n" + badObfs
++	for _, payload := range []string{input, base64.StdEncoding.EncodeToString([]byte(input))} {
++		proxies, err := ConvertsV2Ray([]byte(payload))
++		assert.NoError(t, err)
++		if !assert.Len(t, proxies, 4) {
++			return
++		}
++
++		assert.Equal(t, map[string]any{
++			"name":             "Tokyo",
++			"type":             "tsubasa",
++			"server":           "tokyo.example",
++			"port":             "443",
++			"password":         "secret",
++			"udp":              true,
++			"transport":        "tcp",
++			"obfs":             true,
++			"obfs-prefix":      "tls",
++			"sni":              "www.example.com",
++			"skip-cert-verify": true,
++			"fec":              true,
++		}, proxies[0])
++
++		assert.Equal(t, map[string]any{
++			"name":     "1.2.3.4:15300",
++			"type":     "tsubasa",
++			"server":   "1.2.3.4",
++			"port":     "15300",
++			"password": "pw1",
++			"udp":      true,
++		}, proxies[1])
++
++		assert.Equal(t, "user:pass", proxies[2]["password"])
++		assert.Equal(t, true, proxies[2]["obfs"])
++		assert.Equal(t, "none", proxies[2]["obfs-prefix"])
++
++		assert.Equal(t, "::1", proxies[3]["server"])
++		assert.Equal(t, "::1:15300", proxies[3]["name"])
++
++		for _, proxy := range proxies {
++			_, err := adapter.ParseProxy(proxy)
++			assert.NoError(t, err)
++		}
++	}
++}
+diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
+index 6a05c8b..357b201 100644
+--- a/component/dialer/dialer.go
++++ b/component/dialer/dialer.go
+@@ -219,6 +219,45 @@ func ICMPControl(destination netip.Addr) func(network, address string, conn sysc
+ 	}
+ }
+ 
++func NewSocketControl(destination netip.Addr, options ...Option) func(network, address string, conn syscall.RawConn) error {
++	opt := applyOptions(options...)
++	return func(network, address string, conn syscall.RawConn) error {
++		if DefaultSocketHook != nil {
++			return DefaultSocketHook(network, address, conn)
++		}
++		dialer := &net.Dialer{}
++		interfaceName := opt.interfaceName
++		if interfaceName == "" {
++			interfaceName = DefaultInterface.Load()
++		}
++		if interfaceName == "" {
++			if finder := DefaultInterfaceFinder.Load(); finder != nil {
++				interfaceName = finder.FindInterfaceName(destination)
++			}
++		}
++		if interfaceName != "" {
++			bind := bindIfaceToDialer
++			if opt.fallbackBind {
++				bind = fallbackBindIfaceToDialer
++			}
++			if err := bind(interfaceName, dialer, network, destination); err != nil {
++				return err
++			}
++		}
++		routingMark := opt.routingMark
++		if routingMark == 0 {
++			routingMark = int(DefaultRoutingMark.Load())
++		}
++		if routingMark != 0 {
++			bindMarkToDialer(routingMark, dialer, network, destination)
++		}
++		if dialer.ControlContext != nil {
++			return dialer.ControlContext(context.TODO(), network, address, conn)
++		}
++		return nil
++	}
++}
++
+ type dialFunc func(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error)
+ 
+ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 9b0b70c..c684aa1 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -55,6 +55,7 @@ const (
+ 	ZeroTier
+ 	EasyTier
+ 	GostRelay
++	Tsubasa
+ )
+ 
+ const (
+@@ -242,6 +243,8 @@ func (at AdapterType) String() string {
+ 		return "EasyTier"
+ 	case GostRelay:
+ 		return "GostRelay"
++	case Tsubasa:
++		return "Tsubasa"
+ 	case Relay:
+ 		return "Relay"
+ 	case Selector:
+diff --git a/go.mod b/go.mod
+index 661c0bd..74d7d4b 100644
+--- a/go.mod
++++ b/go.mod
+@@ -1,8 +1,10 @@
+ module github.com/metacubex/mihomo
+ 
+-go 1.20
++go 1.27.3
+ 
++// lastest version compatible with golang1.20
+ require (
++	github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.1
+ 	github.com/bahlo/generic-list-go v0.2.0
+ 	github.com/coreos/go-iptables v0.8.0
+ 	github.com/dlclark/regexp2 v1.12.0
+@@ -11,6 +13,9 @@ require (
+ 	github.com/gobwas/ws v1.4.0
+ 	github.com/gofrs/uuid/v5 v5.4.0
+ 	github.com/golang/snappy v1.0.0
++	github.com/insomniacslk/dhcp v0.0.0-20250109001534-8abf58130905
++	github.com/klauspost/compress v1.17.9
++	github.com/mdlayher/netlink v1.7.2
+ 	github.com/metacubex/age v0.0.0-20260603010618-28d156b4ea78
+ 	github.com/metacubex/amneziawg-go v0.0.0-20260908071407-0c1c6f40ecd7
+ 	github.com/metacubex/bart v0.29.0
+@@ -50,8 +55,10 @@ require (
+ 	github.com/metacubex/utls v1.8.8
+ 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
+ 	github.com/metacubex/zerotier-go v0.0.0-20260813124750-13fa6f45da5f
++	github.com/miekg/dns v1.1.63
+ 	github.com/mroth/weightedrand/v2 v2.1.0
+ 	github.com/openacid/low v0.1.21
++	github.com/oschwald/maxminddb-golang v1.12.0
+ 	github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e
+ 	github.com/samber/lo v1.53.0
+ 	github.com/sirupsen/logrus v1.9.4
+@@ -62,20 +69,11 @@ require (
+ 	go.uber.org/automaxprocs v1.6.0
+ 	go.yaml.in/yaml/v3 v3.0.5
+ 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
+-)
+-
+-// lastest version compatible with golang1.20
+-require (
+-	github.com/insomniacslk/dhcp v0.0.0-20250109001534-8abf58130905
+-	github.com/klauspost/compress v1.17.9
+-	github.com/mdlayher/netlink v1.7.2
+-	github.com/miekg/dns v1.1.63
+-	github.com/oschwald/maxminddb-golang v1.12.0
+-	golang.org/x/crypto v0.33.0
++	golang.org/x/crypto v0.58.0
+ 	golang.org/x/exp v0.0.0-20240904232852-e7e105dedf7e
+-	golang.org/x/net v0.35.0
+-	golang.org/x/sync v0.11.0
+-	golang.org/x/sys v0.30.0
++	golang.org/x/net v0.60.0
++	golang.org/x/sync v0.24.0
++	golang.org/x/sys v0.50.0
+ 	google.golang.org/protobuf v1.34.2
+ )
+ 
+@@ -140,11 +138,11 @@ require (
+ 	github.com/x448/float16 v0.8.4 // indirect
+ 	gitlab.com/yawning/bsaes.git v0.0.0-20190805113838-0a714cd429ec // indirect
+ 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
+-	golang.org/x/mod v0.20.0 // indirect
+-	golang.org/x/term v0.29.0 // indirect
+-	golang.org/x/text v0.22.0 // indirect
++	golang.org/x/mod v0.41.0 // indirect
++	golang.org/x/term v0.47.0 // indirect
++	golang.org/x/text v0.43.0 // indirect
+ 	golang.org/x/time v0.10.0 // indirect
+-	golang.org/x/tools v0.24.0 // indirect
++	golang.org/x/tools v0.51.0 // indirect
+ )
+ 
+ // for https://github.com/golang/protobuf/issues/1704
+diff --git a/go.sum b/go.sum
+index e42e954..ad30f60 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,6 +1,9 @@
++github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.1 h1:SrbyEZJbvgdMe09vfCRGEbld4ndl/nwZny2Oi3ic+BM=
++github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.1/go.mod h1:uKAaU4v9jz8VqNphCB5wOR/p+A7sQttCL15l8oIRUkg=
+ github.com/RyuaNerin/go-krypto v1.3.0 h1:smavTzSMAx8iuVlGb4pEwl9MD2qicqMzuXR2QWp2/Pg=
+ github.com/RyuaNerin/go-krypto v1.3.0/go.mod h1:9R9TU936laAIqAmjcHo/LsaXYOZlymudOAxjaBf62UM=
+ github.com/RyuaNerin/testingutil v0.1.0 h1:IYT6JL57RV3U2ml3dLHZsVtPOP6yNK7WUVdzzlpNrss=
++github.com/RyuaNerin/testingutil v0.1.0/go.mod h1:yTqj6Ta/ycHMPJHRyO12Mz3VrvTloWOsy23WOZH19AA=
+ github.com/Yawning/aez v0.0.0-20211027044916-e49e68abd344 h1:cDVUiFo+npB0ZASqnw4q90ylaVAbnYyx0JYqK4YcGok=
+ github.com/Yawning/aez v0.0.0-20211027044916-e49e68abd344/go.mod h1:9pIqrY6SXNL8vjRQE5Hd/OL5GyK/9MrGUWs87z/eFfk=
+ github.com/ajg/form v1.7.1 h1:OsnBDzTkrWdrxvEnO68I72ZVGJGNaMwPhoAm0V+llgc=
+@@ -17,6 +20,7 @@ github.com/bodgit/plumbing v1.3.0/go.mod h1:JOTb4XiRu5xfnmdnDJo6GmSbSbtSyufrsyZF
+ github.com/bodgit/windows v1.0.1 h1:tF7K6KOluPYygXa3Z2594zxlkbKPAOvqr97etrGNIz4=
+ github.com/bodgit/windows v1.0.1/go.mod h1:a6JLwrB4KrTR5hBpp8FI9/9W9jJfeQ2h4XDXU74ZCdM=
+ github.com/cilium/ebpf v0.12.3 h1:8ht6F9MquybnY97at+VDZb3eQQr8ev79RueWeVaEcG4=
++github.com/cilium/ebpf v0.12.3/go.mod h1:TctK1ivibvI3znr66ljgi4hqOT8EYQjz1KWBfb1UVgM=
+ github.com/coder/websocket v1.8.12 h1:5bUXkEPPIbewrnkU8LTCLVaxi4N4J8ahufH2vlo4NAo=
+ github.com/coder/websocket v1.8.12/go.mod h1:LNVeNrXQZfe5qhS9ALED3uA+l5pPqvwXg3CKoDBB2gs=
+ github.com/coreos/go-iptables v0.8.0 h1:MPc2P89IhuVpLI7ETL/2tx3XZ61VeICZjYqDEgNsPRc=
+@@ -36,11 +40,13 @@ github.com/ericlagergren/aegis v0.0.0-20250325060835-cd0defd64358/go.mod h1:hkIF
+ github.com/ericlagergren/polyval v0.0.0-20220411101811-e25bc10ba391 h1:8j2RH289RJplhA6WfdaPqzg1MjH2K8wX5e0uhAxrw2g=
+ github.com/ericlagergren/polyval v0.0.0-20220411101811-e25bc10ba391/go.mod h1:K2R7GhgxrlJzHw2qiPWsCZXf/kXEJN9PLnQK73Ll0po=
+ github.com/ericlagergren/saferand v0.0.0-20220206064634-960a4dd2bc5c h1:RUzBDdZ+e/HEe2Nh8lYsduiPAZygUfVXJn0Ncj5sHMg=
++github.com/ericlagergren/saferand v0.0.0-20220206064634-960a4dd2bc5c/go.mod h1:ETASDWf/FmEb6Ysrtd1QhjNedUU/ZQxBCRLh60bQ/UI=
+ github.com/ericlagergren/siv v0.0.0-20220507050439-0b757b3aa5f1 h1:tlDMEdcPRQKBEz5nGDMvswiajqh7k8ogWRlhRwKy5mY=
+ github.com/ericlagergren/siv v0.0.0-20220507050439-0b757b3aa5f1/go.mod h1:4RfsapbGx2j/vU5xC/5/9qB3kn9Awp1YDiEnN43QrJ4=
+ github.com/ericlagergren/subtle v0.0.0-20220507045147-890d697da010 h1:fuGucgPk5dN6wzfnxl3D0D3rVLw4v2SbBT9jb4VnxzA=
+ github.com/ericlagergren/subtle v0.0.0-20220507045147-890d697da010/go.mod h1:JtBcj7sBuTTRupn7c2bFspMDIObMJsVK8TeUvpShPok=
+ github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
++github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
+ github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
+ github.com/fsnotify/fsnotify v1.9.0/go.mod h1:8jBTzvmWwFyi3Pb8djgCCO5IBqzKJ/Jwo8TRcHyHii0=
+ github.com/fxamacker/cbor/v2 v2.9.0 h1:NpKPmjDBgUfBms6tr6JZkTHtfFGcMKsw3eGcmD/sapM=
+@@ -48,6 +54,7 @@ github.com/fxamacker/cbor/v2 v2.9.0/go.mod h1:vM4b+DJCtHn+zz7h3FFp/hDAI9WNWCsZj2
+ github.com/gaukas/godicttls v0.0.4 h1:NlRaXb3J6hAnTmWdsEKb9bcSBD6BvcIjdGdeb0zfXbk=
+ github.com/gaukas/godicttls v0.0.4/go.mod h1:l6EenT4TLWgTdwslVb4sEMOCf7Bv0JAK67deKr9/NCI=
+ github.com/github/fakeca v0.1.0 h1:Km/MVOFvclqxPM9dZBC4+QE564nU4gz4iZ0D9pMw28I=
++github.com/github/fakeca v0.1.0/go.mod h1:+bormgoGMMuamOscx7N91aOuUST7wdaJ2rNjeohylyo=
+ github.com/go-ole/go-ole v1.3.0 h1:Dt6ye7+vXGIKZ7Xtk4s6/xVdGDQynvom7xCFEdWr6uE=
+ github.com/go-ole/go-ole v1.3.0/go.mod h1:5LS6F96DhAwUc7C+1HLexzMXY1xGRSryjyPPKW6zv78=
+ github.com/gobwas/httphead v0.1.0 h1:exrUm0f4YX0L7EBwZHuCF4GDp8aJfVeBrlLQrs6NqWU=
+@@ -70,6 +77,7 @@ github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeN
+ github.com/google/pprof v0.0.0-20240727154555-813a5fbdbec8 h1:FKHo8hFI3A+7w0aUQuYXQ+6EN5stWmeY/AZqtM8xk9k=
+ github.com/google/pprof v0.0.0-20240727154555-813a5fbdbec8/go.mod h1:K1liHPHnj73Fdn/EKuT8nrFqBihUSKXoLYU0BuatOYo=
+ github.com/google/tink/go v1.6.1 h1:t7JHqO8Ath2w2ig5vjwQYJzhGEZymedQc90lQXUBa4I=
++github.com/google/tink/go v1.6.1/go.mod h1:IGW53kTgag+st5yPhKKwJ6u2l+SSp5/v9XF7spovjlY=
+ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=
+ github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
+ github.com/insomniacslk/dhcp v0.0.0-20250109001534-8abf58130905 h1:q3OEI9RaN/wwcx+qgGo6ZaoJkCiDYe/gjDLfq7lQQF4=
+@@ -86,7 +94,9 @@ github.com/klauspost/cpuid/v2 v2.2.6/go.mod h1:Lcz8mBdAVJIBVzewtcLocK12l3Y+JytZY
+ github.com/klauspost/reedsolomon v1.12.3 h1:tzUznbfc3OFwJaTebv/QdhnFf2Xvb7gZ24XaHLBPmdc=
+ github.com/klauspost/reedsolomon v1.12.3/go.mod h1:3K5rXwABAvzGeR01r6pWZieUALXO/Tq7bFKGIb4m4WI=
+ github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
++github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
+ github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
++github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
+ github.com/mdlayher/netlink v1.7.2 h1:/UtM3ofJap7Vl4QWCPDGXY8d3GIY2UGSDbK+QWmY8/g=
+ github.com/mdlayher/netlink v1.7.2/go.mod h1:xraEF7uJbxLhc5fpHL4cPe221LI2bdttWlU+ZGLfQSw=
+ github.com/mdlayher/socket v0.5.1 h1:VZaqt6RkGkt2OE9l3GcC6nZkqD3xKeQLyfleW/uBcos=
+@@ -214,9 +224,11 @@ github.com/pires/go-proxyproto v0.8.0/go.mod h1:iknsfgnH8EkjrMeMyvfKByp9TiBZCKZM
+ github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
+ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+ github.com/prashantv/gostub v1.1.0 h1:BTyx3RfQjRHnUWaGF9oQos79AlQ5k8WNktv7VGvVH4g=
++github.com/prashantv/gostub v1.1.0/go.mod h1:A5zLQHz7ieHGG7is6LLXLz7I8+3LZzsrV0P1IAHhP5U=
+ github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e h1:dCWirM5F3wMY+cmRda/B1BiPsFtmzXqV9b0hLWtVBMs=
+ github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e/go.mod h1:9leZcVcItj6m9/CfHY5Em/iBrCz7js8LcRQGTKEEv2M=
+ github.com/rogpeppe/go-internal v1.12.0 h1:exVL4IDcn6na9z1rAb56Vxr+CgyK3nn3O+epU5NdKM8=
++github.com/rogpeppe/go-internal v1.12.0/go.mod h1:E+RYuTGaKKdloAfM02xzb0FW3Paa99yedzYV+kq4uf4=
+ github.com/safchain/ethtool v0.3.0 h1:gimQJpsI6sc1yIqP/y8GYgiXn/NjgvpM0RNoWLVVmP0=
+ github.com/safchain/ethtool v0.3.0/go.mod h1:SA9BwrgyAqNo7M+uaL6IYbxpm5wk3L7Mm6ocLW+CJUs=
+ github.com/sagernet/netlink v0.0.0-20240612041022-b9a21c07ac6a h1:ObwtHN2VpqE0ZNjr6sGeT00J8uU7JF4cNUdb44/Duis=
+@@ -237,6 +249,7 @@ github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+
+ github.com/stretchr/objx v0.4.0/go.mod h1:YvHI0jy2hoMjB+UWwv71VJQ9isScKT/TqJzVSSt89Yw=
+ github.com/stretchr/objx v0.5.0/go.mod h1:Yh+to48EsGEfYuaHDzXPcE3xhTkx73EhmCGUpEOglKo=
+ github.com/stretchr/objx v0.5.3 h1:jmXUvGomnU1o3W/V5h2VEradbpJDwGrzugQQvL0POH4=
++github.com/stretchr/objx v0.5.3/go.mod h1:rDQraq+vQZU7Fde9LOZLr8Tax6zZvy4kuNKF+QYS+U0=
+ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
+ github.com/stretchr/testify v1.6.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+ github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+@@ -269,6 +282,7 @@ github.com/vmihailenco/tagparser/v2 v2.0.0/go.mod h1:Wri+At7QHww0WTrCBeu4J6bNtoV
+ github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
+ github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
+ github.com/xtaci/lossyconn v0.0.0-20190602105132-8df528c0c9ae h1:J0GxkO96kL4WF+AIT3M4mfUVinOCPgf2uUWYFUzN0sM=
++github.com/xtaci/lossyconn v0.0.0-20190602105132-8df528c0c9ae/go.mod h1:gXtu8J62kEgmN++bm9BVICuT/e8yiLI2KFobd/TRFsE=
+ github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
+ github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
+ github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
+@@ -280,6 +294,7 @@ gitlab.com/yawning/bsaes.git v0.0.0-20190805113838-0a714cd429ec/go.mod h1:BZ1RAo
+ go.uber.org/automaxprocs v1.6.0 h1:O3y2/QNTOdbF+e/dpXNNW7Rx2hZ4sTIPyybbxyNqTUs=
+ go.uber.org/automaxprocs v1.6.0/go.mod h1:ifeIMSnPZuznNm6jmdzmU3/bfk01Fe2fotchwEFJ8r8=
+ go.uber.org/mock v0.4.0 h1:VcM4ZOtdbR4f6VXfiOpwpVJDL6lCReaZ6mw31wqh7KU=
++go.uber.org/mock v0.4.0/go.mod h1:a6FSlNadKUHUa9IP5Vyt1zh4fC7uAwxMutEAscFbkZc=
+ go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+ go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+ go4.org/mem v0.0.0-20240501181205-ae6ca9944745 h1:Tl++JLUCe4sxGu8cTpDzRLd3tN7US4hOxG5YpKCzkek=
+@@ -288,21 +303,21 @@ go4.org/netipx v0.0.0-20260823151212-3075585bcbeb h1:XBM4hvfwGAttkkiTIFfeigdfcL1
+ go4.org/netipx v0.0.0-20260823151212-3075585bcbeb/go.mod h1:PLyyIXexvUFg3Owu6p/WfdlivPbZJsZdgWZlrGope/Y=
+ golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
+ golang.org/x/crypto v0.0.0-20191011191535-87dc89f01550/go.mod h1:yigFU9vqHzYiE8UmvKecakEJjdnWj3jj499lnFckfCI=
+-golang.org/x/crypto v0.33.0 h1:IOBPskki6Lysi0lo9qQvbxiQ+FvsCC/YWOecCHAixus=
+-golang.org/x/crypto v0.33.0/go.mod h1:bVdXmD7IV/4GdElGPozy6U7lWdRXA4qyRVGJV57uQ5M=
++golang.org/x/crypto v0.58.0 h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54=
++golang.org/x/crypto v0.58.0/go.mod h1:Xh+kl5A+M0gMiWDytH2Hhr5Z7WbNCpv/eB/EFgfSk+w=
+ golang.org/x/exp v0.0.0-20240904232852-e7e105dedf7e h1:I88y4caeGeuDQxgdoFPUq097j7kNfw6uvuiNxUBfcBk=
+ golang.org/x/exp v0.0.0-20240904232852-e7e105dedf7e/go.mod h1:akd2r19cwCdwSwWeIdzYQGa/EZZyqcOdwWiwj5L5eKQ=
+ golang.org/x/lint v0.0.0-20200302205851-738671d3881b/go.mod h1:3xt1FjdF8hUf6vQPIChWIBhFzV8gjjsPE/fR3IyQdNY=
+ golang.org/x/mod v0.1.1-0.20191105210325-c90efee705ee/go.mod h1:QqPTAvyqsEbceGzBzNggFXnrqF1CaUcvgkdR5Ot7KZg=
+-golang.org/x/mod v0.20.0 h1:utOm6MM3R3dnawAiJgn0y+xvuYRsm1RKM/4giyfDgV0=
+-golang.org/x/mod v0.20.0/go.mod h1:hTbmBsO62+eylJbnUtE2MGJUyE7QWk4xUqPFrRgJ+7c=
++golang.org/x/mod v0.41.0 h1:qJmnOUb4YB+FsEuM3HcWucdZASCPGhsX6uljO6pog0c=
++golang.org/x/mod v0.41.0/go.mod h1:Ek9pY8RKWXwsWvd3rQiHYtMqkjSUV+s1Rj7j4H5Ur6o=
+ golang.org/x/net v0.0.0-20190404232315-eb5bcb51f2a3/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=
+ golang.org/x/net v0.0.0-20190620200207-3b0461eec859/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=
+-golang.org/x/net v0.35.0 h1:T5GQRQb2y08kTAByq9L4/bz8cipCdA8FbRTXewonqY8=
+-golang.org/x/net v0.35.0/go.mod h1:EglIi67kWsHKlRzzVMUD93VMSWGFOMSZgxFjparz1Qk=
++golang.org/x/net v0.60.0 h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=
++golang.org/x/net v0.60.0/go.mod h1:2DA/G1UfVbCpQPeWTmMPGY7Cs2PkBkwu743bVX5PIVg=
+ golang.org/x/sync v0.0.0-20190423024810-112230192c58/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+-golang.org/x/sync v0.11.0 h1:GGz8+XQP4FvTTrjZPzNKTMFtSXH80RAzG+5ghFPgK9w=
+-golang.org/x/sync v0.11.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
++golang.org/x/sync v0.24.0 h1:iqiDrGoDgyuvAKrhLQthUEzU/R378N78gXbBjxed7oA=
++golang.org/x/sync v0.24.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
+ golang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+ golang.org/x/sys v0.0.0-20190412213103-97732733099d/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+ golang.org/x/sys v0.0.0-20190606203320-7fc4e5ec1444/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+@@ -312,20 +327,21 @@ golang.org/x/sys v0.0.0-20220622161953-175b2fd9d664/go.mod h1:oPkhp1MJrh7nUepCBc
+ golang.org/x/sys v0.1.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+ golang.org/x/sys v0.5.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+ golang.org/x/sys v0.6.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+-golang.org/x/sys v0.30.0 h1:QjkSwP/36a20jFYWkSue1YwXzLmsV5Gfq7Eiy72C1uc=
+-golang.org/x/sys v0.30.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
+-golang.org/x/term v0.29.0 h1:L6pJp37ocefwRRtYPKSWOWzOtWSxVajvz2ldH/xi3iU=
+-golang.org/x/term v0.29.0/go.mod h1:6bl4lRlvVuDgSf3179VpIxBF0o10JUpXWOnI7nErv7s=
++golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
++golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
++golang.org/x/term v0.47.0 h1:cpyOwQkr2Nzxe2p6KnrTG7Ei2wtzjsuSjhpXXepZ/BM=
++golang.org/x/term v0.47.0/go.mod h1:efAfAuG6RKABvg1ArGebRkvX6LXul14SM67o2e4mUCY=
+ golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
+-golang.org/x/text v0.22.0 h1:bofq7m3/HAFvbF51jz3Q9wLg3jkvSPuiZu/pD1XwgtM=
+-golang.org/x/text v0.22.0/go.mod h1:YRoo4H8PVmsu+E3Ou7cqLVH8oXWIHVoX0jqUWALQhfY=
++golang.org/x/text v0.43.0 h1:1QivrlhwAsnMOcqgOdl9my7s9OyZl8O5/UGUTJVXoWc=
++golang.org/x/text v0.43.0/go.mod h1:hbSIYA/amXcRXTFSZqh8tWHEoqRvvbKPJ2uz/KU+a+s=
+ golang.org/x/time v0.10.0 h1:3usCWA8tQn0L8+hFJQNgzpWbd89begxN66o1Ojdn5L4=
+ golang.org/x/time v0.10.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM=
+ golang.org/x/tools v0.0.0-20200130002326-2f3ba24bd6e7/go.mod h1:TB2adYChydJhpapKDTa4BR/hXlZSLoq2Wpct/0txZ28=
+-golang.org/x/tools v0.24.0 h1:J1shsA93PJUEVaUSaay7UXAyE8aimq3GW0pjlolpa24=
+-golang.org/x/tools v0.24.0/go.mod h1:YhNqVBIfWHdzvTLs0d8LCuMhkKUgSUKldakyV7W/WDQ=
++golang.org/x/tools v0.51.0 h1:k4Xc/1Om9jwkBJBo4NVLMSARBoWtK10mx+W5BnXCeAI=
++golang.org/x/tools v0.51.0/go.mod h1:9eEncMayCV6zRMGhR5eZEC2iBx98qWcF1HZ9Z7wJOoA=
+ golang.org/x/xerrors v0.0.0-20191011141410-1b5146add898/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+ gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+ gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+ software.sslmate.com/src/go-pkcs12 v0.4.0 h1:H2g08FrTvSFKUj+D309j1DPfk5APnIdAQAB8aEykJ5k=
++software.sslmate.com/src/go-pkcs12 v0.4.0/go.mod h1:Qiz0EyvDRJjjxGyUQa2cCNZn/wMyzrRJ/qcDXOQazLI=

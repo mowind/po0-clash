@@ -59,7 +59,7 @@ fn base_name(link: &str) -> Option<String> {
                     .unwrap_or_default(),
             )
         }
-        "socks" | "socks5" | "socks5h" | "http" | "https" | "anytls" => {
+        "socks" | "socks5" | "socks5h" | "http" | "https" | "anytls" | "tsubasa" => {
             let (host, port) = host_port(body)?;
             let name = fragment(link);
             Some(if name.is_empty() {
@@ -177,6 +177,9 @@ mod tests {
             vmess("Tokyo 01"),
             "vless://u@host:443?security=tls#".into(),
             "socks5://user:pass@[::1]:1080".into(),
+            "tsubasa://pw@example.com:15300?obfs=tls#Tokyo%2001".into(),
+            "tsubasa://pw@1.2.3.4:15300".into(),
+            "tsubasa://pw@[::1]:15300".into(),
             format!("ssr://{}", URL_SAFE_NO_PAD.encode(ssr_text)),
             "wireguard://whatever#w".into(),
         ];
@@ -188,6 +191,9 @@ mod tests {
                 Some("Tokyo 01-02".into()),
                 Some(String::new()),
                 Some("::1:1080".into()),
+                Some("Tokyo 01-03".into()),
+                Some("1.2.3.4:15300".into()),
+                Some("::1:15300".into()),
                 Some("东京".into()),
                 None,
             ]
@@ -199,6 +205,7 @@ mod tests {
         for link in [
             "ss://YWVzLTEyOC1nY206cA@1.2.3.4:1#old".to_owned(),
             "hysteria2://p@1.2.3.4:443?sni=a".to_owned(),
+            "tsubasa://pw@1.2.3.4:15300?obfs=tls#old".to_owned(),
             vmess("old"),
             format!(
                 "ssr://{}",

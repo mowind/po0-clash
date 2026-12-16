@@ -9,6 +9,11 @@ pub fn all() -> Vec<License> {
     let upstream = [
         ("mihomo", "GPL-3.0", "https://github.com/MetaCubeX/mihomo"),
         ("FlClash", "GPL-3.0", "https://github.com/chen08209/FlClash"),
+        (
+            "tsubasa",
+            "PolyForm-Noncommercial-1.0.0",
+            "https://github.com/AFK-in-RL/tsubasa",
+        ),
     ]
     .map(|(name, license, url)| License {
         name: name.into(),

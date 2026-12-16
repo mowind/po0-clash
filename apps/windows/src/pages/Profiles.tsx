@@ -102,7 +102,7 @@ function LinksDialog({ onClose }: { onClose: () => void }) {
       onOk={importLinks}
       onCancel={onClose}
     >
-      <CodeEditor autoFocus rows={8} label={t('profiles.importNode')} placeholder={'vless://…\nss://…\ntrojan://…\nhysteria2://…'} value={links} onChange={setLinks} />
+      <CodeEditor autoFocus rows={8} label={t('profiles.importNode')} placeholder={'vless://…\nss://…\ntrojan://…\nhysteria2://…\ntsubasa://…'} value={links} onChange={setLinks} />
     </BaseDialog>
   );
 }

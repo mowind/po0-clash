@@ -230,6 +230,7 @@ pub fn kind(value: &str) -> String {
         "vless" => "VLESS",
         "trojan" => "Trojan",
         "socks5" => "Socks5",
+        "tsubasa" => "Tsubasa",
         other => other,
     }
     .into()
@@ -287,5 +288,18 @@ proxy-groups:
         let groups = groups(yaml, &[], &BTreeMap::new(), |_| None).unwrap();
         assert_eq!(groups[0].nodes[0].name, "Local");
         assert!(groups[1].nodes.is_empty());
+    }
+
+    #[test]
+    fn tsubasa_nodes_report_tsubasa_kind_in_yaml_and_links() {
+        let yaml = "proxies: [{name: Yamabiko, type: tsubasa, server: 1.2.3.4, port: 15300, password: pw}]\nproxy-providers: {links: {type: file, path: links}}\nproxy-groups: [{name: PROXY, type: select, include-all: true}]";
+        let groups = groups(yaml, &[], &BTreeMap::new(), |_| {
+            Some("tsubasa://pw@1.2.3.4:15300?obfs=tls#Tokyo".into())
+        })
+        .unwrap();
+        assert_eq!(groups[0].nodes[0].name, "Yamabiko");
+        assert_eq!(groups[0].nodes[0].kind, "Tsubasa");
+        assert_eq!(groups[0].nodes[1].name, "Tokyo");
+        assert_eq!(groups[0].nodes[1].kind, "Tsubasa");
     }
 }

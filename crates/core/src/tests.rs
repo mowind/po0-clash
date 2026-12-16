@@ -855,6 +855,39 @@ fn share_nodes_can_be_renamed_and_removed() {
 }
 
 #[test]
+fn tsubasa_share_links_import_rename_remove_and_report_kind() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let profile = core
+        .import_links(
+            "tsubasa://pw1@example.com:15300?obfs=tls#Tokyo\ntsubasa://pw2@1.2.3.4:15300".into(),
+        )
+        .unwrap()
+        .profile;
+    let nodes = core.share_nodes(profile.id.clone()).unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].name, "Tokyo");
+    assert_eq!(nodes[0].kind, "tsubasa");
+    assert_eq!(nodes[1].name, "1.2.3.4:15300");
+    assert_eq!(nodes[1].kind, "tsubasa");
+
+    let groups = core.groups().unwrap();
+    let proxy = groups.iter().find(|g| g.name == "PROXY").unwrap();
+    assert_eq!(proxy.nodes[0].kind, "Tsubasa");
+    assert_eq!(proxy.nodes[1].kind, "Tsubasa");
+
+    core.rename_share_node(profile.id.clone(), "Tokyo".into(), "Osaka".into())
+        .unwrap();
+    let renamed = core.share_nodes(profile.id.clone()).unwrap();
+    assert_eq!(renamed[0].name, "Osaka");
+    core.remove_share_node(profile.id.clone(), "Osaka".into())
+        .unwrap();
+    assert_eq!(core.share_nodes(profile.id).unwrap().len(), 1);
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn overrides_and_scripts_shape_the_running_config() {
     let dir = temp_dir();
     let core = Core::new(options(&dir)).unwrap();
