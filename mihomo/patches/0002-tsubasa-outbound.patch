@@ -1,16 +1,18 @@
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..267a107
+index 0000000..7de2bcc
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,1062 @@
+@@ -0,0 +1,1186 @@
 +package outbound
 +
 +import (
++	"bytes"
 +	"context"
 +	"crypto/tls"
 +	"errors"
 +	"fmt"
++	stdlog "log"
 +	"net"
 +	"net/netip"
 +	"os"
@@ -44,7 +46,8 @@ index 0000000..267a107
 +	tsubasaAutoUDPTimeout          = 8 * time.Second
 +	tsubasaDatagramMaxFlows        = 256
 +	tsubasaDatagramIdle            = 2 * time.Minute
-+	tsubasaPacketQueueCap          = 512
++	tsubasaPacketQueueCap          = 2048
++	tsubasaMaxBatchSize            = 32
 +	tsubasaDatagramRecvCap         = 256
 +)
 +
@@ -66,11 +69,25 @@ index 0000000..267a107
 +	return key
 +}
 +
++type tsubasaLogWriter struct {
++	name string
++}
++
++func (w tsubasaLogWriter) Write(p []byte) (int, error) {
++	for _, line := range bytes.Split(p, []byte{'\n'}) {
++		if msg := strings.TrimSpace(string(line)); msg != "" {
++			log.Debugln("[Tsubasa](%s) %s", w.name, msg)
++		}
++	}
++	return len(p), nil
++}
++
 +type Tsubasa struct {
 +	*Base
 +	option     TsubasaOption
 +	baseCfg    relay.Config
 +	transport  string
++	tcpAddr    string
 +	keepalive  time.Duration
 +	handshake  time.Duration
 +	streamsTCP bool
@@ -85,6 +102,7 @@ index 0000000..267a107
 +	runCancel    context.CancelFunc
 +	runLock      *semaphore.Weighted
 +	running      atomic.Bool
++	tunMu        sync.Mutex
 +	runDevice    atomic.Bool
 +	pumpDone     chan struct{}
 +	closeOnce    sync.Once
@@ -99,6 +117,7 @@ index 0000000..267a107
 +	Name             string        `proxy:"name"`
 +	Server           string        `proxy:"server"`
 +	Port             int           `proxy:"port"`
++	TCPPort          int           `proxy:"tcp-port,omitempty"`
 +	Password         string        `proxy:"password"`
 +	Transport        string        `proxy:"transport,omitempty"`
 +	SNI              string        `proxy:"sni,omitempty"`
@@ -114,11 +133,15 @@ index 0000000..267a107
 +	Calibrate        *bool         `proxy:"calibrate,omitempty"`
 +	PMTU             *bool         `proxy:"pmtu,omitempty"`
 +	Keepalive        int           `proxy:"keepalive,omitempty"`
++	Failover         int           `proxy:"failover,omitempty"`
 +	Reorder          *bool         `proxy:"reorder,omitempty"`
++	ReorderDepth     int           `proxy:"reorder-depth,omitempty"`
++	ReorderHold      int           `proxy:"reorder-hold,omitempty"`
 +	Paths            int           `proxy:"paths,omitempty"`
 +	FEC              bool          `proxy:"fec,omitempty"`
 +	FECGen           int           `proxy:"fec-gen,omitempty"`
 +	FECMin           int           `proxy:"fec-min,omitempty"`
++	FECMax           int           `proxy:"fec-max,omitempty"`
 +	FECTarget        float64       `proxy:"fec-target,omitempty"`
 +	FECHARQ          *bool         `proxy:"fec-harq,omitempty"`
 +	CC               bool          `proxy:"cc,omitempty"`
@@ -245,11 +268,26 @@ index 0000000..267a107
 +	if option.Port <= 0 || option.Port > 0xFFFF {
 +		return nil, fmt.Errorf("tsubasa: invalid port %d", option.Port)
 +	}
++	if option.TCPPort < 0 || option.TCPPort > 0xFFFF {
++		return nil, fmt.Errorf("tsubasa: invalid tcp-port %d", option.TCPPort)
++	}
 +	if option.Password == "" {
 +		return nil, errors.New("tsubasa: password is required")
 +	}
 +	if option.Keepalive < 0 {
 +		return nil, errors.New("tsubasa: keepalive must be non-negative")
++	}
++	if option.Failover < 0 {
++		return nil, errors.New("tsubasa: failover must be non-negative")
++	}
++	if option.ReorderDepth < 0 {
++		return nil, errors.New("tsubasa: reorder-depth must be non-negative")
++	}
++	if option.ReorderHold < 0 {
++		return nil, errors.New("tsubasa: reorder-hold must be non-negative")
++	}
++	if option.FECMax < 0 {
++		return nil, errors.New("tsubasa: fec-max must be non-negative")
 +	}
 +	if option.HandshakeTimeout < 0 {
 +		return nil, errors.New("tsubasa: handshake-timeout must be non-negative")
@@ -311,29 +349,36 @@ index 0000000..267a107
 +		return nil, err
 +	}
 +
++	logger := stdlog.New(tsubasaLogWriter{name: option.Name}, "", 0)
 +	baseCfg := relay.Config{
-+		PSK:        make([]byte, tsubasacrypto.PSKSize),
-+		Win:        win,
-+		MaxWire:    maxWire,
-+		Policy:     pol,
-+		Calibrate:  boolOrDefault(option.Calibrate, true),
-+		CC:         option.CC,
-+		CCCompete:  option.CCCompete,
-+		Measure:    option.CC,
-+		Obfs:       obfsEnabled,
-+		ObfsPrefix: obfsPrefix,
-+		Reorder:    boolOrDefault(option.Reorder, true),
-+		Paths:      paths,
-+		Transport:  relayTransportFor(tp),
++		PSK:          make([]byte, tsubasacrypto.PSKSize),
++		Win:          win,
++		MaxWire:      maxWire,
++		Policy:       pol,
++		Calibrate:    boolOrDefault(option.Calibrate, true),
++		CC:           option.CC,
++		CCCompete:    option.CCCompete,
++		Measure:      option.CC,
++		Failover:     time.Duration(option.Failover) * time.Second,
++		Obfs:         obfsEnabled,
++		ObfsPrefix:   obfsPrefix,
++		Reorder:      boolOrDefault(option.Reorder, true),
++		ReorderDepth: option.ReorderDepth,
++		ReorderHold:  time.Duration(option.ReorderHold) * time.Millisecond,
++		Paths:        paths,
++		Transport:    relayTransportFor(tp),
++		Logger:       logger,
 +		FEC: relay.FECConfig{
 +			Enabled:        option.FEC,
 +			MaxGen:         fecGen,
 +			MinRedundancy:  fecMin,
++			MaxRedundancy:  option.FECMax,
 +			ResidualTarget: option.FECTarget,
 +			HARQ:           boolOrDefault(option.FECHARQ, true),
 +		},
 +	}
 +	baseCfg.Calib.DiscoverMTU = boolOrDefault(option.PMTU, true)
++	baseCfg.Calib.Logger = logger
 +	if err := baseCfg.Validate(); err != nil {
 +		return nil, err
 +	}
@@ -351,6 +396,10 @@ index 0000000..267a107
 +		}
 +	}
 +
++	tcpPort := option.TCPPort
++	if tcpPort == 0 {
++		tcpPort = option.Port
++	}
 +	outbound := &Tsubasa{
 +		Base: NewBase(BaseOption{
 +			Name:         option.Name,
@@ -365,15 +414,16 @@ index 0000000..267a107
 +		option:     option,
 +		baseCfg:    baseCfg,
 +		transport:  tp,
++		tcpAddr:    net.JoinHostPort(option.Server, strconv.Itoa(tcpPort)),
 +		keepalive:  time.Duration(keepaliveSec) * time.Second,
 +		handshake:  time.Duration(hsSec) * time.Second,
 +		streamsTCP: boolOrDefault(option.StreamsTCP, true),
 +		streamsUDP: option.StreamsUDP,
 +		has6:       has6,
 +		tunDevice:  tunDevice,
-+		packetIO:   newTsubasaPacketIO(tunDevice),
 +		runLock:    semaphore.NewWeighted(1),
 +	}
++	outbound.packetIO = newTsubasaPacketIO(tunDevice, &outbound.runDevice)
 +	outbound.dialer = option.NewDialer(outbound.DialOptions())
 +	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
 +
@@ -393,6 +443,27 @@ index 0000000..267a107
 +	}
 +
 +	return outbound, nil
++}
++
++func (t *Tsubasa) ensureL3() error {
++	if t.runDevice.Load() {
++		return nil
++	}
++	t.tunMu.Lock()
++	defer t.tunMu.Unlock()
++	if t.runDevice.Load() {
++		return nil
++	}
++	if err := t.runCtx.Err(); err != nil {
++		return err
++	}
++	if err := t.tunDevice.Start(); err != nil {
++		return err
++	}
++	t.pumpDone = make(chan struct{})
++	t.runDevice.Store(true)
++	go t.pumpStack(t.pumpDone)
++	return nil
 +}
 +
 +func (t *Tsubasa) run(ctx context.Context) error {
@@ -441,30 +512,25 @@ index 0000000..267a107
 +}
 +
 +func (t *Tsubasa) startLocked(waitCtx context.Context) error {
-+	if !t.runDevice.Load() {
-+		if err := t.tunDevice.Start(); err != nil {
-+			return err
-+		}
-+		t.runDevice.Store(true)
-+		t.pumpDone = make(chan struct{})
-+		go t.pumpStack(t.pumpDone)
-+	}
-+
 +	cfg := t.baseCfg
 +	cfg.PSK = tsubasaPSKFor(t.option.Password)
 +
 +	var (
-+		client       relay.Transport
-+		clientCancel context.CancelFunc
-+		err          error
++		client          relay.Transport
++		clientCancel    context.CancelFunc
++		activeTransport string
++		endpoint        string
++		err             error
 +	)
 +	switch t.transport {
 +	case "tcp":
 +		client, clientCancel, err = t.startStream(waitCtx, cfg)
++		activeTransport, endpoint = "tcp", t.tcpAddr
 +	case "auto":
-+		client, clientCancel, err = t.startAuto(waitCtx, cfg)
++		client, clientCancel, activeTransport, endpoint, err = t.startAuto(waitCtx, cfg)
 +	default:
 +		client, clientCancel, err = t.startPacket(waitCtx, cfg)
++		activeTransport, endpoint = t.transport, t.addr
 +	}
 +	if err != nil {
 +		return err
@@ -480,6 +546,16 @@ index 0000000..267a107
 +	t.clientCancel = clientCancel
 +	t.running.Store(true)
 +	t.clientMu.Unlock()
++
++	var streamsOK, datagramsOK bool
++	if so, ok := client.(tsubasaStreamOpener); ok {
++		streamsOK = so.StreamsAvailable()
++	}
++	if do, ok := client.(tsubasaDatagramOpener); ok {
++		datagramsOK = do.DatagramsAvailable()
++	}
++	log.Infoln("[Tsubasa](%s) connected via %s -> %s (streams=%v datagrams=%v obfs=%v fec=%v paths=%d)",
++		t.name, activeTransport, endpoint, streamsOK, datagramsOK, cfg.Obfs, cfg.FEC.Enabled, cfg.Paths)
 +	return nil
 +}
 +
@@ -503,18 +579,19 @@ index 0000000..267a107
 +	return t.launchClient(waitCtx, cli)
 +}
 +
-+func (t *Tsubasa) startAuto(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, error) {
++func (t *Tsubasa) startAuto(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, string, string, error) {
 +	udpWaitCtx, udpWaitCancel := context.WithTimeout(waitCtx, tsubasaAutoUDPTimeout)
 +	cli, cancel, err := t.startPacket(udpWaitCtx, cfg)
 +	udpWaitCancel()
 +	if err == nil {
-+		return cli, cancel, nil
++		return cli, cancel, "udp", t.addr, nil
 +	}
 +	if waitCtx.Err() != nil {
-+		return nil, nil, waitCtx.Err()
++		return nil, nil, "", "", waitCtx.Err()
 +	}
-+	log.Warnln("[Tsubasa](%s) UDP startup failed (%v), falling back to TCP", t.name, err)
-+	return t.startStream(waitCtx, cfg)
++	log.Warnln("[Tsubasa](%s) UDP startup failed (%v), falling back to TCP %s", t.name, err, t.tcpAddr)
++	cli, cancel, err = t.startStream(waitCtx, cfg)
++	return cli, cancel, "tcp", t.tcpAddr, err
 +}
 +
 +func (t *Tsubasa) launchClient(waitCtx context.Context, cli relay.Transport) (relay.Transport, context.CancelFunc, error) {
@@ -551,7 +628,7 @@ index 0000000..267a107
 +		tlsConf = streamconn.ClientTLSConfig(t.option.SNI, t.option.SkipCertVerify)
 +	}
 +	return func(ctx context.Context) (net.Conn, error) {
-+		c, err := t.dialer.DialContext(ctx, "tcp", t.addr)
++		c, err := t.dialer.DialContext(ctx, "tcp", t.tcpAddr)
 +		if err != nil {
 +			return nil, err
 +		}
@@ -569,10 +646,23 @@ index 0000000..267a107
 +
 +func (t *Tsubasa) pumpStack(done chan struct{}) {
 +	defer close(done)
-+	buf := pool.Get(pool.UDPBufferSize)
-+	defer pool.Put(buf)
-+	bufs := [][]byte{buf}
-+	sizes := []int{0}
++	batchSize := t.tunDevice.BatchSize()
++	if batchSize < 1 {
++		batchSize = 1
++	}
++	if batchSize > tsubasaMaxBatchSize {
++		batchSize = tsubasaMaxBatchSize
++	}
++	bufs := make([][]byte, batchSize)
++	for i := range bufs {
++		bufs[i] = pool.Get(pool.UDPBufferSize)
++	}
++	defer func() {
++		for _, b := range bufs {
++			pool.Put(b)
++		}
++	}()
++	sizes := make([]int, batchSize)
 +	for t.runCtx.Err() == nil {
 +		n, err := t.tunDevice.Read(bufs, sizes, 0)
 +		if err != nil {
@@ -581,8 +671,10 @@ index 0000000..267a107
 +			}
 +			return
 +		}
-+		if n > 0 && sizes[0] > 0 {
-+			t.packetIO.enqueue(buf[:sizes[0]])
++		for i := 0; i < n; i++ {
++			if sizes[i] > 0 {
++				t.packetIO.enqueue(bufs[i][:sizes[i]])
++			}
 +		}
 +	}
 +}
@@ -609,10 +701,15 @@ index 0000000..267a107
 +		t.clientCancel = nil
 +		t.running.Store(false)
 +		t.clientMu.Unlock()
-+		pumpDone := t.pumpDone
 +		t.runLock.Release(1)
 +
 +		stopTsubasaClient(client, cancel)
++
++		t.tunMu.Lock()
++		pumpDone := t.pumpDone
++		t.runDevice.Store(false)
++		t.tunMu.Unlock()
++
 +		t.closeErr = t.tunDevice.Close()
 +		if pumpDone != nil {
 +			<-pumpDone
@@ -652,6 +749,9 @@ index 0000000..267a107
 +			}
 +		}
 +	}
++	if err = t.ensureL3(); err != nil {
++		return nil, err
++	}
 +	var conn net.Conn
 +	if !metadata.Resolved() || t.resolver != nil {
 +		r := resolver.DefaultResolver
@@ -688,6 +788,9 @@ index 0000000..267a107
 +		if do, ok := t.activeClient().(tsubasaDatagramOpener); ok && do.DatagramsAvailable() {
 +			return NewPacketConn(newTsubasaDatagramPacketConn(t.runCtx, do), t), nil
 +		}
++	}
++	if err = t.ensureL3(); err != nil {
++		return nil, err
 +	}
 +	pc, err := t.tunDevice.ListenUDP(ctx, "udp", netip.AddrPort{})
 +	if err != nil {
@@ -730,16 +833,20 @@ index 0000000..267a107
 +
 +type tsubasaPacketIO struct {
 +	tun       ipStack
++	ready     *atomic.Bool
 +	q         chan []byte
 +	done      chan struct{}
 +	closeOnce sync.Once
++	readMu    sync.Mutex
++	readTimer *time.Timer
 +}
 +
-+func newTsubasaPacketIO(tun ipStack) *tsubasaPacketIO {
++func newTsubasaPacketIO(tun ipStack, ready *atomic.Bool) *tsubasaPacketIO {
 +	return &tsubasaPacketIO{
-+		tun:  tun,
-+		q:    make(chan []byte, tsubasaPacketQueueCap),
-+		done: make(chan struct{}),
++		tun:   tun,
++		ready: ready,
++		q:     make(chan []byte, tsubasaPacketQueueCap),
++		done:  make(chan struct{}),
 +	}
 +}
 +
@@ -753,19 +860,36 @@ index 0000000..267a107
 +}
 +
 +func (p *tsubasaPacketIO) ReadPacket() ([]byte, error) {
-+	timer := time.NewTimer(200 * time.Millisecond)
-+	defer timer.Stop()
 +	select {
 +	case pkt := <-p.q:
 +		return pkt, nil
 +	case <-p.done:
 +		return nil, relay.ErrNoPacket
-+	case <-timer.C:
++	default:
++	}
++	p.readMu.Lock()
++	defer p.readMu.Unlock()
++	if p.readTimer == nil {
++		p.readTimer = time.NewTimer(200 * time.Millisecond)
++	} else {
++		p.readTimer.Reset(200 * time.Millisecond)
++	}
++	select {
++	case pkt := <-p.q:
++		p.readTimer.Stop()
++		return pkt, nil
++	case <-p.done:
++		p.readTimer.Stop()
++		return nil, relay.ErrNoPacket
++	case <-p.readTimer.C:
 +		return nil, relay.ErrNoPacket
 +	}
 +}
 +
 +func (p *tsubasaPacketIO) WritePacket(pkt []byte) error {
++	if !p.ready.Load() {
++		return nil
++	}
 +	select {
 +	case <-p.done:
 +		return nil
@@ -1068,10 +1192,10 @@ index 0000000..267a107
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..349b7be
+index 0000000..22454e9
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,622 @@
 +package outbound
 +
 +import (
@@ -1128,6 +1252,22 @@ index 0000000..349b7be
 +		{name: "negative keepalive", mutate: func(o *TsubasaOption) { o.Keepalive = -1 }, wantErr: true},
 +		{name: "negative handshake timeout", mutate: func(o *TsubasaOption) { o.HandshakeTimeout = -1 }, wantErr: true},
 +		{name: "bad paths on tcp", mutate: func(o *TsubasaOption) { o.Transport = "faketcp"; o.Paths = 2 }, wantErr: true},
++		{name: "bad tcp port", mutate: func(o *TsubasaOption) { o.TCPPort = 70000 }, wantErr: true},
++		{name: "negative tcp port", mutate: func(o *TsubasaOption) { o.TCPPort = -1 }, wantErr: true},
++		{name: "valid tuning options", mutate: func(o *TsubasaOption) {
++			o.TCPPort = 443
++			o.Failover = 10
++			o.ReorderDepth = 512
++			o.ReorderHold = 60
++			o.FEC = true
++			o.FECMin = 2
++			o.FECMax = 8
++		}},
++		{name: "negative failover", mutate: func(o *TsubasaOption) { o.Failover = -1 }, wantErr: true},
++		{name: "negative reorder depth", mutate: func(o *TsubasaOption) { o.ReorderDepth = -1 }, wantErr: true},
++		{name: "negative reorder hold", mutate: func(o *TsubasaOption) { o.ReorderHold = -1 }, wantErr: true},
++		{name: "negative fec max", mutate: func(o *TsubasaOption) { o.FECMax = -1 }, wantErr: true},
++		{name: "fec min exceeds max", mutate: func(o *TsubasaOption) { o.FEC = true; o.FECMin = 6; o.FECMax = 4 }, wantErr: true},
 +		{name: "bad window", mutate: func(o *TsubasaOption) { o.Window = "500-200" }, wantErr: true},
 +		{name: "bad policy", mutate: func(o *TsubasaOption) { o.Policy = "unknown" }, wantErr: true},
 +		{name: "bad ip", mutate: func(o *TsubasaOption) { o.Ip = "not-an-ip" }, wantErr: true},
@@ -1383,14 +1523,32 @@ index 0000000..349b7be
 +	go func() { _ = srv.Run(ctx) }()
 +
 +	port := rawLn.Addr().(*net.TCPAddr).Port
-+	for _, transport := range []string{"tcp", "auto"} {
-+		t.Run(transport, func(t *testing.T) {
++	unusedUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++	if err != nil {
++		t.Fatalf("ListenUDP unused: %v", err)
++	}
++	unusedUDPPort := unusedUDP.LocalAddr().(*net.UDPAddr).Port
++	_ = unusedUDP.Close()
++
++	subcases := []struct {
++		name      string
++		transport string
++		udpPort   int
++		tcpPort   int
++	}{
++		{name: "tcp", transport: "tcp", udpPort: port},
++		{name: "auto", transport: "auto", udpPort: port},
++		{name: "auto-separate-tcp-port", transport: "auto", udpPort: unusedUDPPort, tcpPort: port},
++	}
++	for _, sc := range subcases {
++		t.Run(sc.name, func(t *testing.T) {
 +			out, err := NewTsubasa(TsubasaOption{
-+				Name:             "tcp-" + transport,
++				Name:             "tcp-" + sc.name,
 +				Server:           "127.0.0.1",
-+				Port:             port,
++				Port:             sc.udpPort,
++				TCPPort:          sc.tcpPort,
 +				Password:         pw,
-+				Transport:        transport,
++				Transport:        sc.transport,
 +				SNI:              "tsubasa.test",
 +				SkipCertVerify:   true,
 +				HandshakeTimeout: 12,
@@ -1408,11 +1566,11 @@ index 0000000..349b7be
 +				DstPort: 7780,
 +			})
 +			if err != nil {
-+				t.Fatalf("DialContext(%s): %v", transport, err)
++				t.Fatalf("DialContext(%s): %v", sc.name, err)
 +			}
 +			defer cConn.Close()
 +
-+			msg := []byte("hello stream " + transport)
++			msg := []byte("hello stream " + sc.name)
 +			if _, err := cConn.Write(msg); err != nil {
 +				t.Fatalf("Write: %v", err)
 +			}
@@ -1438,14 +1596,14 @@ index 0000000..349b7be
 +	lastAddr string
 +}
 +
-+func (f *fakeStreamClient) Start(context.Context) error  { return nil }
-+func (f *fakeStreamClient) Stats() relay.Stats           { return relay.Stats{} }
-+func (f *fakeStreamClient) Hops() []link.HopStatus       { return nil }
-+func (f *fakeStreamClient) ActiveServer() int            { return 0 }
-+func (f *fakeStreamClient) ServerCount() int             { return 1 }
-+func (f *fakeStreamClient) SwitchTo(int) error           { return nil }
-+func (f *fakeStreamClient) StreamsAvailable() bool       { return f.streamsOK }
-+func (f *fakeStreamClient) DatagramsAvailable() bool     { return f.dgOK }
++func (f *fakeStreamClient) Start(context.Context) error { return nil }
++func (f *fakeStreamClient) Stats() relay.Stats          { return relay.Stats{} }
++func (f *fakeStreamClient) Hops() []link.HopStatus      { return nil }
++func (f *fakeStreamClient) ActiveServer() int           { return 0 }
++func (f *fakeStreamClient) ServerCount() int            { return 1 }
++func (f *fakeStreamClient) SwitchTo(int) error          { return nil }
++func (f *fakeStreamClient) StreamsAvailable() bool      { return f.streamsOK }
++func (f *fakeStreamClient) DatagramsAvailable() bool    { return f.dgOK }
 +func (f *fakeStreamClient) OpenStream(addr string) (net.Conn, error) {
 +	f.openCalled = true
 +	f.lastAddr = addr
@@ -1550,16 +1708,10 @@ index 0000000..349b7be
 +	if string(reply) != "ping" {
 +		t.Fatalf("stream reply mismatch: %q", reply)
 +	}
-+	_ = conn.Close()
-+
-+	fc.openErr = relay.ErrNoStreams
-+	if _, err := out.DialContext(context.Background(), &C.Metadata{
-+		NetWork: C.TCP,
-+		DstIP:   netip.MustParseAddr("10.9.0.1"),
-+		DstPort: 80,
-+	}); err == nil || errors.Is(err, relay.ErrNoStreams) {
-+		t.Fatalf("expected L3 fallback attempt when ErrNoStreams, got %v", err)
++	if out.runDevice.Load() {
++		t.Fatal("expected L3 stack to stay lazy-unstarted while using OpenStream")
 +	}
++	_ = conn.Close()
 +
 +	pc, err := out.ListenPacketContext(context.Background(), &C.Metadata{
 +		NetWork: C.UDP,
@@ -1570,6 +1722,23 @@ index 0000000..349b7be
 +		t.Fatalf("ListenPacketContext datagram: %v", err)
 +	}
 +	defer pc.Close()
++	if out.runDevice.Load() {
++		t.Fatal("expected L3 stack to stay lazy-unstarted while using OpenUDP")
++	}
++
++	fc.openErr = relay.ErrNoStreams
++	l3Ctx, l3Cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer l3Cancel()
++	if _, err := out.DialContext(l3Ctx, &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   netip.MustParseAddr("10.9.0.1"),
++		DstPort: 80,
++	}); err == nil || errors.Is(err, relay.ErrNoStreams) {
++		t.Fatalf("expected L3 fallback attempt when ErrNoStreams, got %v", err)
++	}
++	if !out.runDevice.Load() {
++		t.Fatal("expected L3 stack to start lazily when falling back to L3")
++	}
 +
 +	dst := &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}
 +	if _, err := pc.WriteTo([]byte("dns-q"), dst); err != nil {
@@ -1597,6 +1766,58 @@ index 0000000..349b7be
 +		t.Fatalf("expected deadline exceeded, got %v", err)
 +	}
 +}
++
++func TestTsubasaPacketIOFastPathAndTimerReuse(t *testing.T) {
++	out, err := NewTsubasa(TsubasaOption{
++		Name:     "pio-test",
++		Server:   "127.0.0.1",
++		Port:     15300,
++		Password: "pw",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer out.Close()
++
++	// WritePacket before L3 starts is a safe no-op.
++	if err := out.packetIO.WritePacket([]byte{0x45, 0x00}); err != nil {
++		t.Fatalf("WritePacket unready: %v", err)
++	}
++
++	out.packetIO.enqueue([]byte("pkt-1"))
++	out.packetIO.enqueue([]byte("pkt-2"))
++	got1, err := out.packetIO.ReadPacket()
++	if err != nil || string(got1) != "pkt-1" {
++		t.Fatalf("ReadPacket 1: got=%q err=%v", got1, err)
++	}
++	got2, err := out.packetIO.ReadPacket()
++	if err != nil || string(got2) != "pkt-2" {
++		t.Fatalf("ReadPacket 2: got=%q err=%v", got2, err)
++	}
++	if out.packetIO.readTimer != nil {
++		t.Fatal("expected fast-path ReadPacket to avoid allocating timer")
++	}
++
++	// Empty queue allocates reusable timer once and returns ErrNoPacket.
++	if _, err := out.packetIO.ReadPacket(); !errors.Is(err, relay.ErrNoPacket) {
++		t.Fatalf("expected ErrNoPacket on empty queue, got %v", err)
++	}
++	firstTimer := out.packetIO.readTimer
++	if firstTimer == nil {
++		t.Fatal("expected slow-path ReadPacket to initialize reusable timer")
++	}
++	if _, err := out.packetIO.ReadPacket(); !errors.Is(err, relay.ErrNoPacket) {
++		t.Fatalf("expected ErrNoPacket on second empty read, got %v", err)
++	}
++	if out.packetIO.readTimer != firstTimer {
++		t.Fatal("expected ReadPacket to reuse existing timer")
++	}
++
++	w := tsubasaLogWriter{name: "pio-test"}
++	if n, err := w.Write([]byte("line1\n\nline2\n")); err != nil || n != len("line1\n\nline2\n") {
++		t.Fatalf("tsubasaLogWriter.Write: n=%d err=%v", n, err)
++	}
++}
 diff --git a/adapter/parser.go b/adapter/parser.go
 index 68bccdb..8aa7e43 100644
 --- a/adapter/parser.go
@@ -1616,10 +1837,10 @@ index 68bccdb..8aa7e43 100644
  		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
  	}
 diff --git a/common/convert/converter.go b/common/convert/converter.go
-index 2db43ca..d8f6f9c 100644
+index 2db43ca..4a82df2 100644
 --- a/common/convert/converter.go
 +++ b/common/convert/converter.go
-@@ -706,6 +706,80 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -706,6 +706,180 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  
  				proxies = append(proxies, mieru)
  			}
@@ -1667,18 +1888,94 @@ index 2db43ca..d8f6f9c 100644
 +				continue
 +			}
 +
++			var tcpPort int
++			if raw := strings.TrimSpace(query.Get("tcp-port")); raw != "" {
++				n, perr := strconv.Atoi(raw)
++				if perr != nil || n <= 0 || n > 0xFFFF {
++					continue
++				}
++				tcpPort = n
++			}
++			var paths int
++			if raw := strings.TrimSpace(query.Get("paths")); raw != "" {
++				n, perr := strconv.Atoi(raw)
++				if perr != nil || n <= 0 {
++					continue
++				}
++				paths = n
++			}
++			policy := strings.ToLower(strings.TrimSpace(query.Get("policy")))
++			switch policy {
++			case "", "auto", "padup", "pad-up", "pad", "split":
++			default:
++				continue
++			}
++			var reorderHold int
++			hasReorderHold := false
++			if raw := strings.TrimSpace(query.Get("reorder-hold")); raw != "" {
++				n, perr := strconv.Atoi(raw)
++				if perr != nil || n < 0 {
++					continue
++				}
++				reorderHold = n
++				hasReorderHold = true
++			}
++			var fecMax int
++			if raw := strings.TrimSpace(query.Get("fec-max")); raw != "" {
++				n, perr := strconv.Atoi(raw)
++				if perr != nil || n <= 0 {
++					continue
++				}
++				fecMax = n
++			}
++			var failover int
++			if raw := strings.TrimSpace(query.Get("failover")); raw != "" {
++				n, perr := strconv.Atoi(raw)
++				if perr != nil || n <= 0 {
++					continue
++				}
++				failover = n
++			}
++			var streamsTCP *bool
++			switch strings.ToLower(strings.TrimSpace(query.Get("streams-tcp"))) {
++			case "":
++			case "1", "true":
++				v := true
++				streamsTCP = &v
++			case "0", "false":
++				v := false
++				streamsTCP = &v
++			default:
++				continue
++			}
++			var streamsUDP *bool
++			switch strings.ToLower(strings.TrimSpace(query.Get("streams-udp"))) {
++			case "":
++			case "1", "true":
++				v := true
++				streamsUDP = &v
++			case "0", "false":
++				v := false
++				streamsUDP = &v
++			default:
++				continue
++			}
++
 +			remarks := link.Fragment
 +			if remarks == "" {
 +				remarks = fmt.Sprintf("%s:%s", server, portStr)
 +			}
 +			name := uniqueName(names, remarks)
-+			tsubasa := make(map[string]any, 12)
++			tsubasa := make(map[string]any, 20)
 +			tsubasa["name"] = name
 +			tsubasa["type"] = "tsubasa"
 +			tsubasa["server"] = server
 +			tsubasa["port"] = portStr
 +			tsubasa["password"] = password
 +			tsubasa["udp"] = true
++			if tcpPort > 0 {
++				tsubasa["tcp-port"] = tcpPort
++			}
 +			if transport != "" {
 +				tsubasa["transport"] = transport
 +			}
@@ -1695,29 +1992,64 @@ index 2db43ca..d8f6f9c 100644
 +			if fec := strings.ToLower(strings.TrimSpace(query.Get("fec"))); fec == "1" || fec == "true" {
 +				tsubasa["fec"] = true
 +			}
++			if paths > 0 {
++				tsubasa["paths"] = paths
++			}
++			if win := strings.TrimSpace(query.Get("window")); win != "" {
++				tsubasa["window"] = win
++			}
++			if policy != "" {
++				tsubasa["policy"] = policy
++			}
++			if hasReorderHold {
++				tsubasa["reorder-hold"] = reorderHold
++			}
++			if fecMax > 0 {
++				tsubasa["fec-max"] = fecMax
++			}
++			if failover > 0 {
++				tsubasa["failover"] = failover
++			}
++			if streamsTCP != nil {
++				tsubasa["streams-tcp"] = *streamsTCP
++			}
++			if streamsUDP != nil {
++				tsubasa["streams-udp"] = *streamsUDP
++			}
 +
 +			proxies = append(proxies, tsubasa)
  		}
  	}
  
 diff --git a/common/convert/converter_test.go b/common/convert/converter_test.go
-index c33fb91..162092d 100644
+index c33fb91..e727edb 100644
 --- a/common/convert/converter_test.go
 +++ b/common/convert/converter_test.go
-@@ -329,3 +329,57 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
+@@ -2,6 +2,7 @@ package convert_test
+ 
+ import (
+ 	"encoding/base64"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/metacubex/mihomo/adapter"
+@@ -329,3 +330,69 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
  	_, err = adapter.ParseProxy(proxies[0])
  	assert.NoError(t, err)
  }
 +
 +func TestConvertsV2RayTsubasa(t *testing.T) {
-+	full := "tsubasa://secret@tokyo.example:443?transport=tcp&obfs=tls&sni=www.example.com&insecure=1&fec=1#Tokyo"
++	full := "tsubasa://secret@tokyo.example:15300?transport=auto&tcp-port=443&obfs=tls&sni=www.example.com&insecure=1&fec=1&fec-max=8&paths=4&window=340-560&policy=padup&reorder-hold=60&failover=10&streams-tcp=0&streams-udp=1#Tokyo"
 +	minimal := "tsubasa://pw1@1.2.3.4:15300"
 +	colonPw := "tsubasa://user:pass@host.example:15300?obfs=plain#Colon"
 +	v6 := "tsubasa://pw2@[::1]:15300"
 +	badTransport := "tsubasa://pw@host.example:15300?transport=quic#Bad"
 +	badObfs := "tsubasa://pw@host.example:15300?obfs=xor#BadObfs"
++	badTCPPort := "tsubasa://pw@host.example:15300?tcp-port=99999#BadTCPPort"
++	badPolicy := "tsubasa://pw@host.example:15300?policy=bogus#BadPolicy"
++	badStreamsUDP := "tsubasa://pw@host.example:15300?streams-udp=maybe#BadStreamsUDP"
 +
-+	input := full + "\n" + minimal + "\n" + colonPw + "\n" + v6 + "\n" + badTransport + "\n" + badObfs
++	input := strings.Join([]string{full, minimal, colonPw, v6, badTransport, badObfs, badTCPPort, badPolicy, badStreamsUDP}, "\n")
 +	for _, payload := range []string{input, base64.StdEncoding.EncodeToString([]byte(input))} {
 +		proxies, err := ConvertsV2Ray([]byte(payload))
 +		assert.NoError(t, err)
@@ -1729,15 +2061,24 @@ index c33fb91..162092d 100644
 +			"name":             "Tokyo",
 +			"type":             "tsubasa",
 +			"server":           "tokyo.example",
-+			"port":             "443",
++			"port":             "15300",
++			"tcp-port":         443,
 +			"password":         "secret",
 +			"udp":              true,
-+			"transport":        "tcp",
++			"transport":        "auto",
 +			"obfs":             true,
 +			"obfs-prefix":      "tls",
 +			"sni":              "www.example.com",
 +			"skip-cert-verify": true,
 +			"fec":              true,
++			"fec-max":          8,
++			"paths":            4,
++			"window":           "340-560",
++			"policy":           "padup",
++			"reorder-hold":     60,
++			"failover":         10,
++			"streams-tcp":      false,
++			"streams-udp":      true,
 +		}, proxies[0])
 +
 +		assert.Equal(t, map[string]any{
