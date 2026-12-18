@@ -225,10 +225,10 @@ index 0000000..01af9ea
 +}
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..e5d45b2
+index 0000000..8ffbb63
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,1940 @@
+@@ -0,0 +1,2111 @@
 +package outbound
 +
 +import (
@@ -551,6 +551,12 @@ index 0000000..e5d45b2
 +	if usesProxyDialer && (tp == "faketcp" || tp == "faketcp-auto") {
 +		return nil, fmt.Errorf("tsubasa: transport %q cannot be used with dialer-proxy because fake-TCP opens raw sockets", tp)
 +	}
++	if (tp == "faketcp" || tp == "faketcp-auto") && (option.Interface != "" || option.RoutingMark != 0) {
++		return nil, fmt.Errorf("tsubasa: transport %q cannot honor interface-name or routing-mark because fake-TCP opens raw sockets without socket control", tp)
++	}
++	if tp == "faketcp" || tp == "faketcp-auto" {
++		log.Warnln("[Tsubasa](%s) transport %q bypasses interface binding and may loop when TUN routing is active; prefer udp or tcp", option.Name, tp)
++	}
 +	obfsEnabled, obfsPrefix, err := parseTsubasaObfs(option.Obfs, option.ObfsPrefix)
 +	if err != nil {
 +		return nil, err
@@ -825,12 +831,44 @@ index 0000000..e5d45b2
 +	}
 +}
 +
-+// Reset drops the current relay session and starts a new one so a network
-+// change picks up fresh routes, sockets and DNS answers without waiting for
-+// relay failover.
++// Reset re-handshakes the current relay session so existing streams survive a
++// network change; when that is not possible it drops the session and starts a
++// new one so fresh routes, sockets and DNS answers are picked up without
++// waiting for relay failover.
 +func (t *Tsubasa) Reset() {
 +	t.resetMu.Lock()
 +	defer t.resetMu.Unlock()
++	if t.runCtx.Err() != nil {
++		return
++	}
++	if t.tryRehandshake() {
++		return
++	}
++	t.resetLocked()
++}
++
++func (t *Tsubasa) tryRehandshake() bool {
++	t.gateMu.Lock()
++	t.clientMu.Lock()
++	client, _ := t.client.(*relay.Client)
++	ready := client != nil && client.ServerCount() >= 2 && !t.starting && t.retryCancel == nil && t.startCancel == nil
++	t.clientMu.Unlock()
++	t.gateMu.Unlock()
++	if !ready {
++		return false
++	}
++	log.Infoln("[Tsubasa](%s) re-handshaking after network change", t.name)
++	if err := client.SwitchTo(1 - client.ActiveServer()); err != nil {
++		log.Warnln("[Tsubasa](%s) in-place re-handshake failed (%v), reconnecting from scratch", t.name, err)
++		return false
++	}
++	if t.runCtx.Err() == nil {
++		log.Infoln("[Tsubasa](%s) re-handshake complete; existing streams kept", t.name)
++	}
++	return true
++}
++
++func (t *Tsubasa) resetLocked() {
 +	if t.runCtx.Err() != nil {
 +		return
 +	}
@@ -1013,6 +1051,11 @@ index 0000000..e5d45b2
 +}
 +
 +func (t *Tsubasa) startPacket(waitCtx context.Context, cfg relay.Config, token uint64) (relay.Transport, context.CancelFunc, *tsubasaPacketGate, error) {
++	if t.transport == "faketcp" || t.transport == "faketcp-auto" {
++		if err := tsubasaFakeTCPRoutingConflict(); err != nil {
++			return nil, nil, nil, err
++		}
++	}
 +	var (
 +		udpAddr  *net.UDPAddr
 +		udpProxy *tsubasaUDPProxy
@@ -1040,7 +1083,9 @@ index 0000000..e5d45b2
 +		}
 +		return nil, nil, nil, err
 +	}
-+	cli := relay.NewPacketClient(gate, []*net.UDPAddr{udpAddr}, cfg, t.keepalive)
++	// Two slots for the same address let Reset re-handshake in place through
++	// relay.Client.SwitchTo while keeping streams on the same server string.
++	cli := relay.NewPacketClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, cfg, t.keepalive)
 +	client, cancel, err := t.launchClient(waitCtx, cli)
 +	if err != nil {
 +		gate.stopReading()
@@ -1061,6 +1106,13 @@ index 0000000..e5d45b2
 +
 +func (t *Tsubasa) usesDialerProxy() bool {
 +	return t.option.DialerProxy != "" || t.option.DialerForAPI != nil
++}
++
++func tsubasaFakeTCPRoutingConflict() error {
++	if dialer.DefaultInterface.Load() != "" || dialer.DefaultRoutingMark.Load() != 0 || dialer.DefaultInterfaceFinder.Load() != nil {
++		return errors.New("tsubasa: fake-TCP cannot run while interface routing or TUN is active because relay opens raw sockets without socket control")
++	}
++	return nil
 +}
 +
 +func (t *Tsubasa) startStream(waitCtx context.Context, cfg relay.Config, token uint64) (relay.Transport, context.CancelFunc, *tsubasaPacketGate, error) {
@@ -1146,6 +1198,9 @@ index 0000000..e5d45b2
 +		if err != nil {
 +			return nil, err
 +		}
++		if tc, ok := c.(*net.TCPConn); ok {
++			_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3})
++		}
 +		if tlsConf == nil {
 +			return c, nil
 +		}
@@ -1176,14 +1231,15 @@ index 0000000..e5d45b2
 +}
 +
 +type tsubasaUDPProxyPeer struct {
-+	proxy *tsubasaUDPProxy
-+	src   *net.UDPAddr
-+	key   string
-+	conn  net.Conn
-+	send  chan []byte
-+	done  chan struct{}
-+	last  atomic.Int64
-+	once  sync.Once
++	proxy  *tsubasaUDPProxy
++	src    *net.UDPAddr
++	key    string
++	conn   net.Conn
++	connMu sync.Mutex
++	send   chan []byte
++	done   chan struct{}
++	last   atomic.Int64
++	once   sync.Once
 +}
 +
 +func newTsubasaUDPProxy(parent context.Context, target string, d C.Dialer) (*tsubasaUDPProxy, error) {
@@ -1219,50 +1275,63 @@ index 0000000..e5d45b2
 +		if err != nil {
 +			return
 +		}
-+		pkt := append([]byte(nil), buf[:n]...)
++		pkt := pool.Get(n)
++		copy(pkt, buf[:n])
 +		key := src.String()
 +		p.mu.Lock()
 +		closed := p.closed
 +		peer := p.peers[key]
 +		p.mu.Unlock()
 +		if closed {
++			_ = pool.Put(pkt)
 +			return
 +		}
 +		if peer == nil {
-+			conn, derr := p.dialer.DialContext(p.ctx, "udp", p.target)
-+			if derr != nil {
-+				log.Debugln("[Tsubasa] udp proxy dial %s: %v", p.target, derr)
-+				continue
++			peer = &tsubasaUDPProxyPeer{
++				proxy: p,
++				src:   src,
++				key:   key,
++				send:  make(chan []byte, tsubasaUDPProxyQueue),
++				done:  make(chan struct{}),
 +			}
++			peer.last.Store(time.Now().UnixNano())
 +			p.mu.Lock()
 +			if p.closed {
 +				p.mu.Unlock()
-+				_ = conn.Close()
++				_ = pool.Put(pkt)
 +				return
 +			}
 +			if existing := p.peers[key]; existing != nil {
 +				p.mu.Unlock()
-+				_ = conn.Close()
++				_ = pool.Put(pkt)
 +				peer = existing
 +			} else {
-+				peer = &tsubasaUDPProxyPeer{
-+					proxy: p,
-+					src:   src,
-+					key:   key,
-+					conn:  conn,
-+					send:  make(chan []byte, tsubasaUDPProxyQueue),
-+					done:  make(chan struct{}),
-+				}
-+				peer.last.Store(time.Now().UnixNano())
 +				p.peers[key] = peer
-+				p.wg.Add(2)
-+				go peer.writeLoop()
-+				go peer.readLoop()
++				p.wg.Add(1)
++				go p.dialPeer(peer)
 +				p.mu.Unlock()
 +			}
 +		}
-+		peer.enqueue(pkt)
++		if !peer.enqueue(pkt) {
++			_ = pool.Put(pkt)
++		}
 +	}
++}
++
++func (p *tsubasaUDPProxy) dialPeer(peer *tsubasaUDPProxyPeer) {
++	defer p.wg.Done()
++	conn, err := p.dialer.DialContext(p.ctx, "udp", p.target)
++	if err != nil {
++		log.Debugln("[Tsubasa] udp proxy dial %s: %v", p.target, err)
++		p.removePeer(peer)
++		return
++	}
++	if !peer.setConn(conn) {
++		return
++	}
++	p.wg.Add(2)
++	go peer.writeLoop(conn)
++	go peer.readLoop(conn)
 +}
 +
 +func (p *tsubasaUDPProxy) sweepLoop() {
@@ -1319,21 +1388,24 @@ index 0000000..e5d45b2
 +	})
 +}
 +
-+func (peer *tsubasaUDPProxyPeer) enqueue(pkt []byte) {
++func (peer *tsubasaUDPProxyPeer) enqueue(pkt []byte) bool {
 +	select {
 +	case <-peer.done:
-+		return
++		return false
 +	default:
 +	}
 +	peer.last.Store(time.Now().UnixNano())
 +	select {
 +	case peer.send <- pkt:
++		return true
 +	case <-peer.done:
++		return false
 +	default:
++		return false
 +	}
 +}
 +
-+func (peer *tsubasaUDPProxyPeer) writeLoop() {
++func (peer *tsubasaUDPProxyPeer) writeLoop(conn net.Conn) {
 +	defer peer.proxy.wg.Done()
 +	defer peer.proxy.removePeer(peer)
 +	for {
@@ -1341,7 +1413,9 @@ index 0000000..e5d45b2
 +		case <-peer.done:
 +			return
 +		case pkt := <-peer.send:
-+			if _, err := peer.conn.Write(pkt); err != nil {
++			_, err := conn.Write(pkt)
++			_ = pool.Put(pkt)
++			if err != nil {
 +				return
 +			}
 +			peer.last.Store(time.Now().UnixNano())
@@ -1349,12 +1423,12 @@ index 0000000..e5d45b2
 +	}
 +}
 +
-+func (peer *tsubasaUDPProxyPeer) readLoop() {
++func (peer *tsubasaUDPProxyPeer) readLoop(conn net.Conn) {
 +	defer peer.proxy.wg.Done()
 +	defer peer.proxy.removePeer(peer)
 +	buf := make([]byte, 65535)
 +	for {
-+		n, err := peer.conn.Read(buf)
++		n, err := conn.Read(buf)
 +		if err != nil {
 +			return
 +		}
@@ -1368,8 +1442,27 @@ index 0000000..e5d45b2
 +func (peer *tsubasaUDPProxyPeer) close() {
 +	peer.once.Do(func() {
 +		close(peer.done)
-+		_ = peer.conn.Close()
++		peer.connMu.Lock()
++		conn := peer.conn
++		peer.conn = nil
++		peer.connMu.Unlock()
++		if conn != nil {
++			_ = conn.Close()
++		}
 +	})
++}
++
++func (peer *tsubasaUDPProxyPeer) setConn(conn net.Conn) bool {
++	peer.connMu.Lock()
++	defer peer.connMu.Unlock()
++	select {
++	case <-peer.done:
++		_ = conn.Close()
++		return false
++	default:
++		peer.conn = conn
++		return true
++	}
 +}
 +
 +func (t *Tsubasa) pumpStack(done chan struct{}) {
@@ -1686,6 +1779,8 @@ index 0000000..e5d45b2
 +	closeOnce sync.Once
 +	readMu    sync.Mutex
 +	readTimer *time.Timer
++	writeMu   sync.Mutex
++	writeBuf  [1][]byte
 +	gateMu    sync.Mutex
 +	gate      *tsubasaPacketGate
 +	dropped   atomic.Uint64
@@ -1701,11 +1796,14 @@ index 0000000..e5d45b2
 +}
 +
 +func (p *tsubasaPacketIO) enqueue(pkt []byte) {
-+	copied := append([]byte(nil), pkt...)
++	buf := pool.Get(len(pkt))
++	copy(buf, pkt)
 +	select {
-+	case p.q <- copied:
++	case p.q <- buf:
 +	case <-p.done:
++		_ = pool.Put(buf)
 +	default:
++		_ = pool.Put(buf)
 +		if n := p.dropped.Add(1); n == 1 || n%1024 == 0 {
 +			log.Debugln("[Tsubasa](%s) packet queue full: dropped %d packet(s)", p.name, n)
 +		}
@@ -1729,10 +1827,10 @@ index 0000000..e5d45b2
 +	}
 +	select {
 +	case pkt := <-p.q:
-+		p.readTimer.Stop()
++		stopTsubasaTimer(p.readTimer)
 +		return pkt, nil
 +	case <-p.done:
-+		p.readTimer.Stop()
++		stopTsubasaTimer(p.readTimer)
 +		return nil, relay.ErrNoPacket
 +	case <-p.readTimer.C:
 +		return nil, relay.ErrNoPacket
@@ -1748,7 +1846,12 @@ index 0000000..e5d45b2
 +		return nil
 +	default:
 +	}
-+	if _, err := p.tun.Write([][]byte{pkt}, 0); err != nil {
++	p.writeMu.Lock()
++	p.writeBuf[0] = pkt
++	_, err := p.tun.Write(p.writeBuf[:], 0)
++	p.writeBuf[0] = nil
++	p.writeMu.Unlock()
++	if err != nil {
 +		if errors.Is(err, os.ErrClosed) || errors.Is(err, net.ErrClosed) {
 +			return err
 +		}
@@ -1787,6 +1890,7 @@ index 0000000..e5d45b2
 +	cond    *sync.Cond
 +	stale   bool
 +	readers int
++	last    []byte
 +}
 +
 +func newTsubasaPacketGate(parent *tsubasaPacketIO) *tsubasaPacketGate {
@@ -1795,9 +1899,17 @@ index 0000000..e5d45b2
 +	return gate
 +}
 +
++func (g *tsubasaPacketGate) releaseLastLocked() {
++	if g.last != nil {
++		_ = pool.Put(g.last)
++		g.last = nil
++	}
++}
++
 +func (g *tsubasaPacketGate) ReadPacket() ([]byte, error) {
 +	g.mu.Lock()
 +	if g.stale {
++		g.releaseLastLocked()
 +		g.mu.Unlock()
 +		return nil, net.ErrClosed
 +	}
@@ -1808,10 +1920,19 @@ index 0000000..e5d45b2
 +	g.readers--
 +	g.cond.Broadcast()
 +	stale := g.stale
-+	g.mu.Unlock()
 +	if stale {
++		if pkt != nil {
++			_ = pool.Put(pkt)
++		}
++		g.releaseLastLocked()
++		g.mu.Unlock()
 +		return nil, net.ErrClosed
 +	}
++	g.releaseLastLocked()
++	if err == nil {
++		g.last = pkt
++	}
++	g.mu.Unlock()
 +	return pkt, err
 +}
 +
@@ -1831,6 +1952,7 @@ index 0000000..e5d45b2
 +	for g.readers > 0 {
 +		g.cond.Wait()
 +	}
++	g.releaseLastLocked()
 +	g.mu.Unlock()
 +}
 +
@@ -1867,6 +1989,33 @@ index 0000000..e5d45b2
 +	wg         sync.WaitGroup
 +}
 +
++var tsubasaReadTimerPool = sync.Pool{
++	New: func() any { return time.NewTimer(time.Hour) },
++}
++
++func acquireTsubasaReadTimer() *time.Timer {
++	timer := tsubasaReadTimerPool.Get().(*time.Timer)
++	stopTsubasaTimer(timer)
++	return timer
++}
++
++func releaseTsubasaReadTimer(timer *time.Timer) {
++	if timer == nil {
++		return
++	}
++	stopTsubasaTimer(timer)
++	tsubasaReadTimerPool.Put(timer)
++}
++
++func stopTsubasaTimer(timer *time.Timer) {
++	if !timer.Stop() {
++		select {
++		case <-timer.C:
++		default:
++		}
++	}
++}
++
 +func newTsubasaDatagramPacketConn(parent context.Context, opener tsubasaDatagramOpener) *tsubasaDatagramPacketConn {
 +	ctx, cancel := context.WithCancel(parent)
 +	pc := &tsubasaDatagramPacketConn{
@@ -1876,10 +2025,11 @@ index 0000000..e5d45b2
 +		recvCh:     make(chan tsubasaDGItem, tsubasaDatagramRecvCap),
 +		closed:     make(chan struct{}),
 +		flows:      make(map[string]*tsubasaDGFlow),
-+		deadlineCh: make(chan struct{}),
++		deadlineCh: make(chan struct{}, 1),
 +	}
-+	pc.wg.Add(1)
++	pc.wg.Add(2)
 +	go pc.sweepLoop()
++	go pc.watchContext()
 +	return pc
 +}
 +
@@ -1992,18 +2142,13 @@ index 0000000..e5d45b2
 +			return
 +		default:
 +		}
-+		_ = entry.flow.SetReadDeadline(time.Now().Add(10 * time.Second))
 +		data, err := entry.flow.ReadDatagram()
 +		if err != nil {
-+			if errors.Is(err, os.ErrDeadlineExceeded) {
-+				continue
-+			}
 +			return
 +		}
 +		entry.lastRX.Store(time.Now().UnixNano())
-+		copied := append([]byte(nil), data...)
 +		select {
-+		case c.recvCh <- tsubasaDGItem{data: copied, addr: entry.addr}:
++		case c.recvCh <- tsubasaDGItem{data: data, addr: entry.addr}:
 +		case <-c.closed:
 +			return
 +		case <-c.ctx.Done():
@@ -2040,13 +2185,44 @@ index 0000000..e5d45b2
 +	}
 +}
 +
++func (c *tsubasaDatagramPacketConn) watchContext() {
++	defer c.wg.Done()
++	select {
++	case <-c.ctx.Done():
++		c.closeFlows()
++	case <-c.closed:
++	}
++}
++
++func (c *tsubasaDatagramPacketConn) closeFlows() {
++	c.mu.Lock()
++	flows := make([]*tsubasaDGFlow, 0, len(c.flows))
++	for _, f := range c.flows {
++		flows = append(flows, f)
++	}
++	clear(c.flows)
++	c.mu.Unlock()
++	for _, f := range flows {
++		_ = f.flow.Close()
++	}
++}
++
 +func (c *tsubasaDatagramPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 +	for {
 +		c.mu.Lock()
 +		deadline := c.deadline
-+		deadlineCh := c.deadlineCh
++		select {
++		case <-c.deadlineCh:
++		default:
++		}
 +		c.mu.Unlock()
 +
++		select {
++		case item := <-c.recvCh:
++			n := copy(p, item.data)
++			return n, item.addr, nil
++		default:
++		}
 +		var timeout <-chan time.Time
 +		var timer *time.Timer
 +		if !deadline.IsZero() {
@@ -2060,32 +2236,34 @@ index 0000000..e5d45b2
 +					return 0, nil, os.ErrDeadlineExceeded
 +				}
 +			}
-+			timer = time.NewTimer(wait)
++			timer = acquireTsubasaReadTimer()
++			timer.Reset(wait)
 +			timeout = timer.C
 +		}
 +
 +		select {
 +		case item := <-c.recvCh:
 +			if timer != nil {
-+				timer.Stop()
++				releaseTsubasaReadTimer(timer)
 +			}
 +			n := copy(p, item.data)
 +			return n, item.addr, nil
 +		case <-c.closed:
 +			if timer != nil {
-+				timer.Stop()
++				releaseTsubasaReadTimer(timer)
 +			}
 +			return 0, nil, net.ErrClosed
 +		case <-c.ctx.Done():
 +			if timer != nil {
-+				timer.Stop()
++				releaseTsubasaReadTimer(timer)
 +			}
 +			return 0, nil, net.ErrClosed
-+		case <-deadlineCh:
++		case <-c.deadlineCh:
 +			if timer != nil {
-+				timer.Stop()
++				releaseTsubasaReadTimer(timer)
 +			}
 +		case <-timeout:
++			releaseTsubasaReadTimer(timer)
 +			return 0, nil, os.ErrDeadlineExceeded
 +		}
 +	}
@@ -2134,16 +2312,7 @@ index 0000000..e5d45b2
 +	c.closeOnce.Do(func() {
 +		close(c.closed)
 +		c.cancel()
-+		c.mu.Lock()
-+		flows := make([]*tsubasaDGFlow, 0, len(c.flows))
-+		for _, f := range c.flows {
-+			flows = append(flows, f)
-+		}
-+		clear(c.flows)
-+		c.mu.Unlock()
-+		for _, f := range flows {
-+			_ = f.flow.Close()
-+		}
++		c.closeFlows()
 +	})
 +	c.wg.Wait()
 +	return nil
@@ -2160,8 +2329,10 @@ index 0000000..e5d45b2
 +func (c *tsubasaDatagramPacketConn) SetReadDeadline(t time.Time) error {
 +	c.mu.Lock()
 +	c.deadline = t
-+	close(c.deadlineCh)
-+	c.deadlineCh = make(chan struct{})
++	select {
++	case c.deadlineCh <- struct{}{}:
++	default:
++	}
 +	c.mu.Unlock()
 +	return nil
 +}
@@ -2171,10 +2342,10 @@ index 0000000..e5d45b2
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..ca7f2df
+index 0000000..814e037
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,1251 @@
+@@ -0,0 +1,1484 @@
 +package outbound
 +
 +import (
@@ -2252,6 +2423,8 @@ index 0000000..ca7f2df
 +		{name: "negative autotune", mutate: func(o *TsubasaOption) { o.Autotune = -1 }, wantErr: true},
 +		{name: "faketcp with dialer proxy", mutate: func(o *TsubasaOption) { o.Transport = "faketcp"; o.DialerProxy = "proxy" }, wantErr: true},
 +		{name: "faketcp auto with dialer", mutate: func(o *TsubasaOption) { o.Transport = "faketcp-auto"; o.DialerForAPI = &fakeUDPDialer{} }, wantErr: true},
++		{name: "faketcp with interface", mutate: func(o *TsubasaOption) { o.Transport = "faketcp"; o.Interface = "eth0" }, wantErr: true},
++		{name: "faketcp with routing mark", mutate: func(o *TsubasaOption) { o.Transport = "faketcp-auto"; o.RoutingMark = 255 }, wantErr: true},
 +		{name: "fec min exceeds max", mutate: func(o *TsubasaOption) { o.FEC = true; o.FECMin = 6; o.FECMax = 4 }, wantErr: true},
 +		{name: "bad window", mutate: func(o *TsubasaOption) { o.Window = "500-200" }, wantErr: true},
 +		{name: "bad policy", mutate: func(o *TsubasaOption) { o.Policy = "unknown" }, wantErr: true},
@@ -2603,11 +2776,12 @@ index 0000000..ca7f2df
 +}
 +
 +type fakeDGFlow struct {
-+	recv chan []byte
-+	sent [][]byte
-+	mu   sync.Mutex
-+	done chan struct{}
-+	once sync.Once
++	recv         chan []byte
++	sent         [][]byte
++	mu           sync.Mutex
++	done         chan struct{}
++	once         sync.Once
++	deadlineSets atomic.Int32
 +}
 +
 +func newFakeDGFlow() *fakeDGFlow {
@@ -2634,7 +2808,10 @@ index 0000000..ca7f2df
 +	}
 +}
 +
-+func (f *fakeDGFlow) SetReadDeadline(time.Time) error { return nil }
++func (f *fakeDGFlow) SetReadDeadline(time.Time) error {
++	f.deadlineSets.Add(1)
++	return nil
++}
 +func (f *fakeDGFlow) Close() error {
 +	f.once.Do(func() { close(f.done) })
 +	return nil
@@ -2874,25 +3051,24 @@ index 0000000..ca7f2df
 +
 +	out.Reset()
 +
-+	var after relay.Transport
-+	deadline := time.Now().Add(5 * time.Second)
-+	for time.Now().Before(deadline) {
-+		after = out.activeClient()
-+		if after != nil && after != before {
-+			break
-+		}
-+		time.Sleep(10 * time.Millisecond)
-+	}
-+	if after == nil {
-+		t.Fatal("expected reset to eagerly reconnect")
-+	}
-+	if after == before {
-+		t.Fatal("expected reset to replace the relay client")
++	after := out.activeClient()
++	if after != before {
++		t.Fatal("expected reset to re-handshake in place and keep the relay client")
 +	}
 +	if !out.running.Load() {
 +		t.Fatal("expected outbound to be running after reset")
 +	}
 +	echo("after-reset")
++
++	out.clientMu.Lock()
++	client, _ := out.client.(*relay.Client)
++	out.clientMu.Unlock()
++	if client == nil {
++		t.Fatal("expected a packet relay client after reset")
++	}
++	if client.ServerCount() != 2 || client.ActiveServer() != 1 {
++		t.Fatalf("expected in-place re-handshake to rotate the duplicate server slot: servers=%d active=%d", client.ServerCount(), client.ActiveServer())
++	}
 +}
 +
 +func TestTsubasaResetBeforeStartIsNoop(t *testing.T) {
@@ -3337,6 +3513,67 @@ index 0000000..ca7f2df
 +	}
 +}
 +
++func TestTsubasaDatagramBlockingReadWakesOnClose(t *testing.T) {
++	opener := &fakeDGOpen{}
++	pc := newTsubasaDatagramPacketConn(context.Background(), opener)
++	defer pc.Close()
++	dst := &net.UDPAddr{IP: net.IPv4(10, 9, 0, 1), Port: 53}
++	if _, err := pc.WriteTo([]byte("ping"), dst); err != nil {
++		t.Fatalf("WriteTo: %v", err)
++	}
++	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
++	buf := make([]byte, 16)
++	n, from, err := pc.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != "ping" || from.String() != "10.9.0.1:53" {
++		t.Fatalf("ReadFrom: n=%d buf=%q from=%v err=%v", n, buf[:n], from, err)
++	}
++	later := make(chan struct{})
++	go func() {
++		_ = pc.Close()
++		close(later)
++	}()
++	select {
++	case <-later:
++	case <-time.After(2 * time.Second):
++		t.Fatal("Close blocked behind a datagram reader")
++	}
++	opener.mu.Lock()
++	deadlineSets := opener.flows[0].deadlineSets.Load()
++	opener.mu.Unlock()
++	if deadlineSets != 0 {
++		t.Fatalf("datagram reader set %d deadlines, want 0", deadlineSets)
++	}
++}
++
++func TestTsubasaDatagramDeadlineWakesBlockedRead(t *testing.T) {
++	pc := newTsubasaDatagramPacketConn(context.Background(), &fakeDGOpen{})
++	defer pc.Close()
++	buf := make([]byte, 64)
++	readErr := func(deadline time.Time) error {
++		_ = pc.SetReadDeadline(time.Time{})
++		done := make(chan error, 1)
++		go func() {
++			_, _, err := pc.ReadFrom(buf)
++			done <- err
++		}()
++		time.Sleep(20 * time.Millisecond)
++		_ = pc.SetReadDeadline(deadline)
++		select {
++		case err := <-done:
++			return err
++		case <-time.After(2 * time.Second):
++			t.Fatal("ReadFrom did not wake after SetReadDeadline")
++			return nil
++		}
++	}
++	if err := readErr(time.Now()); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("immediate deadline = %v, want os.ErrDeadlineExceeded", err)
++	}
++	if err := readErr(time.Now().Add(30 * time.Millisecond)); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("future deadline = %v, want os.ErrDeadlineExceeded", err)
++	}
++}
++
 +type fakeUDPDialer struct {
 +	server  string
 +	dials   atomic.Int32
@@ -3424,6 +3661,173 @@ index 0000000..ca7f2df
 +	}
 +	if target, _ := dialer.target.Load().(string); target != net.JoinHostPort("tsubasa.invalid", strconv.Itoa(port)) {
 +		t.Fatalf("dial target = %q, want the configured hostname", target)
++	}
++}
++
++type blockingFirstUDPDialer struct {
++	firstStarted chan struct{}
++	release      chan struct{}
++	dials        atomic.Int32
++}
++
++func (d *blockingFirstUDPDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	if d.dials.Add(1) == 1 {
++		close(d.firstStarted)
++		select {
++		case <-d.release:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	var nd net.Dialer
++	return nd.DialContext(ctx, network, address)
++}
++
++func (*blockingFirstUDPDialer) ListenPacket(context.Context, string, string, netip.AddrPort) (net.PacketConn, error) {
++	return nil, errors.New("ListenPacket not implemented")
++}
++
++func TestTsubasaUDPProxyDoesNotBlockPeerOnSlowDial(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatalf("echo ListenUDP: %v", err)
++	}
++	defer echo.Close()
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			n, addr, err := echo.ReadFromUDP(buf)
++			if err != nil {
++				return
++			}
++			_, _ = echo.WriteToUDP(buf[:n], addr)
++		}
++	}()
++
++	dialer := &blockingFirstUDPDialer{firstStarted: make(chan struct{}), release: make(chan struct{})}
++	proxy, err := newTsubasaUDPProxy(ctx, echo.LocalAddr().String(), dialer)
++	if err != nil {
++		t.Fatalf("newTsubasaUDPProxy: %v", err)
++	}
++	defer proxy.Close()
++
++	newClient := func() *net.UDPConn {
++		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			t.Fatalf("client ListenUDP: %v", err)
++		}
++		return c
++	}
++	c1, c2 := newClient(), newClient()
++	defer c1.Close()
++	defer c2.Close()
++	proxyAddr := proxy.Addr()
++
++	if _, err := c1.WriteToUDP([]byte("one"), proxyAddr); err != nil {
++		t.Fatalf("c1 write: %v", err)
++	}
++	select {
++	case <-dialer.firstStarted:
++	case <-time.After(2 * time.Second):
++		t.Fatal("first peer dial did not start")
++	}
++
++	if _, err := c2.WriteToUDP([]byte("two"), proxyAddr); err != nil {
++		t.Fatalf("c2 write: %v", err)
++	}
++	deadline := time.Now().Add(2 * time.Second)
++	for dialer.dials.Load() < 2 {
++		if time.Now().After(deadline) {
++			t.Fatal("second peer dial was blocked by the first peer's slow dial")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	close(dialer.release)
++
++	readEcho := func(c *net.UDPConn, want string) {
++		if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
++			t.Fatalf("SetReadDeadline: %v", err)
++		}
++		buf := make([]byte, 64)
++		n, err := c.Read(buf)
++		if err != nil {
++			t.Fatalf("read echo %q: %v", want, err)
++		}
++		if string(buf[:n]) != want {
++			t.Fatalf("echo = %q, want %q", string(buf[:n]), want)
++		}
++	}
++	readEcho(c1, "one")
++	readEcho(c2, "two")
++}
++
++func BenchmarkTsubasaPacketIOEnqueueRead(b *testing.B) {
++	var ready atomic.Bool
++	pio := newTsubasaPacketIO(nil, &ready)
++	gate := newTsubasaPacketGate(pio)
++	pio.activateGate(gate)
++	src := make([]byte, tsubasaDefaultMTU)
++	for i := range src {
++		src[i] = byte(i)
++	}
++	b.ReportAllocs()
++	b.SetBytes(int64(len(src)))
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		pio.enqueue(src)
++		pkt, err := gate.ReadPacket()
++		if err != nil {
++			b.Fatal(err)
++		}
++		if len(pkt) != len(src) {
++			b.Fatalf("short packet: %d", len(pkt))
++		}
++	}
++}
++
++func BenchmarkTsubasaDatagramReadFromDeadline(b *testing.B) {
++	pc := &tsubasaDatagramPacketConn{
++		ctx:        context.Background(),
++		recvCh:     make(chan tsubasaDGItem, 1),
++		closed:     make(chan struct{}),
++		deadlineCh: make(chan struct{}, 1),
++		flows:      make(map[string]*tsubasaDGFlow),
++	}
++	addr := &net.UDPAddr{IP: net.IPv4(10, 9, 0, 1), Port: 53}
++	data := make([]byte, 256)
++	buf := make([]byte, 2048)
++	b.ReportAllocs()
++	b.SetBytes(int64(len(data)))
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		pc.recvCh <- tsubasaDGItem{data: data, addr: addr}
++		_ = pc.SetReadDeadline(time.Now().Add(time.Second))
++		if _, _, err := pc.ReadFrom(buf); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
++
++type benchWriteStack struct {
++	ipStack
++}
++
++func (*benchWriteStack) Write([][]byte, int) (int, error) { return 1, nil }
++
++func BenchmarkTsubasaPacketIOWrite(b *testing.B) {
++	var ready atomic.Bool
++	ready.Store(true)
++	pio := newTsubasaPacketIO(&benchWriteStack{}, &ready)
++	pkt := make([]byte, tsubasaDefaultMTU)
++	b.ReportAllocs()
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		if err := pio.WritePacket(pkt); err != nil {
++			b.Fatal(err)
++		}
 +	}
 +}
 diff --git a/adapter/parser.go b/adapter/parser.go
