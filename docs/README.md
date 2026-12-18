@@ -18,6 +18,7 @@ po0-clash 以独立应用的身份发布，可与官方 FlClash 同时安装（�
 | [install.md](install.md) | 用户安装说明（Windows 安装包 / macOS 终端安装 / Android APK） |
 | [features/po0-firewall.md](features/po0-firewall.md) | 加白（po0 / ggy 自动加白）：统一入口、总开关迁移、行为与直连路由设计 |
 | [features/share-link-nodes.md](features/share-link-nodes.md) | 分享链接导入节点：「手动节点」配置、模板生成、节点管理 |
+| [features/tsubasa.md](features/tsubasa.md) | tsubasa 出站：配置、传输选择、分享链接、限制 |
 | [features/glass-ui.md](features/glass-ui.md) | 统一简洁界面：表面、导航、按需刷新与图标 |
 | [development/build.md](development/build.md) | 构建：VPS（校验）、GitHub Actions（Android / Windows / macOS 发版）、签名、本地开发 |
 | [development/release.md](development/release.md) | 发版流程、版本号与产物命名 |
