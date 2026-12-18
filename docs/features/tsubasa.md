@@ -28,8 +28,8 @@ proxies:
 | `udp`（默认） | UDP 承载 relay 协议。服务端开 streams 时，`streams-tcp` 走协议内 stream，`streams-udp` 走协议内 datagram。 |
 | `tcp` | 用 `tcp-port`（默认同上 `port`）建立 TCP 流承载。`sni` 非空时启用 TLS，`skip-cert-verify` 跳过校验。 |
 | `auto` | 先试 UDP 8 秒，失败后回退 `tcp`。不要和 tsubasa CLI 的 `-transport auto`（UDP 失败回退 fake-TCP）混淆。 |
-| `faketcp` | 裸套接字 fake-TCP，需要 Linux + root；不能配 `dialer-proxy`。 |
-| `faketcp-auto` | 库的 UDP→fake-TCP 自动回退；同样不能配 `dialer-proxy`。 |
+| `faketcp` | 裸套接字 fake-TCP，需要 Linux + root；不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
+| `faketcp-auto` | 库的 UDP→fake-TCP 自动回退；同样不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
 
 只有 UDP 传输的 relay 客户端才有协议内 stream/datagram；`tcp`/`faketcp` 的流最终走本地 IP 栈（L3）。
 `streams-tcp` 默认 true，`streams-udp` 默认 false；服务端没有开 streams 时自动退回 L3。streams 默认走
@@ -77,7 +77,9 @@ dialer 的 UDP 连接，TCP 流直接走代理 dialer。`faketcp`/`faketcp-auto`
 
 - streams 需要服务端允许（如 tsubasa-tun 的 `-streams` 或 yamabiko 的 streams 开关）；否则 TCP 走 L3，
   UDP 走 packets。
-- `faketcp` 需要 Linux + root；`faketcp` / `faketcp-auto` 不能配 `dialer-proxy`。
+- `faketcp` 需要 Linux + root；`faketcp` / `faketcp-auto` 不能配 `dialer-proxy`、`interface-name`、`routing-mark`。
+  库的 fake-TCP 直接开裸套接字，不经过 mihomo 的 socket control；检测到 TUN/接口路由生效时会拒绝启动，
+  否则可能绕过物理网卡形成自环。TUN 场景请用 `udp` 或 `tcp`。
 - 服务端和客户端都升级到 rc.2.5 才能拿到 stream 重连起始速率等修复。
 - 协议库使用 PolyForm-Noncommercial-1.0.0 许可；商用需要单独授权。
 
