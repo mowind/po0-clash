@@ -2115,15 +2115,21 @@ impl Core {
 
     pub fn network_changed(&self) {
         logfile::info("network changed");
-        {
+        let controller = {
             let _ops = lock(&self.engine.ops);
-            if let Some(session) = self.engine.session()
-                && self.patches_system_dns(&self.store.get())
-            {
-                let mut saved = lock(&session.system_dns);
-                *saved = sysdns::refresh(saved.take());
-                drop(saved);
-                engine::save_record(&self.paths.run, &session);
+            self.engine.session().map(|session| {
+                if self.patches_system_dns(&self.store.get()) {
+                    let mut saved = lock(&session.system_dns);
+                    *saved = sysdns::refresh(saved.take());
+                    drop(saved);
+                    engine::save_record(&self.paths.run, &session);
+                }
+                session.controller().clone()
+            })
+        };
+        if let Some(controller) = controller {
+            if let Err(error) = controller.json("POST", "/network", None) {
+                logfile::warn(format!("notify network change failed: {error}"));
             }
         }
         self.whitelist.network_changed();

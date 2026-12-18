@@ -1,9 +1,45 @@
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+index d6942ba..92bef88 100644
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -407,6 +407,13 @@ func (p *autoCloseProxyAdapter) Close() error {
+ 	return p.closeErr
+ }
+ 
++// Reset forwards a network-change reset to adapters that own a transport.
++func (p *autoCloseProxyAdapter) Reset() {
++	if r, ok := p.ProxyAdapter.(interface{ Reset() }); ok {
++		r.Reset()
++	}
++}
++
+ func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
+ 	proxy := &autoCloseProxyAdapter{
+ 		ProxyAdapter: adapter,
+diff --git a/adapter/outbound/singmux.go b/adapter/outbound/singmux.go
+index 57a64c2..913016d 100644
+--- a/adapter/outbound/singmux.go
++++ b/adapter/outbound/singmux.go
+@@ -91,6 +91,13 @@ func (s *SingMux) Close() error {
+ 	return s.ProxyAdapter.Close()
+ }
+ 
++// Reset forwards a network-change reset to the underlying proxy.
++func (s *SingMux) Reset() {
++	if r, ok := s.ProxyAdapter.(interface{ Reset() }); ok {
++		r.Reset()
++	}
++}
++
+ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) {
+ 	// TODO
+ 	// "TCP Brutal is only supported on Linux-based systems"
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..7de2bcc
+index 0000000..1358e0d
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,1186 @@
+@@ -0,0 +1,1636 @@
 +package outbound
 +
 +import (
@@ -25,14 +61,12 @@ index 0000000..7de2bcc
 +	tsubasacrypto "github.com/AFK-in-RL/tsubasa/crypto"
 +	"github.com/AFK-in-RL/tsubasa/relay"
 +	"github.com/AFK-in-RL/tsubasa/streamconn"
-+	"github.com/metacubex/mihomo/common/contextutils"
 +	"github.com/metacubex/mihomo/common/pool"
 +	"github.com/metacubex/mihomo/component/dialer"
 +	"github.com/metacubex/mihomo/component/resolver"
 +	C "github.com/metacubex/mihomo/constant"
 +	"github.com/metacubex/mihomo/dns"
 +	"github.com/metacubex/mihomo/log"
-+	"golang.org/x/sync/semaphore"
 +)
 +
 +const (
@@ -47,9 +81,12 @@ index 0000000..7de2bcc
 +	tsubasaDatagramMaxFlows        = 256
 +	tsubasaDatagramIdle            = 2 * time.Minute
 +	tsubasaPacketQueueCap          = 2048
++	tsubasaBackgroundHandshakesCap = 4
 +	tsubasaMaxBatchSize            = 32
 +	tsubasaDatagramRecvCap         = 256
 +)
++
++var tsubasaBackgroundHandshakes = make(chan struct{}, tsubasaBackgroundHandshakesCap)
 +
 +var tsubasaPSKCache = struct {
 +	mu   sync.Mutex
@@ -98,18 +135,31 @@ index 0000000..7de2bcc
 +	packetIO  *tsubasaPacketIO
 +	resolver  resolver.Resolver
 +
-+	runCtx       context.Context
-+	runCancel    context.CancelFunc
-+	runLock      *semaphore.Weighted
-+	running      atomic.Bool
-+	tunMu        sync.Mutex
-+	runDevice    atomic.Bool
-+	pumpDone     chan struct{}
-+	closeOnce    sync.Once
-+	closeErr     error
-+	clientMu     sync.Mutex
-+	client       relay.Transport
-+	clientCancel context.CancelFunc
++	runCtx          context.Context
++	runCancel       context.CancelFunc
++	running         atomic.Bool
++	tunMu           sync.Mutex
++	runDevice       atomic.Bool
++	pumpDone        chan struct{}
++	closeOnce       sync.Once
++	closeErr        error
++	attemptWg       sync.WaitGroup
++	resetMu         sync.Mutex
++	gateMu          sync.Mutex
++	clientMu        sync.Mutex
++	client          relay.Transport
++	clientCancel    context.CancelFunc
++	clientGate      *tsubasaPacketGate
++	clientGen       uint64
++	attemptID       uint64
++	starting        bool
++	startBackground bool
++	startCancel     context.CancelFunc
++	startDone       chan struct{}
++	everStarted     bool
++	lastErr         error
++	retryCancel     context.CancelFunc
++	retryDone       chan struct{}
 +}
 +
 +type TsubasaOption struct {
@@ -421,7 +471,6 @@ index 0000000..7de2bcc
 +		streamsUDP: option.StreamsUDP,
 +		has6:       has6,
 +		tunDevice:  tunDevice,
-+		runLock:    semaphore.NewWeighted(1),
 +	}
 +	outbound.packetIO = newTsubasaPacketIO(tunDevice, &outbound.runDevice)
 +	outbound.dialer = option.NewDialer(outbound.DialOptions())
@@ -467,85 +516,272 @@ index 0000000..7de2bcc
 +}
 +
 +func (t *Tsubasa) run(ctx context.Context) error {
-+	if t.running.Load() {
-+		return nil
-+	}
-+	runCtx, cancel := context.WithCancel(ctx)
-+	stop := contextutils.AfterFunc(t.runCtx, cancel)
-+	defer func() {
-+		stop()
-+		cancel()
-+	}()
++	return t.runWithPriority(ctx, false)
++}
 +
-+	if err := t.runLock.Acquire(runCtx, 1); err != nil {
-+		return err
-+	}
-+	releaseRunLock := true
-+	defer func() {
-+		if releaseRunLock {
-+			t.runLock.Release(1)
++func (t *Tsubasa) runBackground(ctx context.Context) error {
++	return t.runWithPriority(ctx, true)
++}
++
++func (t *Tsubasa) runWithPriority(ctx context.Context, background bool) error {
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
 +		}
-+	}()
++		if err := t.runCtx.Err(); err != nil {
++			return err
++		}
++		t.clientMu.Lock()
++		if t.client != nil {
++			t.clientMu.Unlock()
++			return nil
++		}
++		if t.starting {
++			if !background && t.startBackground {
++				// A user dial takes over from a background reconnect that is
++				// still handshaking so the request is not held behind it.
++				t.attemptID++
++				cancel := t.startCancel
++				t.starting = false
++				t.startBackground = false
++				t.startCancel = nil
++				t.clientMu.Unlock()
++				if cancel != nil {
++					cancel()
++				}
++				continue
++			}
++			done := t.startDone
++			t.clientMu.Unlock()
++			select {
++			case <-done:
++				continue
++			case <-ctx.Done():
++				return ctx.Err()
++			case <-t.runCtx.Done():
++				return t.runCtx.Err()
++			}
++		}
++		if err := ctx.Err(); err != nil {
++			t.clientMu.Unlock()
++			return err
++		}
++		if err := t.runCtx.Err(); err != nil {
++			t.clientMu.Unlock()
++			return err
++		}
++		attemptCtx, attemptCancel := context.WithTimeout(t.runCtx, t.handshake)
++		t.attemptID++
++		token := t.attemptID
++		t.starting = true
++		t.startBackground = background
++		t.startCancel = attemptCancel
++		done := make(chan struct{})
++		t.startDone = done
++		t.attemptWg.Add(1)
++		t.clientMu.Unlock()
 +
-+	if t.running.Load() {
-+		return nil
-+	}
-+	if t.runCtx.Err() != nil {
-+		return t.runCtx.Err()
-+	}
++		go t.startAttempt(attemptCtx, attemptCancel, token, done)
 +
-+	releaseRunLock = false
-+	resultCh := make(chan error, 1)
-+	go func() {
-+		defer t.runLock.Release(1)
-+		hsCtx, hsCancel := context.WithTimeout(t.runCtx, t.handshake)
-+		defer hsCancel()
-+		resultCh <- t.startLocked(hsCtx)
-+	}()
-+
-+	select {
-+	case err := <-resultCh:
-+		return err
-+	case <-runCtx.Done():
-+		return runCtx.Err()
++		select {
++		case <-done:
++			t.clientMu.Lock()
++			if t.client != nil {
++				t.clientMu.Unlock()
++				return nil
++			}
++			if t.attemptID != token {
++				t.clientMu.Unlock()
++				continue
++			}
++			err := t.lastErr
++			t.clientMu.Unlock()
++			if err == nil {
++				err = errors.New("tsubasa: client not established")
++			}
++			return err
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-t.runCtx.Done():
++			return t.runCtx.Err()
++		}
 +	}
 +}
 +
-+func (t *Tsubasa) startLocked(waitCtx context.Context) error {
++// Reset drops the current relay session and starts a new one so a network
++// change picks up fresh routes, sockets and DNS answers without waiting for
++// relay failover.
++func (t *Tsubasa) Reset() {
++	t.resetMu.Lock()
++	defer t.resetMu.Unlock()
++	if t.runCtx.Err() != nil {
++		return
++	}
++	t.gateMu.Lock()
++	t.clientMu.Lock()
++	if t.client == nil && !t.starting && !t.everStarted {
++		t.clientMu.Unlock()
++		t.gateMu.Unlock()
++		return
++	}
++	t.attemptID++
++	startCancel := t.startCancel
++	t.startCancel = nil
++	t.starting = false
++	t.startBackground = false
++	retryCancel := t.retryCancel
++	retryDone := t.retryDone
++	t.retryCancel, t.retryDone = nil, nil
++	client := t.client
++	cancel := t.clientCancel
++	gate := t.clientGate
++	t.client = nil
++	t.clientCancel = nil
++	t.clientGate = nil
++	t.running.Store(false)
++	t.clientGen++
++	t.clientMu.Unlock()
++	t.gateMu.Unlock()
++
++	if startCancel != nil {
++		startCancel()
++	}
++	if retryCancel != nil {
++		retryCancel()
++	}
++	if client != nil {
++		log.Infoln("[Tsubasa](%s) resetting after network change", t.name)
++		stopTsubasaClient(cancel, gate)
++	} else {
++		log.Infoln("[Tsubasa](%s) retrying after network change", t.name)
++	}
++	if retryDone != nil {
++		<-retryDone
++	}
++	if t.runCtx.Err() != nil {
++		return
++	}
++	t.scheduleReconnect()
++}
++
++func (t *Tsubasa) scheduleReconnect() {
++	ctx, cancel := context.WithCancel(t.runCtx)
++	done := make(chan struct{})
++	t.clientMu.Lock()
++	if t.runCtx.Err() != nil {
++		t.clientMu.Unlock()
++		cancel()
++		return
++	}
++	t.retryCancel = cancel
++	t.retryDone = done
++	t.clientMu.Unlock()
++	go t.reconnectLoop(ctx, cancel, done)
++}
++
++func (t *Tsubasa) reconnectLoop(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
++	defer func() {
++		cancel()
++		t.clientMu.Lock()
++		if t.retryDone == done {
++			t.retryCancel = nil
++			t.retryDone = nil
++		}
++		t.clientMu.Unlock()
++		close(done)
++	}()
++	backoff := time.Second
++	for {
++		if ctx.Err() != nil {
++			return
++		}
++		select {
++		case tsubasaBackgroundHandshakes <- struct{}{}:
++		case <-ctx.Done():
++			return
++		}
++		err := t.runBackground(ctx)
++		<-tsubasaBackgroundHandshakes
++		if err == nil {
++			log.Infoln("[Tsubasa](%s) reconnected after network change", t.name)
++			return
++		}
++		if ctx.Err() != nil {
++			return
++		}
++		log.Debugln("[Tsubasa](%s) reconnect failed: %v (retrying in %v)", t.name, err, backoff)
++		timer := time.NewTimer(backoff)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return
++		case <-timer.C:
++		}
++		if backoff < 10*time.Second {
++			backoff *= 2
++			if backoff > 10*time.Second {
++				backoff = 10 * time.Second
++			}
++		}
++	}
++}
++
++func (t *Tsubasa) startAttempt(waitCtx context.Context, cancel context.CancelFunc, token uint64, done chan struct{}) {
++	defer t.attemptWg.Done()
++	client, clientCancel, gate, err := t.startLocked(waitCtx, token)
++	if err == nil {
++		t.clientMu.Lock()
++		if t.runCtx.Err() != nil || t.attemptID != token {
++			t.clientMu.Unlock()
++			stopTsubasaClient(clientCancel, gate)
++			err = context.Canceled
++		} else {
++			t.client = client
++			t.clientCancel = clientCancel
++			t.clientGate = gate
++			t.clientGen++
++			t.everStarted = true
++			t.running.Store(true)
++			t.clientMu.Unlock()
++		}
++	}
++	cancel()
++	t.clientMu.Lock()
++	if t.attemptID == token {
++		t.lastErr = err
++		t.starting = false
++		t.startBackground = false
++		t.startCancel = nil
++	}
++	close(done)
++	t.clientMu.Unlock()
++}
++
++func (t *Tsubasa) startLocked(waitCtx context.Context, token uint64) (relay.Transport, context.CancelFunc, *tsubasaPacketGate, error) {
 +	cfg := t.baseCfg
 +	cfg.PSK = tsubasaPSKFor(t.option.Password)
 +
 +	var (
 +		client          relay.Transport
 +		clientCancel    context.CancelFunc
++		gate            *tsubasaPacketGate
 +		activeTransport string
 +		endpoint        string
 +		err             error
 +	)
 +	switch t.transport {
 +	case "tcp":
-+		client, clientCancel, err = t.startStream(waitCtx, cfg)
++		client, clientCancel, gate, err = t.startStream(waitCtx, cfg, token)
 +		activeTransport, endpoint = "tcp", t.tcpAddr
 +	case "auto":
-+		client, clientCancel, activeTransport, endpoint, err = t.startAuto(waitCtx, cfg)
++		client, clientCancel, gate, activeTransport, endpoint, err = t.startAuto(waitCtx, cfg, token)
 +	default:
-+		client, clientCancel, err = t.startPacket(waitCtx, cfg)
++		client, clientCancel, gate, err = t.startPacket(waitCtx, cfg, token)
 +		activeTransport, endpoint = t.transport, t.addr
 +	}
 +	if err != nil {
-+		return err
++		return nil, nil, nil, err
 +	}
-+
-+	t.clientMu.Lock()
-+	if t.runCtx.Err() != nil {
-+		t.clientMu.Unlock()
-+		stopTsubasaClient(client, clientCancel)
-+		return t.runCtx.Err()
-+	}
-+	t.client = client
-+	t.clientCancel = clientCancel
-+	t.running.Store(true)
-+	t.clientMu.Unlock()
 +
 +	var streamsOK, datagramsOK bool
 +	if so, ok := client.(tsubasaStreamOpener); ok {
@@ -556,42 +792,76 @@ index 0000000..7de2bcc
 +	}
 +	log.Infoln("[Tsubasa](%s) connected via %s -> %s (streams=%v datagrams=%v obfs=%v fec=%v paths=%d)",
 +		t.name, activeTransport, endpoint, streamsOK, datagramsOK, cfg.Obfs, cfg.FEC.Enabled, cfg.Paths)
-+	return nil
++	return client, clientCancel, gate, nil
 +}
 +
-+func (t *Tsubasa) startPacket(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, error) {
++func (t *Tsubasa) startPacket(waitCtx context.Context, cfg relay.Config, token uint64) (relay.Transport, context.CancelFunc, *tsubasaPacketGate, error) {
 +	ip, err := resolveIPWithResolver(waitCtx, t.option.Server, t.prefer, resolver.ProxyServerHostResolver)
 +	if err != nil {
-+		return nil, nil, fmt.Errorf("tsubasa resolve %s: %w", t.option.Server, err)
++		return nil, nil, nil, fmt.Errorf("tsubasa resolve %s: %w", t.option.Server, err)
 +	}
 +	ip = ip.Unmap()
 +	udpAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(t.option.Port)))
 +	if t.option.DialerProxy == "" {
 +		cfg.Control = dialer.NewSocketControl(ip, t.DialOptions()...)
 +	}
-+	cli := relay.NewPacketClient(t.packetIO, []*net.UDPAddr{udpAddr}, cfg, t.keepalive)
-+	return t.launchClient(waitCtx, cli)
++	gate := newTsubasaPacketGate(t.packetIO)
++	if err := t.activateGate(gate, token); err != nil {
++		return nil, nil, nil, err
++	}
++	cli := relay.NewPacketClient(gate, []*net.UDPAddr{udpAddr}, cfg, t.keepalive)
++	client, cancel, err := t.launchClient(waitCtx, cli)
++	if err != nil {
++		gate.stopReading()
++		return nil, nil, nil, err
++	}
++	return client, cancel, gate, nil
 +}
 +
-+func (t *Tsubasa) startStream(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, error) {
++func (t *Tsubasa) startStream(waitCtx context.Context, cfg relay.Config, token uint64) (relay.Transport, context.CancelFunc, *tsubasaPacketGate, error) {
 +	cfg.Transport = "udp"
-+	cli := relay.NewStreamPacketClient(t.packetIO, t.streamDialer(), cfg)
-+	return t.launchClient(waitCtx, cli)
++	gate := newTsubasaPacketGate(t.packetIO)
++	if err := t.activateGate(gate, token); err != nil {
++		return nil, nil, nil, err
++	}
++	cli := relay.NewStreamPacketClient(gate, t.streamDialer(), cfg)
++	client, cancel, err := t.launchClient(waitCtx, cli)
++	if err != nil {
++		gate.stopReading()
++		return nil, nil, nil, err
++	}
++	return client, cancel, gate, nil
 +}
 +
-+func (t *Tsubasa) startAuto(waitCtx context.Context, cfg relay.Config) (relay.Transport, context.CancelFunc, string, string, error) {
++func (t *Tsubasa) startAuto(waitCtx context.Context, cfg relay.Config, token uint64) (relay.Transport, context.CancelFunc, *tsubasaPacketGate, string, string, error) {
 +	udpWaitCtx, udpWaitCancel := context.WithTimeout(waitCtx, tsubasaAutoUDPTimeout)
-+	cli, cancel, err := t.startPacket(udpWaitCtx, cfg)
++	cli, cancel, gate, err := t.startPacket(udpWaitCtx, cfg, token)
 +	udpWaitCancel()
 +	if err == nil {
-+		return cli, cancel, "udp", t.addr, nil
++		return cli, cancel, gate, "udp", t.addr, nil
 +	}
 +	if waitCtx.Err() != nil {
-+		return nil, nil, "", "", waitCtx.Err()
++		return nil, nil, nil, "", "", waitCtx.Err()
 +	}
 +	log.Warnln("[Tsubasa](%s) UDP startup failed (%v), falling back to TCP %s", t.name, err, t.tcpAddr)
-+	cli, cancel, err = t.startStream(waitCtx, cfg)
-+	return cli, cancel, "tcp", t.tcpAddr, err
++	cli, cancel, gate, err = t.startStream(waitCtx, cfg, token)
++	return cli, cancel, gate, "tcp", t.tcpAddr, err
++}
++
++// activateGate hands packet ownership to a new relay client only after the
++// previous gate's reader has exited, and refuses gates from superseded attempts.
++func (t *Tsubasa) activateGate(gate *tsubasaPacketGate, token uint64) error {
++	t.gateMu.Lock()
++	defer t.gateMu.Unlock()
++	t.clientMu.Lock()
++	allowed := t.runCtx.Err() == nil && t.attemptID == token
++	t.clientMu.Unlock()
++	if !allowed {
++		gate.stopReading()
++		return context.Canceled
++	}
++	t.packetIO.activateGate(gate)
++	return nil
 +}
 +
 +func (t *Tsubasa) launchClient(waitCtx context.Context, cli relay.Transport) (relay.Transport, context.CancelFunc, error) {
@@ -614,10 +884,9 @@ index 0000000..7de2bcc
 +		return cli, clientCancel, nil
 +	case <-waitCtx.Done():
 +		clientCancel()
-+		<-errc
-+		if w, ok := cli.(interface{ Wait() }); ok {
-+			w.Wait()
-+		}
++		// A transport handshake can ignore ctx until its wire timeout; the
++		// caller retires this client's packet gate, so its delayed exit cannot
++		// consume packets or block a fresh attempt.
 +		return nil, nil, waitCtx.Err()
 +	}
 +}
@@ -679,31 +948,50 @@ index 0000000..7de2bcc
 +	}
 +}
 +
-+func stopTsubasaClient(client relay.Transport, cancel context.CancelFunc) {
++func stopTsubasaClient(cancel context.CancelFunc, gate *tsubasaPacketGate) {
 +	if cancel != nil {
 +		cancel()
 +	}
-+	if w, ok := client.(interface{ Wait() }); ok {
-+		w.Wait()
++	if gate != nil {
++		gate.stopReading()
 +	}
 +}
 +
 +func (t *Tsubasa) Close() error {
 +	t.closeOnce.Do(func() {
 +		t.runCancel()
-+		t.packetIO.close()
-+		_ = t.runLock.Acquire(context.Background(), 1)
-+
++		t.gateMu.Lock()
 +		t.clientMu.Lock()
-+		client := t.client
++		t.attemptID++
++		startCancel := t.startCancel
++		t.startCancel = nil
++		t.starting = false
++		t.startBackground = false
++		retryCancel := t.retryCancel
++		retryDone := t.retryDone
++		t.retryCancel, t.retryDone = nil, nil
 +		cancel := t.clientCancel
++		gate := t.clientGate
 +		t.client = nil
 +		t.clientCancel = nil
++		t.clientGate = nil
 +		t.running.Store(false)
++		t.clientGen++
 +		t.clientMu.Unlock()
-+		t.runLock.Release(1)
++		t.gateMu.Unlock()
 +
-+		stopTsubasaClient(client, cancel)
++		if startCancel != nil {
++			startCancel()
++		}
++		if retryCancel != nil {
++			retryCancel()
++		}
++		t.packetIO.close()
++		stopTsubasaClient(cancel, gate)
++		if retryDone != nil {
++			<-retryDone
++		}
++		t.attemptWg.Wait()
 +
 +		t.tunMu.Lock()
 +		pumpDone := t.pumpDone
@@ -728,26 +1016,102 @@ index 0000000..7de2bcc
 +	OpenUDP(addr string) (relay.DatagramFlow, error)
 +}
 +
++type tsubasaGenerationSource interface {
++	datagramGeneration() uint64
++}
++
++func tsubasaCurrentGeneration(opener tsubasaDatagramOpener) uint64 {
++	if gs, ok := opener.(tsubasaGenerationSource); ok {
++		return gs.datagramGeneration()
++	}
++	return 0
++}
++
++type tsubasaFlowWithGeneration struct {
++	relay.DatagramFlow
++	generation uint64
++}
++
++func (f *tsubasaFlowWithGeneration) flowGeneration() uint64 {
++	return f.generation
++}
++
++type tsubasaFlowGenerationSource interface {
++	flowGeneration() uint64
++}
++
++func tsubasaFlowGeneration(flow relay.DatagramFlow) uint64 {
++	if fs, ok := flow.(tsubasaFlowGenerationSource); ok {
++		return fs.flowGeneration()
++	}
++	return 0
++}
++
 +func (t *Tsubasa) activeClient() relay.Transport {
 +	t.clientMu.Lock()
 +	defer t.clientMu.Unlock()
 +	return t.client
 +}
 +
-+func (t *Tsubasa) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-+	if err = t.run(ctx); err != nil {
-+		return nil, err
++func (t *Tsubasa) clientState() (relay.Transport, uint64) {
++	t.clientMu.Lock()
++	defer t.clientMu.Unlock()
++	return t.client, t.clientGen
++}
++
++func (t *Tsubasa) datagramGeneration() uint64 {
++	t.clientMu.Lock()
++	defer t.clientMu.Unlock()
++	return t.clientGen
++}
++
++func (t *Tsubasa) activeOrStart(ctx context.Context) (relay.Transport, error) {
++	for {
++		if err := t.run(ctx); err != nil {
++			return nil, err
++		}
++		if client := t.activeClient(); client != nil {
++			return client, nil
++		}
++		if err := t.runCtx.Err(); err != nil {
++			return nil, err
++		}
 +	}
++}
++
++func (t *Tsubasa) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 +	if t.streamsTCP {
-+		if so, ok := t.activeClient().(tsubasaStreamOpener); ok && so.StreamsAvailable() {
++		for attempts := 0; attempts < 4; attempts++ {
++			client, cerr := t.activeOrStart(ctx)
++			if cerr != nil {
++				return nil, cerr
++			}
++			so, ok := client.(tsubasaStreamOpener)
++			if !ok || !so.StreamsAvailable() {
++				if t.activeClient() != client {
++					continue
++				}
++				break
++			}
 +			conn, serr := so.OpenStream(metadata.RemoteAddress())
 +			if serr == nil {
-+				return NewConn(conn, t), nil
++				if t.activeClient() == client {
++					return NewConn(conn, t), nil
++				}
++				_ = conn.Close()
++				continue
 +			}
-+			if !errors.Is(serr, relay.ErrNoStreams) {
-+				return nil, serr
++			if t.activeClient() != client {
++				continue
 +			}
++			if errors.Is(serr, relay.ErrNoStreams) {
++				break
++			}
++			return nil, serr
 +		}
++	}
++	if err = t.run(ctx); err != nil {
++		return nil, err
 +	}
 +	if err = t.ensureL3(); err != nil {
 +		return nil, err
@@ -784,10 +1148,8 @@ index 0000000..7de2bcc
 +	if err = t.ResolveUDP(ctx, metadata); err != nil {
 +		return nil, err
 +	}
-+	if t.streamsUDP {
-+		if do, ok := t.activeClient().(tsubasaDatagramOpener); ok && do.DatagramsAvailable() {
-+			return NewPacketConn(newTsubasaDatagramPacketConn(t.runCtx, do), t), nil
-+		}
++	if t.streamsUDP && t.DatagramsAvailable() {
++		return NewPacketConn(newTsubasaDatagramPacketConn(t.runCtx, t), t), nil
 +	}
 +	if err = t.ensureL3(); err != nil {
 +		return nil, err
@@ -831,6 +1193,31 @@ index 0000000..7de2bcc
 +	return true
 +}
 +
++func (t *Tsubasa) DatagramsAvailable() bool {
++	do, ok := t.activeClient().(tsubasaDatagramOpener)
++	return ok && do.DatagramsAvailable()
++}
++
++func (t *Tsubasa) OpenUDP(addr string) (relay.DatagramFlow, error) {
++	for attempts := 0; attempts < 3; attempts++ {
++		client := t.activeClient()
++		do, ok := client.(tsubasaDatagramOpener)
++		if !ok || !do.DatagramsAvailable() {
++			return nil, relay.ErrNoStreams
++		}
++		flow, err := do.OpenUDP(addr)
++		if err != nil {
++			return nil, err
++		}
++		generation := t.datagramGeneration()
++		if t.activeClient() == client {
++			return &tsubasaFlowWithGeneration{DatagramFlow: flow, generation: generation}, nil
++		}
++		_ = flow.Close()
++	}
++	return nil, net.ErrClosed
++}
++
 +type tsubasaPacketIO struct {
 +	tun       ipStack
 +	ready     *atomic.Bool
@@ -839,6 +1226,8 @@ index 0000000..7de2bcc
 +	closeOnce sync.Once
 +	readMu    sync.Mutex
 +	readTimer *time.Timer
++	gateMu    sync.Mutex
++	gate      *tsubasaPacketGate
 +}
 +
 +func newTsubasaPacketIO(tun ipStack, ready *atomic.Bool) *tsubasaPacketIO {
@@ -905,8 +1294,78 @@ index 0000000..7de2bcc
 +	})
 +}
 +
++func (p *tsubasaPacketIO) activateGate(gate *tsubasaPacketGate) {
++	p.gateMu.Lock()
++	old := p.gate
++	p.gate = nil
++	if old != nil && old != gate {
++		old.stopReading()
++	}
++	p.gate = gate
++	p.gateMu.Unlock()
++}
++
 +func (p *tsubasaPacketIO) Close() error {
 +	p.close()
++	return nil
++}
++
++// tsubasaPacketGate serializes a relay client's access to the shared stack
++// packet queue so a replaced client cannot steal packets from its successor.
++type tsubasaPacketGate struct {
++	parent  *tsubasaPacketIO
++	mu      sync.Mutex
++	cond    *sync.Cond
++	stale   bool
++	readers int
++}
++
++func newTsubasaPacketGate(parent *tsubasaPacketIO) *tsubasaPacketGate {
++	gate := &tsubasaPacketGate{parent: parent}
++	gate.cond = sync.NewCond(&gate.mu)
++	return gate
++}
++
++func (g *tsubasaPacketGate) ReadPacket() ([]byte, error) {
++	g.mu.Lock()
++	if g.stale {
++		g.mu.Unlock()
++		return nil, net.ErrClosed
++	}
++	g.readers++
++	g.mu.Unlock()
++	pkt, err := g.parent.ReadPacket()
++	g.mu.Lock()
++	g.readers--
++	g.cond.Broadcast()
++	stale := g.stale
++	g.mu.Unlock()
++	if stale {
++		return nil, net.ErrClosed
++	}
++	return pkt, err
++}
++
++func (g *tsubasaPacketGate) WritePacket(pkt []byte) error {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.stale {
++		return net.ErrClosed
++	}
++	return g.parent.WritePacket(pkt)
++}
++
++func (g *tsubasaPacketGate) stopReading() {
++	g.mu.Lock()
++	g.stale = true
++	for g.readers > 0 {
++		g.cond.Wait()
++	}
++	g.mu.Unlock()
++}
++
++func (g *tsubasaPacketGate) Close() error {
++	g.stopReading()
 +	return nil
 +}
 +
@@ -916,11 +1375,12 @@ index 0000000..7de2bcc
 +}
 +
 +type tsubasaDGFlow struct {
-+	dst    string
-+	addr   net.Addr
-+	flow   relay.DatagramFlow
-+	lastRX atomic.Int64
-+	lastTX atomic.Int64
++	dst        string
++	addr       net.Addr
++	flow       relay.DatagramFlow
++	generation uint64
++	lastRX     atomic.Int64
++	lastTX     atomic.Int64
 +}
 +
 +type tsubasaDatagramPacketConn struct {
@@ -971,15 +1431,25 @@ index 0000000..7de2bcc
 +func (c *tsubasaDatagramPacketConn) getOrOpenFlow(addr net.Addr) (*tsubasaDGFlow, error) {
 +	dst, normAddr := normalizeDGTarget(addr)
 +	c.mu.Lock()
-+	if f := c.flows[dst]; f != nil {
-+		c.mu.Unlock()
-+		return f, nil
++	f := c.flows[dst]
++	if f != nil {
++		if f.generation == 0 || f.generation == tsubasaCurrentGeneration(c.opener) {
++			c.mu.Unlock()
++			return f, nil
++		}
++		delete(c.flows, dst)
 +	}
 +	if len(c.flows) >= tsubasaDatagramMaxFlows {
 +		c.mu.Unlock()
++		if f != nil {
++			_ = f.flow.Close()
++		}
 +		return nil, errors.New("tsubasa: datagram flow limit reached")
 +	}
 +	c.mu.Unlock()
++	if f != nil {
++		_ = f.flow.Close()
++	}
 +
 +	flow, err := c.opener.OpenUDP(dst)
 +	if err != nil {
@@ -1000,7 +1470,7 @@ index 0000000..7de2bcc
 +		return existing, nil
 +	}
 +	now := time.Now().UnixNano()
-+	entry := &tsubasaDGFlow{dst: dst, addr: normAddr, flow: flow}
++	entry := &tsubasaDGFlow{dst: dst, addr: normAddr, flow: flow, generation: tsubasaFlowGeneration(flow)}
 +	entry.lastRX.Store(now)
 +	entry.lastTX.Store(now)
 +	c.flows[dst] = entry
@@ -1058,7 +1528,6 @@ index 0000000..7de2bcc
 +		case <-c.closed:
 +			return
 +		case <-c.ctx.Done():
-+			_ = c.Close()
 +			return
 +		case now := <-ticker.C:
 +			cutoff := now.Add(-tsubasaDatagramIdle).UnixNano()
@@ -1137,18 +1606,35 @@ index 0000000..7de2bcc
 +		return 0, net.ErrClosed
 +	default:
 +	}
-+	entry, err := c.getOrOpenFlow(addr)
-+	if err != nil {
-+		return 0, err
-+	}
-+	entry.lastTX.Store(time.Now().UnixNano())
-+	if err := entry.flow.SendDatagram(p); err != nil {
-+		if errors.Is(err, relay.ErrDatagramTooLarge) {
-+			return len(p), nil
++	for attempt := 0; attempt < 2; attempt++ {
++		entry, err := c.getOrOpenFlow(addr)
++		if err != nil {
++			return 0, err
 +		}
-+		return 0, err
++		if entry.generation != 0 && entry.generation != tsubasaCurrentGeneration(c.opener) {
++			c.dropFlow(entry)
++			continue
++		}
++		entry.lastTX.Store(time.Now().UnixNano())
++		if err := entry.flow.SendDatagram(p); err != nil {
++			if errors.Is(err, relay.ErrDatagramTooLarge) {
++				return len(p), nil
++			}
++			c.dropFlow(entry)
++			continue
++		}
++		return len(p), nil
 +	}
-+	return len(p), nil
++	return 0, net.ErrClosed
++}
++
++func (c *tsubasaDatagramPacketConn) dropFlow(entry *tsubasaDGFlow) {
++	c.mu.Lock()
++	if c.flows[entry.dst] == entry {
++		delete(c.flows, entry.dst)
++	}
++	c.mu.Unlock()
++	_ = entry.flow.Close()
 +}
 +
 +func (c *tsubasaDatagramPacketConn) Close() error {
@@ -1192,10 +1678,10 @@ index 0000000..7de2bcc
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..22454e9
+index 0000000..1d4c780
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,953 @@
 +package outbound
 +
 +import (
@@ -1213,6 +1699,7 @@ index 0000000..22454e9
 +	"net/netip"
 +	"os"
 +	"sync"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -1818,6 +2305,336 @@ index 0000000..22454e9
 +		t.Fatalf("tsubasaLogWriter.Write: n=%d err=%v", n, err)
 +	}
 +}
++
++func TestTsubasaResetReconnectsUDPTunnel(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7790, 7791)
++	pw := "tsubasa-reset-test-password"
++	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++	if err != nil {
++		t.Fatalf("ListenUDP server: %v", err)
++	}
++	defer srvConn.Close()
++	srvCfg := relay.Config{
++		PSK:        tsubasaPSKFor(pw),
++		MaxWire:    1452,
++		Policy:     sizing.Auto,
++		Obfs:       true,
++		ObfsPrefix: "tls",
++		FEC:        relay.FECConfig{Enabled: true, MaxGen: 16, MinRedundancy: 1, HARQ: true},
++	}
++	srv := relay.NewServer(srvConn, upstreamAddr, srvCfg)
++	go func() { _ = srv.Run(ctx) }()
++
++	out, err := NewTsubasa(TsubasaOption{
++		Name:      "udp-reset",
++		Server:    "127.0.0.1",
++		Port:      srvConn.LocalAddr().(*net.UDPAddr).Port,
++		Password:  pw,
++		Obfs:      "tls",
++		FEC:       true,
++		Calibrate: boolPtr(false),
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer out.Close()
++
++	echo := func(label string) {
++		t.Helper()
++		dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
++		defer dialCancel()
++		cConn, err := out.DialContext(dialCtx, &C.Metadata{
++			NetWork: C.TCP,
++			DstIP:   netip.MustParseAddr("10.9.0.1"),
++			DstPort: 7790,
++		})
++		if err != nil {
++			t.Fatalf("%s DialContext: %v", label, err)
++		}
++		defer cConn.Close()
++		msg := []byte("hello " + label)
++		if _, err := cConn.Write(msg); err != nil {
++			t.Fatalf("%s Write: %v", label, err)
++		}
++		got := make([]byte, len(msg))
++		if _, err := io.ReadFull(cConn, got); err != nil {
++			t.Fatalf("%s ReadFull: %v", label, err)
++		}
++		if !bytes.Equal(got, msg) {
++			t.Fatalf("%s echo mismatch: got %q want %q", label, got, msg)
++		}
++	}
++
++	echo("before-reset")
++	before := out.activeClient()
++	if before == nil {
++		t.Fatal("expected an active client before reset")
++	}
++
++	out.Reset()
++
++	var after relay.Transport
++	deadline := time.Now().Add(5 * time.Second)
++	for time.Now().Before(deadline) {
++		after = out.activeClient()
++		if after != nil && after != before {
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if after == nil {
++		t.Fatal("expected reset to eagerly reconnect")
++	}
++	if after == before {
++		t.Fatal("expected reset to replace the relay client")
++	}
++	if !out.running.Load() {
++		t.Fatal("expected outbound to be running after reset")
++	}
++	echo("after-reset")
++}
++
++func TestTsubasaResetBeforeStartIsNoop(t *testing.T) {
++	out, err := NewTsubasa(TsubasaOption{
++		Name:     "reset-idle",
++		Server:   "127.0.0.1",
++		Port:     15300,
++		Password: "pw",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer out.Close()
++
++	out.Reset()
++	if out.activeClient() != nil || out.running.Load() {
++		t.Fatal("expected reset before start to leave the outbound idle")
++	}
++}
++
++func TestTsubasaResetRetriesUntilServerReturns(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7792, 7793)
++	pw := "tsubasa-retry-test-password"
++	listen := func() *net.UDPConn {
++		t.Helper()
++		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++		if err != nil {
++			t.Fatalf("ListenUDP: %v", err)
++		}
++		return conn
++	}
++	startServer := func(conn *net.UDPConn) context.CancelFunc {
++		srvCtx, srvCancel := context.WithCancel(ctx)
++		srv := relay.NewServer(conn, upstreamAddr, relay.Config{
++			PSK:        tsubasaPSKFor(pw),
++			MaxWire:    1452,
++			Policy:     sizing.Auto,
++			Obfs:       true,
++			ObfsPrefix: "tls",
++			FEC:        relay.FECConfig{Enabled: true, MaxGen: 16, MinRedundancy: 1, HARQ: true},
++		})
++		go func() { _ = srv.Run(srvCtx) }()
++		return srvCancel
++	}
++
++	srvConn := listen()
++	port := srvConn.LocalAddr().(*net.UDPAddr).Port
++	stopServer := startServer(srvConn)
++	var stopSecond context.CancelFunc
++	defer func() {
++		if stopSecond != nil {
++			stopSecond()
++		}
++		_ = srvConn.Close()
++	}()
++
++	out, err := NewTsubasa(TsubasaOption{
++		Name:             "udp-retry",
++		Server:           "127.0.0.1",
++		Port:             port,
++		Password:         pw,
++		Obfs:             "tls",
++		FEC:              true,
++		Calibrate:        boolPtr(false),
++		HandshakeTimeout: 1,
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer out.Close()
++
++	echo := func(label string) {
++		t.Helper()
++		dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
++		defer dialCancel()
++		cConn, err := out.DialContext(dialCtx, &C.Metadata{
++			NetWork: C.TCP,
++			DstIP:   netip.MustParseAddr("10.9.0.1"),
++			DstPort: 7792,
++		})
++		if err != nil {
++			t.Fatalf("%s DialContext: %v", label, err)
++		}
++		defer cConn.Close()
++		msg := []byte("hello " + label)
++		if _, err := cConn.Write(msg); err != nil {
++			t.Fatalf("%s Write: %v", label, err)
++		}
++		got := make([]byte, len(msg))
++		if _, err := io.ReadFull(cConn, got); err != nil {
++			t.Fatalf("%s ReadFull: %v", label, err)
++		}
++		if !bytes.Equal(got, msg) {
++			t.Fatalf("%s echo mismatch: got %q want %q", label, got, msg)
++		}
++	}
++
++	echo("before-outage")
++	before := out.activeClient()
++	if before == nil {
++		t.Fatal("expected an active client before outage")
++	}
++
++	stopServer()
++	_ = srvConn.Close()
++	out.Reset()
++
++	failed := false
++	deadline := time.Now().Add(4 * time.Second)
++	for time.Now().Before(deadline) {
++		out.clientMu.Lock()
++		err := out.lastErr
++		client := out.client
++		out.clientMu.Unlock()
++		if client == nil && err != nil {
++			failed = true
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if !failed {
++		t.Fatal("expected reconnect attempt to fail while the server is down")
++	}
++
++	rebound, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
++	if err != nil {
++		t.Fatalf("rebind server port %d: %v", port, err)
++	}
++	stopSecond = startServer(rebound)
++
++	var after relay.Transport
++	deadline = time.Now().Add(8 * time.Second)
++	for time.Now().Before(deadline) {
++		after = out.activeClient()
++		if after != nil && after != before {
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if after == nil || after == before {
++		t.Fatal("expected reconnect loop to keep retrying until the server returned")
++	}
++	echo("after-server-return")
++}
++
++func TestTsubasaPacketGateIsolatesStaleClient(t *testing.T) {
++	var ready atomic.Bool
++	pio := newTsubasaPacketIO(nil, &ready)
++	gate := newTsubasaPacketGate(pio)
++	pio.activateGate(gate)
++
++	done := make(chan error, 1)
++	go func() {
++		_, err := gate.ReadPacket()
++		done <- err
++	}()
++	time.Sleep(20 * time.Millisecond)
++	gate.stopReading()
++	select {
++	case err := <-done:
++		if !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("blocked stale ReadPacket = %v, want net.ErrClosed", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("stopReading did not wait for the blocked reader")
++	}
++
++	pio.enqueue([]byte("next-client"))
++	if _, err := gate.ReadPacket(); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("stale ReadPacket = %v, want net.ErrClosed", err)
++	}
++	if err := gate.WritePacket([]byte("stale")); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("stale WritePacket = %v, want net.ErrClosed", err)
++	}
++	pkt, err := pio.ReadPacket()
++	if err != nil || string(pkt) != "next-client" {
++		t.Fatalf("next client packet = %q err=%v", pkt, err)
++	}
++}
++
++func TestTsubasaPacketGateActivationWaitsOldReaders(t *testing.T) {
++	var ready atomic.Bool
++	pio := newTsubasaPacketIO(nil, &ready)
++	oldGate := newTsubasaPacketGate(pio)
++	pio.activateGate(oldGate)
++
++	readerDone := make(chan error, 1)
++	go func() {
++		_, err := oldGate.ReadPacket()
++		readerDone <- err
++	}()
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		oldGate.mu.Lock()
++		readers := oldGate.readers
++		oldGate.mu.Unlock()
++		if readers == 1 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("old reader did not enter ReadPacket")
++		}
++		time.Sleep(time.Millisecond)
++	}
++
++	activated := make(chan *tsubasaPacketGate, 1)
++	go func() {
++		next := newTsubasaPacketGate(pio)
++		pio.activateGate(next)
++		activated <- next
++	}()
++	select {
++	case <-activated:
++		t.Fatal("new gate activated before old reader exited")
++	case <-time.After(50 * time.Millisecond):
++	}
++	select {
++	case err := <-readerDone:
++		if !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("old blocked ReadPacket = %v, want net.ErrClosed", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("old reader did not exit")
++	}
++	var next *tsubasaPacketGate
++	select {
++	case next = <-activated:
++	case <-time.After(2 * time.Second):
++		t.Fatal("new gate did not activate")
++	}
++
++	pio.enqueue([]byte("fresh"))
++	pkt, err := next.ReadPacket()
++	if err != nil || string(pkt) != "fresh" {
++		t.Fatalf("new gate packet = %q err=%v", pkt, err)
++	}
++}
 diff --git a/adapter/parser.go b/adapter/parser.go
 index 68bccdb..8aa7e43 100644
 --- a/adapter/parser.go
@@ -2410,3 +3227,325 @@ index e42e954..ad30f60 100644
  gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
  software.sslmate.com/src/go-pkcs12 v0.4.0 h1:H2g08FrTvSFKUj+D309j1DPfk5APnIdAQAB8aEykJ5k=
 +software.sslmate.com/src/go-pkcs12 v0.4.0/go.mod h1:Qiz0EyvDRJjjxGyUQa2cCNZn/wMyzrRJ/qcDXOQazLI=
+diff --git a/hub/route/network.go b/hub/route/network.go
+new file mode 100644
+index 0000000..2abd0b9
+--- /dev/null
++++ b/hub/route/network.go
+@@ -0,0 +1,120 @@
++package route
++
++import (
++	"sync"
++
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/tunnel"
++
++	"github.com/metacubex/chi"
++	"github.com/metacubex/chi/render"
++	"github.com/metacubex/http"
++)
++
++const outboundResetConcurrency = 4
++
++var outboundResetDispatcher struct {
++	sync.Mutex
++	generation uint64
++	running    bool
++}
++
++func networkRouter() http.Handler {
++	r := chi.NewRouter()
++	r.Post("/", networkChanged)
++	return r
++}
++
++func networkChanged(w http.ResponseWriter, r *http.Request) {
++	render.JSON(w, r, render.M{"status": "ok"})
++	if f, ok := w.(http.Flusher); ok {
++		f.Flush()
++	}
++	scheduleOutboundReset()
++}
++
++// scheduleOutboundReset coalesces bursts of network changes into at most one
++// extra full pass after the current pass, so each outbound is reset once per
++// settled network event rather than once per POST.
++func scheduleOutboundReset() {
++	outboundResetDispatcher.Lock()
++	outboundResetDispatcher.generation++
++	if !outboundResetDispatcher.running {
++		outboundResetDispatcher.running = true
++		go outboundResetLoop()
++	}
++	outboundResetDispatcher.Unlock()
++}
++
++func outboundResetLoop() {
++	for {
++		outboundResetDispatcher.Lock()
++		generation := outboundResetDispatcher.generation
++		outboundResetDispatcher.Unlock()
++
++		resetOutbounds()
++
++		outboundResetDispatcher.Lock()
++		if outboundResetDispatcher.generation == generation {
++			outboundResetDispatcher.running = false
++			outboundResetDispatcher.Unlock()
++			return
++		}
++		outboundResetDispatcher.Unlock()
++	}
++}
++
++// resetOutbounds resets every outbound whose transport caches network state,
++// walking selector and provider groups because they expose nodes as C.Proxy.
++func resetOutbounds() {
++	proxies, providers := tunnel.ProxySnapshot()
++	seen := make(map[C.Proxy]struct{})
++	var resetters []interface{ Reset() }
++	var walk func(C.Proxy)
++	walk = func(proxy C.Proxy) {
++		if proxy == nil {
++			return
++		}
++		if _, ok := seen[proxy]; ok {
++			return
++		}
++		seen[proxy] = struct{}{}
++		adapter := proxy.Adapter()
++		if group, ok := adapter.(outboundgroup.ProxyGroup); ok {
++			for _, child := range group.Proxies() {
++				walk(child)
++			}
++			return
++		}
++		if resetter, ok := adapter.(interface{ Reset() }); ok {
++			resetters = append(resetters, resetter)
++		}
++	}
++	for _, proxy := range proxies {
++		walk(proxy)
++	}
++	for _, provider := range providers {
++		if provider == nil {
++			continue
++		}
++		for _, proxy := range provider.Proxies() {
++			walk(proxy)
++		}
++	}
++	if len(resetters) == 0 {
++		return
++	}
++	sem := make(chan struct{}, outboundResetConcurrency)
++	var wg sync.WaitGroup
++	for _, resetter := range resetters {
++		wg.Add(1)
++		sem <- struct{}{}
++		go func(r interface{ Reset() }) {
++			defer wg.Done()
++			defer func() { <-sem }()
++			r.Reset()
++		}(resetter)
++	}
++	wg.Wait()
++}
+diff --git a/hub/route/network_test.go b/hub/route/network_test.go
+new file mode 100644
+index 0000000..cb43d02
+--- /dev/null
++++ b/hub/route/network_test.go
+@@ -0,0 +1,151 @@
++package route
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/dialer"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++type resetSpy struct {
++	C.ProxyAdapter
++	resets atomic.Int32
++}
++
++type resetProvider struct {
++	P.ProxyProvider
++	children []C.Proxy
++}
++
++func (p *resetProvider) Proxies() []C.Proxy { return p.children }
++
++type blockingResetSpy struct {
++	resetSpy
++	once    sync.Once
++	started chan struct{}
++	release chan struct{}
++}
++
++func (s *blockingResetSpy) Reset() {
++	s.resets.Add(1)
++	s.once.Do(func() { close(s.started) })
++	<-s.release
++}
++
++func (s *resetSpy) Name() string                                  { return "reset-spy" }
++func (s *resetSpy) Reset()                                        { s.resets.Add(1) }
++func (s *resetSpy) Close() error                                  { return nil }
++func (s *resetSpy) DialOptions() []dialer.Option                  { return nil }
++func (s *resetSpy) ResolveUDP(context.Context, *C.Metadata) error { return nil }
++
++type resetGroup struct {
++	C.ProxyAdapter
++	children []C.Proxy
++}
++
++func (g *resetGroup) Name() string                 { return "reset-group" }
++func (g *resetGroup) Providers() []P.ProxyProvider { return nil }
++func (g *resetGroup) Proxies() []C.Proxy           { return g.children }
++func (g *resetGroup) Now() string                  { return "" }
++func (g *resetGroup) Touch()                       {}
++func (g *resetGroup) Hidden() bool                 { return false }
++func (g *resetGroup) Icon() string                 { return "" }
++func (g *resetGroup) URLTest(context.Context, string, utils.IntRanges[uint16]) (map[string]uint16, error) {
++	return nil, nil
++}
++
++func newResetSpyProxy() (*resetSpy, C.Proxy) {
++	spy := &resetSpy{}
++	return spy, adapter.NewProxy(outbound.NewAutoCloseProxyAdapter(spy))
++}
++
++func TestResetOutboundsWalksGroupsOnce(t *testing.T) {
++	plainSpy, plain := newResetSpyProxy()
++	innerSpy, inner := newResetSpyProxy()
++	providerSpy, providerProxy := newResetSpyProxy()
++
++	innerGroup := adapter.NewProxy(&resetGroup{children: []C.Proxy{inner}})
++	outerGroup := adapter.NewProxy(&resetGroup{children: []C.Proxy{plain, innerGroup, inner}})
++
++	// A group that references itself must not loop forever.
++	cyclic := &resetGroup{}
++	cyclicProxy := adapter.NewProxy(cyclic)
++	cyclic.children = []C.Proxy{cyclicProxy, inner}
++
++	oldProxies := tunnel.Proxies()
++	oldProviders := tunnel.Providers()
++	t.Cleanup(func() { tunnel.UpdateProxies(oldProxies, oldProviders) })
++	tunnel.UpdateProxies(map[string]C.Proxy{
++		"plain":  plain,
++		"outer":  outerGroup,
++		"cyclic": cyclicProxy,
++	}, map[string]P.ProxyProvider{
++		"provider": &resetProvider{children: []C.Proxy{providerProxy}},
++	})
++
++	resetOutbounds()
++
++	if got := plainSpy.resets.Load(); got != 1 {
++		t.Fatalf("plain proxy resets = %d, want 1", got)
++	}
++	if got := innerSpy.resets.Load(); got != 1 {
++		t.Fatalf("nested proxy resets = %d, want 1", got)
++	}
++	if got := providerSpy.resets.Load(); got != 1 {
++		t.Fatalf("provider proxy resets = %d, want 1", got)
++	}
++}
++
++func TestScheduleOutboundResetCoalescesBursts(t *testing.T) {
++	blocking := &blockingResetSpy{started: make(chan struct{}), release: make(chan struct{})}
++	blockingProxy := adapter.NewProxy(outbound.NewAutoCloseProxyAdapter(blocking))
++	otherSpy, otherProxy := newResetSpyProxy()
++
++	oldProxies := tunnel.Proxies()
++	oldProviders := tunnel.Providers()
++	t.Cleanup(func() { tunnel.UpdateProxies(oldProxies, oldProviders) })
++	tunnel.UpdateProxies(map[string]C.Proxy{
++		"blocking": blockingProxy,
++		"other":    otherProxy,
++	}, nil)
++
++	scheduleOutboundReset()
++	select {
++	case <-blocking.started:
++	case <-time.After(2 * time.Second):
++		t.Fatal("first reset pass did not start")
++	}
++	scheduleOutboundReset()
++	scheduleOutboundReset()
++	close(blocking.release)
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		outboundResetDispatcher.Lock()
++		running := outboundResetDispatcher.running
++		outboundResetDispatcher.Unlock()
++		if !running {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("reset dispatcher did not finish")
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++
++	if got := blocking.resets.Load(); got != 2 {
++		t.Fatalf("blocking proxy resets = %d, want 2", got)
++	}
++	if got := otherSpy.resets.Load(); got != 2 {
++		t.Fatalf("other proxy resets = %d, want 2", got)
++	}
++}
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 6d37d48..8556626 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -135,6 +135,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 		r.Mount("/cache", cacheRouter())
+ 		r.Mount("/dns", dnsRouter())
+ 		r.Mount("/storage", storageRouter())
++		r.Mount("/network", networkRouter())
+ 		if !embedMode { // disallow restart in embed mode
+ 			r.Mount("/restart", restartRouter())
+ 		}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 86dbc14..79c27bd 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -221,6 +221,22 @@ func Providers() map[string]P.ProxyProvider {
+ 	return providers
+ }
+ 
++// ProxySnapshot returns copies of the proxy and provider maps so callers that
++// work outside configMux do not race with UpdateProxies.
++func ProxySnapshot() (map[string]C.Proxy, map[string]P.ProxyProvider) {
++	configMux.RLock()
++	defer configMux.RUnlock()
++	proxiesCopy := make(map[string]C.Proxy, len(proxies))
++	for name, proxy := range proxies {
++		proxiesCopy[name] = proxy
++	}
++	providersCopy := make(map[string]P.ProxyProvider, len(providers))
++	for name, provider := range providers {
++		providersCopy[name] = provider
++	}
++	return proxiesCopy, providersCopy
++}
++
+ // RuleProviders return all loaded rule providers
+ func RuleProviders() map[string]P.RuleProvider {
+ 	return ruleProviders

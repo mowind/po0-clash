@@ -87,8 +87,13 @@ class Engine(private val app: Application) {
     private val serial = Dispatchers.IO.limitedParallelism(1)
     private var exitJob: Job? = null
     private var networkJob: Job? = null
+    private val networkLock = Any()
     private val physical = mutableSetOf<Network>()
-    private var reportedNetworks: Set<Network>? = null
+    private val physicalValidated = mutableMapOf<Network, Boolean>()
+    private var defaultNetwork: Network? = null
+    private var defaultValidated = false
+    private var lastNetworkState: NetworkState? = null
+    private var reportedNetworkState: NetworkState? = null
 
     private val _status = MutableStateFlow(core.status())
     val status = _status.asStateFlow()
@@ -256,18 +261,62 @@ class Engine(private val app: Application) {
         }
     }
 
-    // The app's default-network callback follows our own VPN, so watch the set of physical networks instead.
+    // The default-network callback follows our own VPN while it is up, so also
+    // track physical networks and their validation to catch route changes
+    // between two networks that stay connected.
     private fun watchNetwork() {
-        val request = NetworkRequest.Builder()
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        val physicalRequest = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
-        app.getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
-            request,
+        connectivity.registerNetworkCallback(
+            physicalRequest,
             object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = physicalChanged { add(network) }
+                override fun onAvailable(network: Network) {
+                    val validated = connectivity.getNetworkCapabilities(network)
+                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    networkStateChanged {
+                        physical.add(network)
+                        if (network !in physicalValidated) physicalValidated[network] = validated
+                    }
+                }
 
-                override fun onLost(network: Network) = physicalChanged { remove(network) }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = networkStateChanged {
+                    physical.add(network)
+                    physicalValidated[network] = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                }
+
+                override fun onLost(network: Network) = networkStateChanged {
+                    physical.remove(network)
+                    physicalValidated.remove(network)
+                }
+            },
+        )
+        connectivity.registerDefaultNetworkCallback(
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val validated = connectivity.getNetworkCapabilities(network)
+                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    networkStateChanged {
+                        if (defaultNetwork != network) {
+                            defaultNetwork = network
+                            defaultValidated = validated
+                        }
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = networkStateChanged {
+                    defaultNetwork = network
+                    defaultValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                }
+
+                override fun onLost(network: Network) = networkStateChanged {
+                    if (defaultNetwork == network) {
+                        defaultNetwork = null
+                        defaultValidated = false
+                    }
+                }
             },
         )
     }
@@ -342,15 +391,29 @@ class Engine(private val app: Application) {
         _ssid.value = raw?.removeSurrounding("\"")?.takeUnless { it.isBlank() || it == WifiManager.UNKNOWN_SSID }
     }
 
-    private fun physicalChanged(edit: MutableSet<Network>.() -> Unit) {
-        val current = synchronized(physical) { physical.edit(); physical.toSet() }
-        networkJob?.cancel()
-        networkJob = scope.launch(serial) {
-            delay(1000)
-            val previous = reportedNetworks
-            reportedNetworks = current
-            if (previous == null) _networkRevision.update { it + 1 }
-            if (previous != null && previous != current) networkChanged()
+    private fun networkStateChanged(edit: () -> Unit) {
+        synchronized(networkLock) {
+            edit()
+            val current = NetworkState(
+                physical.toSet(),
+                physicalValidated.toMap(),
+                defaultNetwork,
+                defaultValidated,
+            )
+            if (current == lastNetworkState) return
+            lastNetworkState = current
+            networkJob?.cancel()
+            networkJob = scope.launch(serial) {
+                delay(1000)
+                val previous = synchronized(networkLock) {
+                    if (lastNetworkState != current) return@launch
+                    val previous = reportedNetworkState
+                    reportedNetworkState = current
+                    previous
+                }
+                if (previous == null) _networkRevision.update { it + 1 }
+                if (previous != null && previous != current) networkChanged()
+            }
         }
     }
 
@@ -378,6 +441,13 @@ class Engine(private val app: Application) {
         scope.launch { core.setActive(interactive) }
     }
 }
+
+private data class NetworkState(
+    val physical: Set<Network>,
+    val validated: Map<Network, Boolean>,
+    val defaultNetwork: Network?,
+    val defaultValidated: Boolean,
+)
 
 fun Throwable.userMessage(): String = message?.takeIf(String::isNotBlank) ?: toString()
 
