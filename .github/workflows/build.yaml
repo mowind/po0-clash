@@ -12,7 +12,7 @@ concurrency:
 env:
   IS_STABLE: ${{ !contains(github.ref, '-') }}
   FLUTTER_VERSION: '3.47.1'
-  GO_VERSION: '1.26.4'
+  GO_VERSION: '1.27.3'
   NDK_VERSION: r28c
 
 jobs:

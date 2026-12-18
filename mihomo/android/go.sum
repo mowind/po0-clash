@@ -1,5 +1,7 @@
 github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.1 h1:SrbyEZJbvgdMe09vfCRGEbld4ndl/nwZny2Oi3ic+BM=
 github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.1/go.mod h1:uKAaU4v9jz8VqNphCB5wOR/p+A7sQttCL15l8oIRUkg=
+github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.5 h1:5jZ3iGstMYWl9tKp4sfKljdgQQ6lqerF0xTcVDL7Mlk=
+github.com/AFK-in-RL/tsubasa v1.0.0-rc.2.5/go.mod h1:uKAaU4v9jz8VqNphCB5wOR/p+A7sQttCL15l8oIRUkg=
 github.com/RyuaNerin/go-krypto v1.3.0 h1:smavTzSMAx8iuVlGb4pEwl9MD2qicqMzuXR2QWp2/Pg=
 github.com/RyuaNerin/go-krypto v1.3.0/go.mod h1:9R9TU936laAIqAmjcHo/LsaXYOZlymudOAxjaBf62UM=
 github.com/RyuaNerin/testingutil v0.1.0 h1:IYT6JL57RV3U2ml3dLHZsVtPOP6yNK7WUVdzzlpNrss=

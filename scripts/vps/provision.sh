@@ -32,9 +32,9 @@ if [ ! -x "$TOOLS/jdk17/bin/java" ]; then
   rm /tmp/jdk17.tar.gz
 fi
 
-# Go 1.26.4 (CI pin)
+# Go 1.27.3 (CI pin)
 if [ ! -x "$TOOLS/go/bin/go" ]; then
-  curl -fsSL -o /tmp/go.tar.gz https://go.dev/dl/go1.26.4.linux-amd64.tar.gz
+  curl -fsSL -o /tmp/go.tar.gz https://go.dev/dl/go1.27.3.linux-amd64.tar.gz
   tar -xzf /tmp/go.tar.gz -C "$TOOLS"
   rm /tmp/go.tar.gz
 fi
