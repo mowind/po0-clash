@@ -224,10 +224,10 @@ index 0000000..01af9ea
 +}
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..ea172c4
+index 0000000..252b20a
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,2894 @@
+@@ -0,0 +1,3050 @@
 +package outbound
 +
 +import (
@@ -246,6 +246,7 @@ index 0000000..ea172c4
 +	"sync"
 +	"sync/atomic"
 +	"time"
++	"unsafe"
 +
 +	tsubasacrypto "github.com/AFK-in-RL/tsubasa/crypto"
 +	"github.com/AFK-in-RL/tsubasa/link"
@@ -898,6 +899,9 @@ index 0000000..ea172c4
 +		prevRX, prevTX uint64
 +		lastRX, lastTX time.Time
 +		sending        time.Time
++		prevOuterRX    uint64
++		prevOuterLink  *link.Link
++		lastOuterRX    time.Time
 +	)
 +	for {
 +		t.clientMu.Lock()
@@ -912,8 +916,12 @@ index 0000000..ea172c4
 +			gen, ch = clientGen, nextCh
 +			now := time.Now()
 +			lastRX, lastTX, sending = now, now, time.Time{}
++			prevOuterRX, prevOuterLink, lastOuterRX = 0, nil, now
 +			if client != nil {
 +				prevRX, prevTX = tsubasaLinkCounters(client)
++				if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
++					prevOuterRX, _ = tsubasaPathRecv(via.outer)
++				}
 +			} else {
 +				prevRX, prevTX = 0, 0
 +			}
@@ -950,6 +958,28 @@ index 0000000..ea172c4
 +				}
 +			}
 +			prevRX, prevTX = rx, tx
++			if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
++				// The carried session keeps the configured keepalive so idle loss
++				// still waits max(failover, keepalive); while the first hop is
++				// healthy and the app is actively sending, probe it at the
++				// first-hop interval so relay's active failover does not treat
++				// one-way traffic as a dead path.
++				outerRX, _ := tsubasaPathRecv(via.outer)
++				if outerRX > prevOuterRX {
++					lastOuterRX = now
++				}
++				prevOuterRX = outerRX
++				if mirror, ok := tsubasaRelayMirrorOf(via.outer); ok {
++					if mirror.link != prevOuterLink {
++						lastOuterRX = now
++						prevOuterLink = mirror.link
++					}
++					if recovery == nil && !sending.IsZero() && now.Sub(lastTX) < window &&
++						outerRX > 0 && now.Sub(lastOuterRX) >= probe && mirror.sendKeepalive() {
++						lastOuterRX = now
++					}
++				}
++			}
 +			recover := false
 +			var deadline time.Time
 +			// Idle loss needs a keepalive answered on this session and waits one
@@ -996,7 +1026,9 @@ index 0000000..ea172c4
 +}
 +
 +// probeKeepalive sends keepalives well inside the failover window so a healthy
-+// one-way path still receives relay replies that reset watchLink.
++// one-way path still receives relay replies that reset watchLink. relay jitters
++// its own keepalive timer by ±30%; the carried-session probe uses this interval
++// directly.
 +func (t *Tsubasa) probeKeepalive() time.Duration {
 +	probe := t.failoverWindow() / 4
 +	if probe > t.keepalive {
@@ -1012,23 +1044,158 @@ index 0000000..ea172c4
 +	Paths() []link.PathStat
 +}
 +
++func tsubasaPathRecv(client relay.Transport) (uint64, bool) {
++	stats, ok := client.(tsubasaPathStats)
++	if !ok {
++		return 0, false
++	}
++	var rx uint64
++	for _, path := range stats.Paths() {
++		rx += path.Recv
++	}
++	return rx, true
++}
++
 +// tsubasaLinkCounters reads wire-level receive progress: upload-only traffic
 +// still receives relay ACKs, which application byte counters do not see.
 +func tsubasaLinkCounters(client relay.Transport) (rx, tx uint64) {
 +	st := client.Stats()
-+	if stats, ok := client.(tsubasaPathStats); ok {
-+		for _, path := range stats.Paths() {
-+			rx += path.Recv
-+		}
++	if rx, ok := tsubasaPathRecv(client); ok {
 +		return rx, st.BytesUp
 +	}
 +	return st.BytesDown, st.BytesUp
 +}
 +
-+// tsubasaKeepaliveHeard reports whether the current session has heard the
-+// relay's answer to a keepalive. relay.Client exposes no accessor for that
-+// protocol state, so read the fields its own failoverLoop uses under its
-+// mutex; a changed layout reports false instead of guessing from byte counters.
++type tsubasaWriter interface {
++	Write([]byte) (int, error)
++}
++
++type tsubasaRelayLayout struct {
++	mu, tun, link, heard int
++}
++
++var (
++	tsubasaRelayLayoutOnce  sync.Once
++	tsubasaRelayLayoutValue tsubasaRelayLayout
++	tsubasaRelayLayoutOK    bool
++)
++
++func tsubasaRelayLayoutOfClient() (tsubasaRelayLayout, bool) {
++	tsubasaRelayLayoutOnce.Do(func() {
++		tsubasaRelayLayoutValue, tsubasaRelayLayoutOK = tsubasaRelayLayoutOf(reflect.TypeOf(relay.Client{}))
++	})
++	return tsubasaRelayLayoutValue, tsubasaRelayLayoutOK
++}
++
++func tsubasaRelayLayoutOf(typ reflect.Type) (tsubasaRelayLayout, bool) {
++	if typ.Kind() == reflect.Pointer {
++		typ = typ.Elem()
++	}
++	if typ.Kind() != reflect.Struct {
++		return tsubasaRelayLayout{}, false
++	}
++	linkType := reflect.TypeOf((*link.Link)(nil))
++	writerType := reflect.TypeOf((*tsubasaWriter)(nil)).Elem()
++	index := func(name string, ok func(reflect.StructField) bool) (int, bool) {
++		f, found := typ.FieldByName(name)
++		if !found || len(f.Index) != 1 || !ok(f) {
++			return 0, false
++		}
++		return f.Index[0], true
++	}
++	var layout tsubasaRelayLayout
++	var ok bool
++	if layout.mu, ok = index("mu", func(f reflect.StructField) bool {
++		return f.Type == reflect.TypeOf(sync.Mutex{})
++	}); !ok {
++		return tsubasaRelayLayout{}, false
++	}
++	if layout.tun, ok = index("tun", func(f reflect.StructField) bool {
++		return f.Type.Kind() == reflect.Interface && f.Type.Implements(writerType)
++	}); !ok {
++		return tsubasaRelayLayout{}, false
++	}
++	if layout.link, ok = index("link", func(f reflect.StructField) bool {
++		return f.Type == linkType
++	}); !ok {
++		return tsubasaRelayLayout{}, false
++	}
++	if layout.heard, ok = index("kaHeard", func(f reflect.StructField) bool {
++		return f.Type == linkType
++	}); !ok {
++		return tsubasaRelayLayout{}, false
++	}
++	return layout, true
++}
++
++type tsubasaRelayMirror struct {
++	tun   tsubasaWriter
++	link  *link.Link
++	heard *link.Link
++}
++
++func (m tsubasaRelayMirror) sendKeepalive() bool {
++	if m.tun == nil || m.link == nil {
++		return false
++	}
++	_, _ = m.tun.Write(m.link.Keepalive())
++	return true
++}
++
++// tsubasaRelayMirrorOf reads the protocol state relay.Client keeps for its own
++// failoverLoop (current wire, link, answered keepalive) under the client mutex
++// and returns it unlocked; the caller writes outside the mutex like relay does.
++// The layout is validated once and a changed layout reports false instead of
++// guessing from byte counters.
++func tsubasaRelayMirrorOf(c *relay.Client) (tsubasaRelayMirror, bool) {
++	layout, ok := tsubasaRelayLayoutOfClient()
++	if !ok || c == nil {
++		return tsubasaRelayMirror{}, false
++	}
++	v := reflect.ValueOf(c).Elem()
++	mu := (*sync.Mutex)(v.Field(layout.mu).Addr().UnsafePointer())
++	mu.Lock()
++	defer mu.Unlock()
++	var m tsubasaRelayMirror
++	if tunField := v.Field(layout.tun); !tunField.IsNil() {
++		tun, ok := reflect.NewAt(tunField.Type(), unsafe.Pointer(tunField.UnsafeAddr())).Elem().Interface().(tsubasaWriter)
++		if !ok {
++			return tsubasaRelayMirror{}, false
++		}
++		m.tun = tun
++	}
++	linkField := v.Field(layout.link)
++	linkValue, ok := reflect.NewAt(linkField.Type(), unsafe.Pointer(linkField.UnsafeAddr())).Elem().Interface().(*link.Link)
++	if !ok {
++		return tsubasaRelayMirror{}, false
++	}
++	m.link = linkValue
++	heardField := v.Field(layout.heard)
++	heardValue, ok := reflect.NewAt(heardField.Type(), unsafe.Pointer(heardField.UnsafeAddr())).Elem().Interface().(*link.Link)
++	if !ok {
++		return tsubasaRelayMirror{}, false
++	}
++	m.heard = heardValue
++	return m, true
++}
++
++// tsubasaPeerAnswersKeepalives rejects 1.0.0-rc.2..rc.2.5 peers that announced
++// streams with the old caps: their server-side PathProbes are EventKeepalive too
++// and set kaHeard, but those releases never answer client keepalives. Servers
++// without streams announce only CapPQ in both generations and cannot be told
++// apart.
++func tsubasaPeerAnswersKeepalives(l *link.Link) bool {
++	if l == nil {
++		return false
++	}
++	return !l.PeerAnnounced(tsubasacrypto.CapOldStream) || l.Has(tsubasacrypto.CapStream)
++}
++
++// tsubasaKeepaliveHeard reports whether the current session has heard a
++// keepalive answer from a peer known to answer keepalives. relay.Client exposes
++// no accessor for that protocol state, so read the fields its own failoverLoop
++// uses under its mutex; a changed layout reports false instead of guessing from
++// byte counters.
 +func tsubasaKeepaliveHeard(client relay.Transport) bool {
 +	var c *relay.Client
 +	switch v := client.(type) {
@@ -1039,23 +1206,11 @@ index 0000000..ea172c4
 +	default:
 +		return false
 +	}
-+	if c == nil {
++	m, ok := tsubasaRelayMirrorOf(c)
++	if !ok || m.link == nil || m.heard != m.link {
 +		return false
 +	}
-+	v := reflect.ValueOf(c).Elem()
-+	linkField := v.FieldByName("link")
-+	heardField := v.FieldByName("kaHeard")
-+	muField := v.FieldByName("mu")
-+	if linkField.Kind() != reflect.Pointer || heardField.Kind() != reflect.Pointer ||
-+		!muField.IsValid() || muField.Type() != reflect.TypeOf(sync.Mutex{}) {
-+		return false
-+	}
-+	mu := (*sync.Mutex)(muField.Addr().UnsafePointer())
-+	mu.Lock()
-+	linkPtr := linkField.Pointer()
-+	heardPtr := heardField.Pointer()
-+	mu.Unlock()
-+	return linkPtr != 0 && heardPtr == linkPtr
++	return tsubasaPeerAnswersKeepalives(m.link)
 +}
 +
 +func (t *Tsubasa) run(ctx context.Context) error {
@@ -1827,8 +1982,9 @@ index 0000000..ea172c4
 +		hop.PSK = tsubasaPSKFor(via)
 +		inner.MaxWire, _ = relay.CarriedSizes(cfg.MaxWire)
 +		inner.Failover = t.failoverWindow()
-+		// First hop probes inside the failover window for watchLink; carried
-+		// session keeps the configured keepalive for relay's idle failover.
++		// First hop probes inside the failover window for watchLink; the
++		// carried session keeps the configured keepalive for idle failover,
++		// and watchLink probes it during active sending.
 +		cli = newTsubasaViaClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, hop, inner, t.probeKeepalive(), t.keepalive)
 +	} else {
 +		// Two slots for the same address let Reset re-handshake in place through
@@ -3124,10 +3280,10 @@ index 0000000..ea172c4
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..308b348
+index 0000000..ce1d0cf
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,5461 @@
+@@ -0,0 +1,5695 @@
 +package outbound
 +
 +import (
@@ -3145,6 +3301,7 @@ index 0000000..308b348
 +	"net"
 +	"net/netip"
 +	"os"
++	"reflect"
 +	"runtime"
 +	"strconv"
 +	"strings"
@@ -3152,7 +3309,9 @@ index 0000000..308b348
 +	"sync/atomic"
 +	"testing"
 +	"time"
++	"unsafe"
 +
++	tsubasacrypto "github.com/AFK-in-RL/tsubasa/crypto"
 +	"github.com/AFK-in-RL/tsubasa/link"
 +	"github.com/AFK-in-RL/tsubasa/relay"
 +	"github.com/AFK-in-RL/tsubasa/sizing"
@@ -5107,16 +5266,22 @@ index 0000000..308b348
 +	}
 +}
 +
-+func TestTsubasaAutoSinglePacketEventuallyRecovers(t *testing.T) {
-+	ctx, cancel := context.WithCancel(context.Background())
-+	t.Cleanup(cancel)
++type tsubasaIdleFixture struct {
++	relaySrv     *tsubasaAutoRelay
++	out          *Tsubasa
++	client       *relay.Client
++	pc           C.PacketConn
++	dst          *net.UDPAddr
++	buf          []byte
++	beforeActive int
++}
 +
-+	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7872, 7873)
-+	pw := "tsubasa-single-packet-recover-password"
++func startTsubasaIdleFixture(t *testing.T, ctx context.Context, name, pw string, tcpPort, udpPort uint16, failover, keepalive int, msg []byte) *tsubasaIdleFixture {
++	t.Helper()
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", tcpPort, udpPort)
 +	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
-+
 +	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "single-packet-recover",
++		Name:             name,
 +		Server:           "127.0.0.1",
 +		Port:             relaySrv.udpPort,
 +		TCPPort:          relaySrv.tcpPort,
@@ -5126,15 +5291,14 @@ index 0000000..308b348
 +		SkipCertVerify:   true,
 +		Calibrate:        boolPtr(false),
 +		HandshakeTimeout: 12,
-+		Failover:         2,
-+		Keepalive:        3,
++		Failover:         failover,
++		Keepalive:        keepalive,
 +	})
 +	if err != nil {
 +		t.Fatalf("NewTsubasa: %v", err)
 +	}
 +	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
-+
-+	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7873, []byte("before-single"))
++	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", udpPort, msg)
 +	out.clientMu.Lock()
 +	before := out.client
 +	beforeTransport := out.clientTransport
@@ -5146,26 +5310,41 @@ index 0000000..308b348
 +	if !ok {
 +		t.Fatalf("expected a packet relay client, got %T", before)
 +	}
-+	beforeActive := client.ActiveServer()
++	return &tsubasaIdleFixture{
++		relaySrv:     relaySrv,
++		out:          out,
++		client:       client,
++		pc:           pc,
++		dst:          dst,
++		buf:          buf,
++		beforeActive: client.ActiveServer(),
++	}
++}
++
++func TestTsubasaAutoSinglePacketEventuallyRecovers(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++
++	f := startTsubasaIdleFixture(t, ctx, "single-packet-recover", "tsubasa-single-packet-recover-password", 7872, 7873, 2, 3, []byte("before-single"))
 +
 +	time.Sleep(1500 * time.Millisecond)
-+	relaySrv.stopUDP(t)
++	f.relaySrv.stopUDP(t)
 +	time.Sleep(1500 * time.Millisecond)
-+	if _, err := pc.WriteTo([]byte("single-probe"), dst); err != nil {
++	if _, err := f.pc.WriteTo([]byte("single-probe"), f.dst); err != nil {
 +		t.Fatalf("single probe WriteTo: %v", err)
 +	}
 +	time.Sleep(time.Second)
-+	out.clientMu.Lock()
-+	recovering := out.recovery != nil
-+	out.clientMu.Unlock()
++	f.out.clientMu.Lock()
++	recovering := f.out.recovery != nil
++	f.out.clientMu.Unlock()
 +	if recovering {
 +		t.Fatal("a single packet after idle started recovery before its send window ended")
 +	}
-+	waitTsubasaIdleRecoveryStarted(t, out, before, 3*time.Second)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 3*time.Second)
 +
-+	relaySrv.restartUDP(t)
-+	waitTsubasaInPlaceRehandshake(t, out, client, beforeActive, 10*time.Second)
-+	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-single"), 10*time.Second) {
++	f.relaySrv.restartUDP(t)
++	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("after-single"), 10*time.Second) {
 +		t.Fatal("echo did not recover after single-packet idle recovery")
 +	}
 +}
@@ -5174,55 +5353,20 @@ index 0000000..308b348
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +
-+	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7852, 7853)
-+	pw := "tsubasa-idle-reconnect-password"
-+	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
-+
-+	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "idle-reconnect",
-+		Server:           "127.0.0.1",
-+		Port:             relaySrv.udpPort,
-+		TCPPort:          relaySrv.tcpPort,
-+		Password:         pw,
-+		Transport:        "auto",
-+		SNI:              "tsubasa.test",
-+		SkipCertVerify:   true,
-+		Calibrate:        boolPtr(false),
-+		HandshakeTimeout: 12,
-+		Failover:         1,
-+		// The idle threshold (probe + max(failover, keepalive)) exceeds auto's
-+		// 8-second UDP budget, so detection must still try an in-place UDP
-+		// re-handshake before any TCP fallback.
-+		Keepalive: 8,
-+	})
-+	if err != nil {
-+		t.Fatalf("NewTsubasa: %v", err)
-+	}
-+	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
-+
-+	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7853, []byte("before-idle"))
-+	out.clientMu.Lock()
-+	before := out.client
-+	beforeTransport := out.clientTransport
-+	out.clientMu.Unlock()
-+	if beforeTransport != "udp" || before == nil {
-+		t.Fatalf("expected an active udp client, transport=%q client=%T", beforeTransport, before)
-+	}
-+	client, ok := before.(*relay.Client)
-+	if !ok {
-+		t.Fatalf("expected a packet relay client, got %T", before)
-+	}
-+	beforeActive := client.ActiveServer()
++	// The idle threshold (probe + max(failover, keepalive)) exceeds auto's
++	// 8-second UDP budget, so detection must still try an in-place UDP
++	// re-handshake before any TCP fallback.
++	f := startTsubasaIdleFixture(t, ctx, "idle-reconnect", "tsubasa-idle-reconnect-password", 7852, 7853, 1, 8, []byte("before-idle"))
 +
 +	// Let keepalives be answered so the idle path is known alive before it dies.
 +	time.Sleep(1500 * time.Millisecond)
-+	relaySrv.stopUDP(t)
++	f.relaySrv.stopUDP(t)
 +
-+	waitTsubasaIdleRecoveryStarted(t, out, before, 12*time.Second)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 12*time.Second)
 +
-+	relaySrv.restartUDP(t)
-+	waitTsubasaInPlaceRehandshake(t, out, client, beforeActive, 10*time.Second)
-+	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-idle"), 10*time.Second) {
++	f.relaySrv.restartUDP(t)
++	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("after-idle"), 10*time.Second) {
 +		t.Fatal("echo did not recover after idle re-handshake")
 +	}
 +}
@@ -5231,53 +5375,19 @@ index 0000000..308b348
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +
-+	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7882, 7883)
-+	pw := "tsubasa-first-keepalive-password"
-+	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
++	f := startTsubasaIdleFixture(t, ctx, "first-keepalive", "tsubasa-first-keepalive-password", 7882, 7883, 2, 3, []byte("before-first-keepalive"))
 +
-+	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "first-keepalive",
-+		Server:           "127.0.0.1",
-+		Port:             relaySrv.udpPort,
-+		TCPPort:          relaySrv.tcpPort,
-+		Password:         pw,
-+		Transport:        "auto",
-+		SNI:              "tsubasa.test",
-+		SkipCertVerify:   true,
-+		Calibrate:        boolPtr(false),
-+		HandshakeTimeout: 12,
-+		Failover:         2,
-+		Keepalive:        3,
-+	})
-+	if err != nil {
-+		t.Fatalf("NewTsubasa: %v", err)
-+	}
-+	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
-+
-+	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7883, []byte("before-first-keepalive"))
-+	out.clientMu.Lock()
-+	before := out.client
-+	beforeTransport := out.clientTransport
-+	out.clientMu.Unlock()
-+	if beforeTransport != "udp" || before == nil {
-+		t.Fatalf("expected an active udp client, transport=%q client=%T", beforeTransport, before)
-+	}
-+	client, ok := before.(*relay.Client)
-+	if !ok {
-+		t.Fatalf("expected a packet relay client, got %T", before)
-+	}
-+	beforeActive := client.ActiveServer()
-+
-+	// The first keepalive answer arrives inside the old send-time heuristic's
-+	// grace period; protocol state must still see it before the relay stops.
++	// The arrival keepalive is answered before the first periodic timer fires;
++	// stopping shortly after the echo must still start idle recovery from the
++	// protocol state rather than requiring periodic traffic.
 +	time.Sleep(900 * time.Millisecond)
-+	relaySrv.stopUDP(t)
++	f.relaySrv.stopUDP(t)
 +
-+	waitTsubasaIdleRecoveryStarted(t, out, before, 8*time.Second)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 8*time.Second)
 +
-+	relaySrv.restartUDP(t)
-+	waitTsubasaInPlaceRehandshake(t, out, client, beforeActive, 10*time.Second)
-+	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-first-keepalive"), 10*time.Second) {
++	f.relaySrv.restartUDP(t)
++	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("after-first-keepalive"), 10*time.Second) {
 +		t.Fatal("echo did not recover after first keepalive answer")
 +	}
 +}
@@ -5286,60 +5396,25 @@ index 0000000..308b348
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +
-+	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7892, 7893)
-+	pw := "tsubasa-bidirectional-idle-password"
-+	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
-+
-+	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "bidirectional-idle",
-+		Server:           "127.0.0.1",
-+		Port:             relaySrv.udpPort,
-+		TCPPort:          relaySrv.tcpPort,
-+		Password:         pw,
-+		Transport:        "auto",
-+		SNI:              "tsubasa.test",
-+		SkipCertVerify:   true,
-+		Calibrate:        boolPtr(false),
-+		HandshakeTimeout: 12,
-+		Failover:         2,
-+		Keepalive:        3,
-+	})
-+	if err != nil {
-+		t.Fatalf("NewTsubasa: %v", err)
-+	}
-+	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
-+
-+	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7893, []byte("before-bidirectional"))
-+	out.clientMu.Lock()
-+	before := out.client
-+	beforeTransport := out.clientTransport
-+	out.clientMu.Unlock()
-+	if beforeTransport != "udp" || before == nil {
-+		t.Fatalf("expected an active udp client, transport=%q client=%T", beforeTransport, before)
-+	}
-+	client, ok := before.(*relay.Client)
-+	if !ok {
-+		t.Fatalf("expected a packet relay client, got %T", before)
-+	}
-+	beforeActive := client.ActiveServer()
++	f := startTsubasaIdleFixture(t, ctx, "bidirectional-idle", "tsubasa-bidirectional-idle-password", 7892, 7893, 2, 3, []byte("before-bidirectional"))
 +
 +	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
-+		if _, err := pc.WriteTo([]byte("bidirectional"), dst); err != nil {
++		if _, err := f.pc.WriteTo([]byte("bidirectional"), f.dst); err != nil {
 +			t.Fatalf("bidirectional WriteTo: %v", err)
 +		}
-+		_ = pc.SetReadDeadline(time.Now().Add(time.Second))
-+		if _, _, err := pc.ReadFrom(buf); err != nil {
++		_ = f.pc.SetReadDeadline(time.Now().Add(time.Second))
++		if _, _, err := f.pc.ReadFrom(f.buf); err != nil {
 +			t.Fatalf("bidirectional ReadFrom: %v", err)
 +		}
 +		time.Sleep(100 * time.Millisecond)
 +	}
-+	relaySrv.stopUDP(t)
++	f.relaySrv.stopUDP(t)
 +
-+	waitTsubasaIdleRecoveryStarted(t, out, before, 8*time.Second)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 8*time.Second)
 +
-+	relaySrv.restartUDP(t)
-+	waitTsubasaInPlaceRehandshake(t, out, client, beforeActive, 10*time.Second)
-+	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-bidirectional"), 10*time.Second) {
++	f.relaySrv.restartUDP(t)
++	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("after-bidirectional"), 10*time.Second) {
 +		t.Fatal("echo did not recover after bidirectional idle")
 +	}
 +}
@@ -5348,57 +5423,320 @@ index 0000000..308b348
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +
-+	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7912, 7913)
-+	pw := "before-periodic-keepalive"
-+	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
-+
-+	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "before-periodic-keepalive",
-+		Server:           "127.0.0.1",
-+		Port:             relaySrv.udpPort,
-+		TCPPort:          relaySrv.tcpPort,
-+		Password:         pw,
-+		Transport:        "auto",
-+		SNI:              "tsubasa.test",
-+		SkipCertVerify:   true,
-+		Calibrate:        boolPtr(false),
-+		HandshakeTimeout: 12,
-+		Failover:         2,
-+		Keepalive:        3,
-+	})
-+	if err != nil {
-+		t.Fatalf("NewTsubasa: %v", err)
-+	}
-+	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
-+
-+	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7913, []byte("before-periodic-keepalive"))
-+	out.clientMu.Lock()
-+	before := out.client
-+	beforeTransport := out.clientTransport
-+	out.clientMu.Unlock()
-+	if beforeTransport != "udp" || before == nil {
-+		t.Fatalf("expected an active udp client, transport=%q client=%T", beforeTransport, before)
-+	}
-+	client, ok := before.(*relay.Client)
-+	if !ok {
-+		t.Fatalf("expected a packet relay client, got %T", before)
-+	}
-+	beforeActive := client.ActiveServer()
-+	if !tsubasaKeepaliveHeard(before) {
++	f := startTsubasaIdleFixture(t, ctx, "before-periodic-keepalive", "before-periodic-keepalive", 7912, 7913, 2, 3, []byte("before-periodic-keepalive"))
++	if !tsubasaKeepaliveHeard(f.client) {
 +		t.Fatal("expected the arrival keepalive to be answered")
 +	}
 +
 +	// The arrival keepalive is answered during the handshake, before the first
 +	// periodic keepalive; stopping right after the echo must still start idle
 +	// recovery from the protocol state.
-+	relaySrv.stopUDP(t)
++	f.relaySrv.stopUDP(t)
 +
-+	waitTsubasaIdleRecoveryStarted(t, out, before, 8*time.Second)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 8*time.Second)
 +
-+	relaySrv.restartUDP(t)
-+	waitTsubasaInPlaceRehandshake(t, out, client, beforeActive, 10*time.Second)
-+	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-periodic-keepalive"), 10*time.Second) {
++	f.relaySrv.restartUDP(t)
++	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("after-periodic-keepalive"), 10*time.Second) {
 +		t.Fatal("echo did not recover before the first periodic keepalive")
++	}
++}
++
++type tsubasaMirrorWriter struct{}
++
++func (tsubasaMirrorWriter) Write(p []byte) (int, error) { return len(p), nil }
++
++func TestTsubasaRelayMirrorLayout(t *testing.T) {
++	if layout, ok := tsubasaRelayLayoutOf(reflect.TypeOf(relay.Client{})); !ok {
++		t.Fatal("relay.Client mirror layout no longer matches the pinned tsubasa library")
++	} else if layout.mu == layout.tun || layout.mu == layout.link || layout.mu == layout.heard ||
++		layout.tun == layout.link || layout.tun == layout.heard || layout.link == layout.heard {
++		t.Fatalf("mirror layout has overlapping field indexes: %+v", layout)
++	}
++	if _, ok := tsubasaRelayLayoutOf(reflect.TypeOf((*relay.Client)(nil))); !ok {
++		t.Fatal("mirror layout does not accept *relay.Client")
++	}
++	cases := []struct {
++		name string
++		typ  reflect.Type
++		want bool
++	}{
++		{
++			name: "matching",
++			typ: reflect.TypeOf(struct {
++				mu      sync.Mutex
++				tun     tsubasaWriter
++				link    *link.Link
++				kaHeard *link.Link
++			}{}),
++			want: true,
++		},
++		{
++			name: "missing kaHeard",
++			typ: reflect.TypeOf(struct {
++				mu   sync.Mutex
++				tun  tsubasaWriter
++				link *link.Link
++			}{}),
++		},
++		{
++			name: "renamed kaHeard",
++			typ: reflect.TypeOf(struct {
++				mu       sync.Mutex
++				tun      tsubasaWriter
++				link     *link.Link
++				answered *link.Link
++			}{}),
++		},
++		{
++			name: "wrong mutex",
++			typ: reflect.TypeOf(struct {
++				mu      sync.RWMutex
++				tun     tsubasaWriter
++				link    *link.Link
++				kaHeard *link.Link
++			}{}),
++		},
++		{
++			name: "wrong writer",
++			typ: reflect.TypeOf(struct {
++				mu      sync.Mutex
++				tun     int
++				link    *link.Link
++				kaHeard *link.Link
++			}{}),
++		},
++		{
++			name: "pointer writer",
++			typ: reflect.TypeOf(struct {
++				mu      sync.Mutex
++				tun     *tsubasaMirrorWriter
++				link    *link.Link
++				kaHeard *link.Link
++			}{}),
++		},
++		{
++			name: "wrong link",
++			typ: reflect.TypeOf(struct {
++				mu      sync.Mutex
++				tun     tsubasaWriter
++				link    **link.Link
++				kaHeard *link.Link
++			}{}),
++		},
++		{
++			name: "wrong kaHeard",
++			typ: reflect.TypeOf(struct {
++				mu      sync.Mutex
++				tun     tsubasaWriter
++				link    *link.Link
++				kaHeard *tsubasaMirrorWriter
++			}{}),
++		},
++	}
++	for _, tc := range cases {
++		if _, ok := tsubasaRelayLayoutOf(tc.typ); ok != tc.want {
++			t.Errorf("%s: layout ok=%v, want %v", tc.name, ok, tc.want)
++		}
++	}
++}
++
++func startTsubasaUDPBlackhole(t *testing.T) (*net.UDPAddr, *atomic.Uint64) {
++	t.Helper()
++	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatalf("ListenUDP blackhole: %v", err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	received := &atomic.Uint64{}
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			if _, _, err := conn.ReadFromUDP(buf); err != nil {
++				return
++			}
++			received.Add(1)
++		}
++	}()
++	return conn.LocalAddr().(*net.UDPAddr), received
++}
++
++func TestTsubasaViaHealthyOneWayStaysConnected(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	sinkAddr, received := startTsubasaUDPBlackhole(t)
++	pw := "via-one-way-health"
++	chain := "via-one-way-chain"
++	hop := relay.Config{PSK: tsubasaPSKFor(chain), MaxWire: 1452, Policy: sizing.Auto}
++	end := relay.Config{PSK: tsubasaPSKFor(pw), Policy: sizing.Auto}
++	end.MaxWire, _ = relay.CarriedSizes(0)
++	midPort := startTsubasaViaChain(t, ctx, hop, end, sinkAddr)
++
++	out, err := NewTsubasa(TsubasaOption{
++		Name:             "via-one-way",
++		Server:           "127.0.0.1",
++		Port:             midPort,
++		Password:         pw,
++		Via:              chain,
++		Calibrate:        boolPtr(false),
++		HandshakeTimeout: 12,
++		Failover:         1,
++		Keepalive:        15,
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
++	dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
++	defer dialCancel()
++	pc, err := out.ListenPacketContext(dialCtx, &C.Metadata{
++		NetWork: C.UDP,
++		DstIP:   netip.MustParseAddr("10.9.0.1"),
++		DstPort: 7930,
++	})
++	if err != nil {
++		t.Fatalf("ListenPacketContext: %v", err)
++	}
++	t.Cleanup(func() { _ = pc.Close() })
++	dst := &net.UDPAddr{IP: net.IPv4(10, 9, 0, 1), Port: 7930}
++	firstDeadline := time.Now().Add(10 * time.Second)
++	for received.Load() == 0 && time.Now().Before(firstDeadline) {
++		if _, err := pc.WriteTo([]byte("one-way"), dst); err != nil {
++			t.Fatalf("initial WriteTo: %v", err)
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	if received.Load() == 0 {
++		t.Fatal("one-way sink did not receive the initial traffic")
++	}
++	beforeClient := out.activeClient()
++	via, ok := beforeClient.(*tsubasaViaClient)
++	if !ok {
++		t.Fatalf("expected a via client, got %T", beforeClient)
++	}
++	beforeActive := via.ActiveServer()
++	mirror, ok := tsubasaRelayMirrorOf(via.outer)
++	if !ok || mirror.link == nil {
++		t.Fatal("cannot read carried relay link")
++	}
++	beforeLink := mirror.link
++	beforeBytes := via.Stats().BytesUp
++
++	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); {
++		if _, err := pc.WriteTo([]byte("one-way"), dst); err != nil {
++			t.Fatalf("WriteTo: %v", err)
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	if received.Load() == 0 {
++		t.Fatal("one-way sink received no traffic")
++	}
++	if out.activeClient() != beforeClient {
++		t.Fatal("healthy one-way via replaced its client")
++	}
++	out.clientMu.Lock()
++	recovering := out.recovery != nil
++	out.clientMu.Unlock()
++	if recovering {
++		t.Fatal("healthy one-way via started outbound recovery")
++	}
++	if via.ActiveServer() != beforeActive {
++		t.Fatalf("first hop switched under healthy one-way traffic: active=%d want=%d", via.ActiveServer(), beforeActive)
++	}
++	afterMirror, ok := tsubasaRelayMirrorOf(via.outer)
++	if !ok || afterMirror.link != beforeLink {
++		t.Fatal("carried session re-handshook under healthy one-way traffic")
++	}
++	if via.Stats().BytesUp <= beforeBytes {
++		t.Fatal("expected application bytes to grow")
++	}
++}
++
++func setTsubasaOldStreams(t *testing.T, cfg *relay.Config) {
++	t.Helper()
++	v := reflect.ValueOf(cfg).Elem().FieldByName("oldStreams")
++	if !v.IsValid() || v.Kind() != reflect.Bool || !v.CanAddr() {
++		t.Fatal("relay.Config.oldStreams test hook is no longer a settable bool")
++	}
++	reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().SetBool(true)
++}
++
++func TestTsubasaLegacyMultiPathStaysConnected(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7942, 7943)
++	pw := "legacy-multipath-streams"
++	const portCount = 2
++	base := freeUDPPortRange(t, []string{"127.0.0.1"}, portCount)
++	wire, err := relay.ListenPorts(fmt.Sprintf("127.0.0.1:%d-%d", base, base+portCount-1), false)
++	if err != nil {
++		t.Fatalf("ListenPorts: %v", err)
++	}
++	t.Cleanup(func() { _ = wire.Close() })
++	serverCfg := relay.Config{
++		PSK:     tsubasaPSKFor(pw),
++		MaxWire: 1452,
++		Policy:  sizing.Auto,
++		Streams: true,
++	}
++	setTsubasaOldStreams(t, &serverCfg)
++	go func() { _ = relay.NewServer(wire, upstreamAddr, serverCfg).Run(ctx) }()
++
++	out, err := NewTsubasa(TsubasaOption{
++		Name:             "legacy-multipath",
++		Server:           "127.0.0.1",
++		Port:             base,
++		Password:         pw,
++		Transport:        "udp",
++		Paths:            2,
++		Calibrate:        boolPtr(false),
++		HandshakeTimeout: 12,
++		Failover:         1,
++		Keepalive:        2,
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
++	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7943, []byte("before-legacy"))
++	before := out.activeClient()
++	client, ok := before.(*relay.Client)
++	if !ok {
++		t.Fatalf("expected a packet relay client, got %T", before)
++	}
++	if paths := client.Paths(); len(paths) < 2 {
++		t.Fatalf("expected two paths on the legacy server, got %d", len(paths))
++	}
++	mirror, ok := tsubasaRelayMirrorOf(client)
++	if !ok || mirror.link == nil {
++		t.Fatal("cannot read legacy relay link")
++	}
++	if !mirror.link.PeerAnnounced(tsubasacrypto.CapOldStream) || mirror.link.Has(tsubasacrypto.CapStream) {
++		t.Fatalf("legacy server caps not announced through mirror: old=%v new=%v",
++			mirror.link.PeerAnnounced(tsubasacrypto.CapOldStream), mirror.link.Has(tsubasacrypto.CapStream))
++	}
++	if tsubasaKeepaliveHeard(before) {
++		t.Fatal("legacy old-streams server must not qualify for idle keepalive recovery")
++	}
++	beforeLink := mirror.link
++	time.Sleep(13 * time.Second)
++	out.clientMu.Lock()
++	recovering := out.recovery != nil
++	transport := out.clientTransport
++	out.clientMu.Unlock()
++	if recovering || transport != "udp" || out.activeClient() != before {
++		t.Fatalf("legacy multipath idle connection changed: recovering=%v transport=%q same_client=%v",
++			recovering, transport, out.activeClient() == before)
++	}
++	afterMirror, ok := tsubasaRelayMirrorOf(client)
++	if !ok || afterMirror.link != beforeLink {
++		t.Fatal("legacy multipath session re-handshook while idle")
++	}
++	if paths := client.Paths(); len(paths) < 2 {
++		t.Fatalf("legacy multipath lost a path while idle: %d", len(paths))
++	}
++	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-legacy"), 10*time.Second) {
++		t.Fatal("echo did not recover on the legacy multipath session")
 +	}
 +}
 +
@@ -8506,21 +8844,73 @@ index 0000000..308b348
 +		t.Fatal("via fixture did not expose terminal server controls")
 +	}
 +
-+	// Let the carried session hear a keepalive before the terminal goes away.
-+	time.Sleep(2 * time.Second)
-+	f.stopTerminal()
-+	// Stay idle longer than the terminal's keepalive failover bound.
-+	time.Sleep(5 * time.Second)
-+	f.startTerminal()
-+	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("via-idle-restored"), 15*time.Second) {
-+		t.Fatal("idle via session did not recover after the terminal restarted")
++	// Let the carried session answer a keepalive so the library's idle
++	// detection is armed before the terminal goes away.
++	waitOuter := func() tsubasaRelayMirror {
++		t.Helper()
++		deadline := time.Now().Add(5 * time.Second)
++		for {
++			mirror, ok := tsubasaRelayMirrorOf(viaClient.outer)
++			if ok && mirror.link != nil && mirror.heard == mirror.link {
++				return mirror
++			}
++			if !time.Now().Before(deadline) {
++				t.Fatal("carried session did not answer its keepalive")
++			}
++			time.Sleep(50 * time.Millisecond)
++		}
 +	}
-+	afterClient := f.out.activeClient()
++	outerBefore := waitOuter()
++	hopBefore, ok := tsubasaRelayMirrorOf(viaClient.hop)
++	if !ok || hopBefore.link == nil {
++		t.Fatal("cannot read first-hop relay link")
++	}
++	beforeActive := viaClient.ActiveServer()
++	beforeBytes := viaClient.Stats().BytesUp
++	beforeGate := f.gate.Snapshot()
++	time.Sleep(2 * time.Second)
++	if viaClient.Stats().BytesUp != beforeBytes {
++		t.Fatal("idle session sent application bytes before the terminal stopped")
++	}
++	f.stopTerminal()
++	f.startTerminal()
++
++	deadline := time.Now().Add(15 * time.Second)
++	for {
++		outerAfter, ok := tsubasaRelayMirrorOf(viaClient.outer)
++		if ok && outerAfter.link != nil && outerAfter.link != outerBefore.link {
++			break
++		}
++		if !time.Now().Before(deadline) {
++			t.Fatal("carried session did not re-handshake while idle")
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	if after := f.out.activeClient(); after != beforeClient {
++		t.Fatal("idle terminal recovery replaced the via client")
++	}
 +	f.out.clientMu.Lock()
 +	transport := f.out.clientTransport
++	recovering := f.out.recovery != nil
 +	f.out.clientMu.Unlock()
-+	if afterClient != viaClient || transport != "udp" {
-+		t.Fatalf("idle terminal recovery replaced the via client or transport: same_client=%v transport=%q", afterClient == viaClient, transport)
++	if transport != "udp" || recovering {
++		t.Fatalf("idle terminal re-handshake changed outbound state: transport=%q recovering=%v", transport, recovering)
++	}
++	if viaClient.ActiveServer() != beforeActive {
++		t.Fatalf("idle carried-session recovery switched the first hop: active=%d want=%d", viaClient.ActiveServer(), beforeActive)
++	}
++	hopAfter, ok := tsubasaRelayMirrorOf(viaClient.hop)
++	if !ok || hopAfter.link != hopBefore.link {
++		t.Fatal("idle carried-session recovery changed the first-hop link")
++	}
++	if bytes := viaClient.Stats().BytesUp; bytes != beforeBytes {
++		t.Fatalf("idle carried-session re-handshake sent application bytes: before=%d after=%d", beforeBytes, bytes)
++	}
++	if afterGate := f.gate.Snapshot(); !reflect.DeepEqual(afterGate, beforeGate) {
++		t.Fatalf("idle carried-session recovery dialed again: before=%+v after=%+v", beforeGate, afterGate)
++	}
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("via-idle-restored"), 15*time.Second) {
++		t.Fatal("idle via session did not recover after the terminal restarted")
 +	}
 +}
 +func BenchmarkTsubasaPacketIOEnqueueRead(b *testing.B) {

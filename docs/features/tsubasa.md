@@ -28,7 +28,7 @@ fake-TCP 没开 look 或 `obfs-prefix: tls` 时也会告警。
 |---|---|
 | `udp`（默认） | UDP 承载 relay 协议。服务端开 streams 时，`streams-tcp` 走协议内 stream，`streams-udp` 走协议内 datagram；`look: quic` 时以 QUIC 握手开局。 |
 | `tcp` | 用 `tcp-port`（默认同上 `port`）建立 TCP 流承载。`sni` 非空时启用 TLS，`skip-cert-verify` 跳过校验；配 `look: tls` 时 `sni` 是 look 的站点名，不再另套 TLS。 |
-	| `auto` | 先试 UDP 8 秒，失败后回退 `tcp`。UDP 会话在 `Reset` 后，或持续发包却超过 `failover` 秒（未设时为 5 秒）没有回包时，从最后一次收到数据（`Reset` 时为调用时刻）起 8 秒内无法恢复就回退 `tcp` 并重建会话；恢复期间重新收到数据会顺延这 8 秒。空闲时会话在最后一次收到数据后，若超过 `failover` 与 `keepalive` 中较大者再加一次主动探测间隔（`keepalive` 与 `failover/4` 中较小者，不低于 250 毫秒）仍没有保活应答，也进入恢复；空闲恢复的 8 秒预算从判定时起算，先尝试原地重握手保留会话，超时才回退 `tcp`。等待后台握手名额、`Reset` 的同步重握手和重新解析域名都计入这 8 秒。TCP 回退失败后重新按 `auto` 选择（仍可回到 UDP）。`look` 只能写 `quic`：UDP 走 QUIC，回退的 TCP 流走 TLS look。不要和 tsubasa CLI 的 `-transport auto`（UDP 失败回退 fake-TCP）混淆。 |
+| `auto` | 先试 UDP 8 秒，失败后回退 `tcp`。UDP 会话在 `Reset` 后，或持续发包却超过 `failover` 秒（未设时为 5 秒）没有回包时，从最后一次收到数据（`Reset` 时为调用时刻）起 8 秒内无法恢复就回退 `tcp` 并重建会话；恢复期间重新收到数据会顺延这 8 秒。空闲时会话在最后一次收到数据后，若超过 `failover` 与 `keepalive` 中较大者再加一次标称主动探测间隔（`keepalive` 与 `failover/4` 中较小者，不低于 250 毫秒）仍没有保活应答，也进入恢复；空闲恢复的 8 秒预算从判定时起算，先尝试原地重握手保留会话，超时才回退 `tcp`。等待后台握手名额、`Reset` 的同步重握手和重新解析域名都计入这 8 秒。TCP 回退失败后重新按 `auto` 选择（仍可回到 UDP）。`look` 只能写 `quic`：UDP 走 QUIC，回退的 TCP 流走 TLS look。不要和 tsubasa CLI 的 `-transport auto`（UDP 失败回退 fake-TCP）混淆。 |
 | `faketcp` | 裸套接字 fake-TCP，服务端需 Linux；Linux 客户端需 root，Windows 客户端需管理员和可执行文件旁的 `WinDivert.dll`/`WinDivert64.sys`（本仓库未随包提供）；不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
 | `faketcp-auto` | 库的 UDP→fake-TCP 自动回退；同样不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
 
@@ -68,7 +68,7 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 | `window` | 库默认 | 窗口，`auto`/`none`/`0` 或 `LO-HI`（IPv4 total length 范围）。 |
 | `policy` | `auto` | 发送策略：`auto`、`padup`/`pad-up`、`pad`、`split`。 |
 | `calibrate` | true | 线路校准。`pmtu` 默认 true，控制路径 MTU 发现。 |
-	| `keepalive` | 15 秒 | 包会话保活间隔。实际发送间隔取 `keepalive` 与 `failover/4` 的较小值（不低于 250 毫秒），在故障窗口内主动探测回包。空闲失联判定以配置的 `keepalive` 与 `failover` 较大者为宽限再加一次主动探测间隔，需服务端（rc.3 及以上）回答保活；调大可减少丢包链路误重连，调小可更快发现失联。`handshake-timeout` 默认 15 秒。 |
+| `keepalive` | 15 秒 | 包会话保活间隔。标称发送间隔取 `keepalive` 与 `failover/4` 的较小值（不低于 250 毫秒），在故障窗口内主动探测回包；库给该间隔加 ±30% 抖动，250 毫秒下限时相邻保活可短至约 175 毫秒。空闲失联判定以配置的 `keepalive` 与 `failover` 较大者为宽限再加一次标称主动探测间隔，需服务端（rc.3 及以上）回答保活；调大可减少丢包链路误重连，调小可更快发现失联。`handshake-timeout` 默认 15 秒。 |
 | `failover` | 5 秒 | 持续发包超过该秒数没有回包时开始重握手；出站通过上述主动保活探测保持健康单向 UDP 会话。空闲时会话丢失保活应答也会重连同服务器，不切换服务器、沿用已学端口并保留现有会话；`tcp` 不检测。 |
 | `hop` | 0（关） | 每隔约 `hop` 秒换新会话（±30% 抖动，需会话有流量）；只对 UDP/fake-TCP 包会话生效，TCP 流不换。 |
 | `max-rate` | 空 | streams 发送上限，如 `30M`（`k`/`M`/`G` 十进制 bit/s；`0`/`none` 不限）；不限制 packets。其他值解析后必须为正，否则报错。 |
@@ -96,8 +96,11 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 `faketcp-auto`），配 `tcp`/`auto` 会报错。第一跳沿用节点的 `obfs`/`look`、`fec`、`paths`、`reorder`、`calibrate` 等
 线上选项，`Reset` 或后台重试也保留第一跳的已学端口并轮换，`server` 为域名的 `faketcp`/`faketcp-auto` 同样保留；
 末端会话使用节点 `password`，其
-`max-wire` 按链的余量由 `CarriedSizes` 收窄（默认 1452 → 1378）。第一跳仍由出站按 `failover` 检测并走恢复流程；
-末端会话继承节点的 `failover` 窗口和 `keepalive`，空闲失联或末端重启时在 carried 会话内自行重握手，第一跳连接和已学端口保持不变。
+`max-wire` 按链的余量由 `CarriedSizes` 收窄（默认 1452 → 1378）。第一跳仍由出站按 `failover` 检测并走恢复流程，
+保活使用与普通会话相同的标称主动探测间隔；末端会话继承节点的 `failover` 窗口和 `keepalive`：
+有应用流量且 `failover` 内没有末端回包时，出站按同一标称探测间隔替 carried 会话发送保活，避免健康单向流量在短
+`failover` 下误重握手；空闲时末端 carried 会话仍按 `failover` 与 `keepalive` 中较大者等待保活应答，失联或末端重启时
+在 carried 会话内自行重握手，第一跳连接和已学端口保持不变。
 构造时会校验收窄后的包长；streams 开启时还要求收窄后的 `max-wire` 至少 291（流载荷 256 字节，对应第一跳
 `max-wire` 至少 365），否则报错；`streams-tcp: false` 且 `streams-udp: false` 可关闭 streams 只走 L3，此时仍须满足库的最小包长。
 
@@ -127,7 +130,7 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
   否则可能绕过物理网卡形成自环。TUN 场景请用 `udp` 或 `tcp`。
 - Windows 上 `faketcp` 需要管理员权限，且 `WinDivert.dll`、`WinDivert64.sys` 放在可执行文件同目录。
 - QUIC look 需要路径能承载 1250 字节的数据报；它只模仿连接开局的握手，不模仿浏览器后续行为。
-	- 版本要求：服务端保活应答需服务端 rc.3 及以上；空闲会话重建（首跳由出站完成，via 末端由 300.04 协议库在 carried 会话内完成）需客户端 300.04 且服务端支持保活应答；同一内网地址多会话修复需服务端 300.04。streams 分条传输、`hop` 无损切换、多端口择优需两端 rc.3 或 300.04；300.04 与 rc.3 同属 generation 300，和 rc.2.x 的数据报互通。
+- 版本要求：服务端保活应答需服务端 rc.3 及以上；空闲会话重建（首跳由出站完成，via 末端由 300.04 协议库在 carried 会话内完成）需客户端 300.04 且服务端支持保活应答；300.04 客户端在 via 有流量时按标称主动探测间隔探测 carried 会话，空闲判定仍使用 `failover`/`keepalive` 中较大者。rc.2.x 服务端开启 streams 时会公告旧 caps，客户端可识别其不应答保活，空闲时不会据此重建会话；未开启 streams 的 rc.2.x 服务端与 rc.3+/300.04 的未开 streams 服务端都只公告 CapPQ，无法仅凭握手区分，rc.2.x 多路径的 PathProbes 也是 EventKeepalive，可能被当作保活应答，但服务端存活时这些探测持续刷新回包、失联后仍会触发重建，属兼容边界。同一内网地址多会话修复需服务端 300.04。streams 分条传输、`hop` 无损切换、多端口择优需两端 rc.3 或 300.04；300.04 与 rc.3 同属 generation 300，和 rc.2.x 的数据报互通。
 - 协议库使用 PolyForm-Noncommercial-1.0.0 许可；商用需要单独授权。
 
 ## 代码位置
