@@ -10601,7 +10601,7 @@ index 9b0b70c..c684aa1 100644
  		return "Relay"
  	case Selector:
 diff --git a/go.mod b/go.mod
-index 661c0bd..d850cdd 100644
+index 661c0bd..16d0d49 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,8 +1,9 @@
@@ -10611,7 +10611,7 @@ index 661c0bd..d850cdd 100644
 +go 1.27.3
  
  require (
-+	github.com/AFK-in-RL/tsubasa v1.300.4
++	github.com/AFK-in-RL/tsubasa v1.300.5
  	github.com/bahlo/generic-list-go v0.2.0
  	github.com/coreos/go-iptables v0.8.0
  	github.com/dlclark/regexp2 v1.12.0
@@ -10687,12 +10687,12 @@ index 661c0bd..d850cdd 100644
  
  // for https://github.com/golang/protobuf/issues/1704
 diff --git a/go.sum b/go.sum
-index e42e954..13ec956 100644
+index e42e954..2b761d3 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -1,6 +1,9 @@
-+github.com/AFK-in-RL/tsubasa v1.300.4 h1:nod5dz/kmi9CZrRl5GQMhlg4hqUfFNLfMfuxtpMjc4E=
-+github.com/AFK-in-RL/tsubasa v1.300.4/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
++github.com/AFK-in-RL/tsubasa v1.300.5 h1:IAGJ17mqXZlP0WD4MrTgErbSMw0kwbQjJC38ybUItuI=
++github.com/AFK-in-RL/tsubasa v1.300.5/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
  github.com/RyuaNerin/go-krypto v1.3.0 h1:smavTzSMAx8iuVlGb4pEwl9MD2qicqMzuXR2QWp2/Pg=
  github.com/RyuaNerin/go-krypto v1.3.0/go.mod h1:9R9TU936laAIqAmjcHo/LsaXYOZlymudOAxjaBf62UM=
  github.com/RyuaNerin/testingutil v0.1.0 h1:IYT6JL57RV3U2ml3dLHZsVtPOP6yNK7WUVdzzlpNrss=
