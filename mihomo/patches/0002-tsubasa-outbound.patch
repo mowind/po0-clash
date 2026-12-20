@@ -224,10 +224,10 @@ index 0000000..01af9ea
 +}
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..7e0d2f7
+index 0000000..4e1ff6e
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,2837 @@
+@@ -0,0 +1,2870 @@
 +package outbound
 +
 +import (
@@ -884,9 +884,10 @@ index 0000000..7e0d2f7
 +	return pc, nil
 +}
 +
-+// watchLink notices a silent UDP path while traffic is still being sent and
-+// starts the same recovery flow as Reset, so domain refreshes and the auto TCP
-+// deadline apply to natural disconnects too.
++// watchLink notices a silent UDP path, whether traffic is still being sent or
++// the path stopped answering keepalives while idle, and starts the same
++// recovery flow as Reset, so domain refreshes and the auto TCP deadline apply
++// to natural disconnects too.
 +func (t *Tsubasa) watchLink() {
 +	ticker := time.NewTicker(tsubasaLinkWatchInterval)
 +	defer ticker.Stop()
@@ -896,6 +897,7 @@ index 0000000..7e0d2f7
 +		prevRX, prevTX uint64
 +		lastRX, lastTX time.Time
 +		sending        time.Time
++		keepaliveHeard bool
 +	)
 +	for {
 +		t.clientMu.Lock()
@@ -910,6 +912,7 @@ index 0000000..7e0d2f7
 +			gen, ch = clientGen, nextCh
 +			now := time.Now()
 +			lastRX, lastTX, sending = now, now, time.Time{}
++			keepaliveHeard = false
 +			if client != nil {
 +				prevRX, prevTX = tsubasaLinkCounters(client)
 +			} else {
@@ -923,8 +926,20 @@ index 0000000..7e0d2f7
 +			now := time.Now()
 +			rx, tx := tsubasaLinkCounters(client)
 +			window := t.failoverWindow()
-+			if rx != prevRX {
++			probe := t.probeKeepalive()
++			if rx < prevRX {
 +				// In-place SwitchTo installs a fresh link whose counters restart.
++				lastRX, lastTX, sending = now, now, time.Time{}
++				keepaliveHeard = false
++				if recovery != nil {
++					recovery.noteLinkRX(rx, now)
++				}
++			} else if rx != prevRX {
++				// Receive progress without an application send means the relay
++				// answered a keepalive, so idle-session loss is detectable.
++				if tx == prevTX && now.Sub(lastTX) > probe+tsubasaLinkWatchInterval {
++					keepaliveHeard = true
++				}
 +				lastRX = now
 +				sending = time.Time{}
 +				if recovery != nil {
@@ -942,7 +957,9 @@ index 0000000..7e0d2f7
 +				}
 +			}
 +			prevRX, prevTX = rx, tx
-+			if recovery == nil && !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window {
++			switch {
++			case recovery != nil:
++			case !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window:
 +				var deadline time.Time
 +				if t.transport == "auto" {
 +					deadline = lastRX.Add(tsubasaAutoUDPTimeout)
@@ -950,6 +967,20 @@ index 0000000..7e0d2f7
 +				t.startRecovery(client, deadline)
 +				lastRX = now
 +				sending = time.Time{}
++			// Idle loss mirrors relay's own bound: no less than the failover
++			// window and the configured keepalive of unanswered probes, plus
++			// one probe for the next keepalive after the last answer. The
++			// configured keepalive keeps lossy idle links from failing over.
++			case keepaliveHeard && sending.IsZero() && now.Sub(lastRX) > probe+max(window, t.keepalive):
++				var deadline time.Time
++				if t.transport == "auto" {
++					// Idle detection can run past the 8-second active budget; give
++					// in-place UDP recovery its full budget from here.
++					deadline = now.Add(tsubasaAutoUDPTimeout)
++				}
++				t.startRecovery(client, deadline)
++				keepaliveHeard = false
++				lastRX, lastTX = now, now
 +			}
 +		}
 +
@@ -1772,7 +1803,9 @@ index 0000000..7e0d2f7
 +		hop.PSK = tsubasaPSKFor(via)
 +		inner.MaxWire, _ = relay.CarriedSizes(cfg.MaxWire)
 +		inner.Failover = t.failoverWindow()
-+		cli = newTsubasaViaClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, hop, inner, t.probeKeepalive())
++		// First hop probes inside the failover window for watchLink; carried
++		// session keeps the configured keepalive for relay's idle failover.
++		cli = newTsubasaViaClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, hop, inner, t.probeKeepalive(), t.keepalive)
 +	} else {
 +		// Two slots for the same address let Reset re-handshake in place through
 +		// relay.Client.SwitchTo while keeping streams on the same server string.
@@ -2000,10 +2033,10 @@ index 0000000..7e0d2f7
 +	outer *relay.Client
 +}
 +
-+func newTsubasaViaClient(app relay.PacketIO, servers []*net.UDPAddr, hopCfg, innerCfg relay.Config, keepalive time.Duration) *tsubasaViaClient {
++func newTsubasaViaClient(app relay.PacketIO, servers []*net.UDPAddr, hopCfg, innerCfg relay.Config, hopKeepalive, carriedKeepalive time.Duration) *tsubasaViaClient {
 +	port := relay.NewCarryPort()
-+	hop := relay.NewPacketClient(port, servers, hopCfg, keepalive)
-+	outer := relay.NewCarriedClient(app, port, innerCfg, keepalive)
++	hop := relay.NewPacketClient(port, servers, hopCfg, hopKeepalive)
++	outer := relay.NewCarriedClient(app, port, innerCfg, carriedKeepalive)
 +	return &tsubasaViaClient{hop: hop, outer: outer}
 +}
 +
@@ -3067,10 +3100,10 @@ index 0000000..7e0d2f7
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..62da561
+index 0000000..4bf1c9e
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,5078 @@
+@@ -0,0 +1,5165 @@
 +package outbound
 +
 +import (
@@ -5006,6 +5039,93 @@ index 0000000..62da561
 +	out.clientMu.Unlock()
 +	if transport != "udp" || client != before || recovering {
 +		t.Fatalf("a single packet after idle started recovery: transport=%q same_client=%v recovering=%v", transport, client == before, recovering)
++	}
++}
++
++func TestTsubasaIdleUDPReconnectsWithoutTraffic(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++
++	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7852, 7853)
++	pw := "tsubasa-idle-reconnect-password"
++	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
++
++	out, err := NewTsubasa(TsubasaOption{
++		Name:             "idle-reconnect",
++		Server:           "127.0.0.1",
++		Port:             relaySrv.udpPort,
++		TCPPort:          relaySrv.tcpPort,
++		Password:         pw,
++		Transport:        "auto",
++		SNI:              "tsubasa.test",
++		SkipCertVerify:   true,
++		Calibrate:        boolPtr(false),
++		HandshakeTimeout: 12,
++		Failover:         1,
++		// Keepalive exceeds auto's 8-second UDP budget so idle detection
++		// must still try an in-place UDP re-handshake before any TCP fallback.
++		Keepalive: 8,
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
++
++	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7853, []byte("before-idle"))
++	out.clientMu.Lock()
++	before := out.client
++	beforeTransport := out.clientTransport
++	out.clientMu.Unlock()
++	if beforeTransport != "udp" || before == nil {
++		t.Fatalf("expected an active udp client, transport=%q client=%T", beforeTransport, before)
++	}
++	client, ok := before.(*relay.Client)
++	if !ok {
++		t.Fatalf("expected a packet relay client, got %T", before)
++	}
++	beforeActive := client.ActiveServer()
++
++	// Let keepalives be answered so the idle path is known alive before it dies.
++	time.Sleep(1500 * time.Millisecond)
++	relaySrv.stopUDP(t)
++
++	deadline := time.Now().Add(12 * time.Second)
++	for {
++		out.clientMu.Lock()
++		recovering := out.recovery != nil
++		same := out.client == before && out.clientTransport == "udp"
++		out.clientMu.Unlock()
++		if recovering {
++			if !same {
++				t.Fatal("idle recovery changed the client or transport")
++			}
++			break
++		}
++		if !time.Now().Before(deadline) {
++			t.Fatal("idle udp session did not start recovery after the relay stopped answering keepalives")
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++
++	relaySrv.restartUDP(t)
++	recoverDeadline := time.Now().Add(10 * time.Second)
++	for {
++		out.clientMu.Lock()
++		recovering := out.recovery != nil
++		transport := out.clientTransport
++		current := out.client
++		out.clientMu.Unlock()
++		if !recovering && current == before && transport == "udp" && client.ActiveServer() != beforeActive {
++			break
++		}
++		if !time.Now().Before(recoverDeadline) {
++			t.Fatalf("idle recovery did not re-handshake in place: recovering=%v same_client=%v transport=%q active=%d want=%d",
++				recovering, current == before, transport, client.ActiveServer(), 1-beforeActive)
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-idle"), 10*time.Second) {
++		t.Fatal("echo did not recover after idle re-handshake")
 +	}
 +}
 +
@@ -9771,7 +9891,7 @@ index 9b0b70c..c684aa1 100644
  		return "Relay"
  	case Selector:
 diff --git a/go.mod b/go.mod
-index 661c0bd..3eaeef7 100644
+index 661c0bd..d850cdd 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,8 +1,9 @@
@@ -9781,7 +9901,7 @@ index 661c0bd..3eaeef7 100644
 +go 1.27.3
  
  require (
-+	github.com/AFK-in-RL/tsubasa v1.0.0-rc.3
++	github.com/AFK-in-RL/tsubasa v1.300.4
  	github.com/bahlo/generic-list-go v0.2.0
  	github.com/coreos/go-iptables v0.8.0
  	github.com/dlclark/regexp2 v1.12.0
@@ -9857,12 +9977,12 @@ index 661c0bd..3eaeef7 100644
  
  // for https://github.com/golang/protobuf/issues/1704
 diff --git a/go.sum b/go.sum
-index e42e954..687965d 100644
+index e42e954..13ec956 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -1,6 +1,9 @@
-+github.com/AFK-in-RL/tsubasa v1.0.0-rc.3 h1:xFy2Z+ibDf3iRlMlF70tcZlLhgj9fSjq1rNKWPzVYqE=
-+github.com/AFK-in-RL/tsubasa v1.0.0-rc.3/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
++github.com/AFK-in-RL/tsubasa v1.300.4 h1:nod5dz/kmi9CZrRl5GQMhlg4hqUfFNLfMfuxtpMjc4E=
++github.com/AFK-in-RL/tsubasa v1.300.4/go.mod h1:qgr+vqfkfo/Ru/dwOWTM4YBY8ExFkPiuJq5rxfYsC9I=
  github.com/RyuaNerin/go-krypto v1.3.0 h1:smavTzSMAx8iuVlGb4pEwl9MD2qicqMzuXR2QWp2/Pg=
  github.com/RyuaNerin/go-krypto v1.3.0/go.mod h1:9R9TU936laAIqAmjcHo/LsaXYOZlymudOAxjaBf62UM=
  github.com/RyuaNerin/testingutil v0.1.0 h1:IYT6JL57RV3U2ml3dLHZsVtPOP6yNK7WUVdzzlpNrss=
