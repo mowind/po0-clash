@@ -1,7 +1,7 @@
 # tsubasa 出站
 
 tsubasa 是 tsubasa 协议（wire v1）的 mihomo 出站。内核使用本地 fork 的 Go 库
-`mihomo/tsubasa`（基于 `github.com/AFK-in-RL/tsubasa` v1.300.5 / 300.05，与 rc.3、300.04 同属 generation 300，
+`mihomo/tsubasa`（基于 `github.com/AFK-in-RL/tsubasa` v1.300.7 / 300.07，与 rc.3、300.04、300.05 同属 generation 300，
 补充客户端 QUIC/DTLS 混淆前缀），代码在
 `mihomo/upstream/adapter/outbound/tsubasa.go`，通过 `mihomo/patches/0002-tsubasa-outbound.patch` 打到上游 mihomo。
 原生版和 Flutter 版共用这个内核出站。
@@ -138,7 +138,7 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
   否则可能绕过物理网卡形成自环。TUN 场景请用 `udp` 或 `tcp`。
 - Windows 上 `faketcp` 需要管理员权限，且 `WinDivert.dll`、`WinDivert64.sys` 放在可执行文件同目录。
 - QUIC look 需要路径能承载 1250 字节的数据报；它只模仿连接开局的握手，不模仿浏览器后续行为。
-- 版本要求：服务端保活应答需服务端 rc.3 及以上；空闲会话重建（首跳由出站完成，via 末端由 300.04 协议库在 carried 会话内完成）需客户端 300.04 及以上且服务端支持保活应答；300.04 客户端在 via 有流量时按标称主动探测间隔探测 carried 会话，空闲判定仍使用 `failover`/`keepalive` 中较大者。rc.2.x 服务端开启 streams 时会公告旧 caps，客户端可识别其不应答保活，空闲时不会据此重建会话；未开启 streams 的 rc.2.x 服务端与 rc.3+/300.04 的未开 streams 服务端都只公告 CapPQ，无法仅凭握手区分，rc.2.x 多路径的 PathProbes 也是 EventKeepalive，可能被当作保活应答，但服务端存活时这些探测持续刷新回包、失联后仍会触发重建，属兼容边界。同一内网地址多会话修复需服务端 300.04。streams 分条传输、`hop` 无损切换、多端口择优需两端 rc.3 或 300.04 及以上；300.04/300.05 与 rc.3 同属 generation 300，和 rc.2.x 的数据报互通。
+- 版本要求：服务端保活应答需服务端 rc.3 及以上；空闲会话重建（首跳由出站完成，via 末端由 300.04 协议库在 carried 会话内完成）需客户端 300.04 及以上且服务端支持保活应答；300.04 客户端在 via 有流量时按标称主动探测间隔探测 carried 会话，空闲判定仍使用 `failover`/`keepalive` 中较大者。rc.2.x 服务端开启 streams 时会公告旧 caps，客户端可识别其不应答保活，空闲时不会据此重建会话；未开启 streams 的 rc.2.x 服务端与 rc.3+/300.04 的未开 streams 服务端都只公告 CapPQ，无法仅凭握手区分，rc.2.x 多路径的 PathProbes 也是 EventKeepalive，可能被当作保活应答，但服务端存活时这些探测持续刷新回包、失联后仍会触发重建，属兼容边界。同一内网地址多会话修复需服务端 300.04。streams 分条传输、`hop` 无损切换、多端口择优需两端 rc.3 或 300.04 及以上；300.04/300.05/300.07 与 rc.3 同属 generation 300，和 rc.2.x 的数据报互通。
 - 构建需 Go 1.27.3 及以上：本地 tsubasa 库声明 `go 1.27.3`，补丁相应把 `mihomo/upstream/go.mod` 的 `go` 指令从 1.20 升到 1.27.3，并修正了 Go 1.27 `vet` 报出的非恒定格式串调用。
 - 协议库使用 PolyForm-Noncommercial-1.0.0 许可；商用需要单独授权。分发时须保留 `mihomo/tsubasa/LICENSE` 与
   `mihomo/tsubasa/NOTICE` 中的 Required Notice。
