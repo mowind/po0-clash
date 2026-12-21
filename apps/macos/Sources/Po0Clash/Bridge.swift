@@ -56,7 +56,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
             return [
                 "history": overview.history.map(Wire.traffic), "memory": overview.memory,
                 "uploadTotal": overview.uploadTotal, "downloadTotal": overview.downloadTotal,
-                "activeCount": overview.activeCount, "requestCount": overview.requestCount,
+                "activeCount": overview.activeCount, "tcpCount": overview.tcpCount, "udpCount": overview.udpCount,
+                "requestCount": overview.requestCount,
             ]
         case "traffic_history":
             return try await core.trafficHistory().map(Wire.traffic)

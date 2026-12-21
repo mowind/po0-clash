@@ -650,6 +650,7 @@ impl Core {
         if let Some((name, links)) = links {
             util::write_atomic(&runtime.home.join(name), links.as_bytes())?;
         }
+        let options = settings.effective_options();
         config::render(
             &base,
             &config::Params {
@@ -662,7 +663,7 @@ impl Core {
                 controller: runtime.controller.endpoint.config_entry(),
                 secret: runtime.controller.secret(),
                 direct: &runtime.direct,
-                options: &settings.options,
+                options: &options,
                 overrides: &profile.overrides,
             },
         )
@@ -700,18 +701,23 @@ impl Core {
     pub fn set_app_settings(&self, settings: AppSettings) -> Result<()> {
         let settings = settings.validated()?;
         let _ops = lock(&self.engine.ops);
-        self.store.update(|s| {
+        let capture_logs_changed = self.store.update(|s| {
+            let changed = s.app.capture_logs != settings.capture_logs;
             s.app = settings;
-            Ok(())
+            Ok(changed)
         })?;
-        self.apply_settings(&self.store.get());
+        let settings = self.store.get();
+        self.apply_settings(&settings);
+        if capture_logs_changed {
+            self.reload_settings(&settings)?;
+        }
         Ok(())
     }
 
     fn apply_settings(&self, settings: &Settings) {
         self.engine
             .monitor
-            .set_log_level(settings.options.log_level);
+            .set_log_level(settings.effective_log_level());
         self.engine
             .monitor
             .set_only_proxy(settings.app.only_proxy_traffic);
@@ -1240,6 +1246,7 @@ impl Core {
             || (engine::Endpoint::Unix(PathBuf::from(hidden))).config_entry(),
             |session| session.runtime.controller.endpoint.config_entry(),
         );
+        let options = settings.effective_options();
         config::render(
             &base,
             &config::Params {
@@ -1252,7 +1259,7 @@ impl Core {
                 controller,
                 secret: hidden,
                 direct: &direct,
-                options: &settings.options,
+                options: &options,
                 overrides: &profile.overrides,
             },
         )
@@ -2140,6 +2147,14 @@ impl Core {
         logfile::info(if active { "active" } else { "inactive" });
         self.engine.monitor.set_active(active);
         self.whitelist.set_active(active);
+    }
+
+    pub fn set_monitor_active(&self, active: bool) {
+        self.engine.monitor.set_active(active);
+    }
+
+    pub fn set_traffic_active(&self, active: bool) {
+        self.engine.monitor.set_traffic_active(active);
     }
 
     // Backup and restore.

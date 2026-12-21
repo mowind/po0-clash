@@ -52,18 +52,21 @@ class Po0VpnService : VpnService() {
     @Volatile
     private var foreground = false
 
+    @Volatile
+    private var shownNotificationKey: String? = null
+
     override fun onCreate() {
         super.onCreate()
         val engine = engine ?: return
         scope.launch {
             combine(engine.status, engine.appSettings, engine.screenOn) { status, _, on -> status to on }.collectLatest { (status, on) ->
                 if (status.engine != EngineState.Running || !on) {
-                    if (foreground) notificationManager().notify(NOTIFICATION_ID, notification(status))
+                    if (foreground) notifyIfChanged(status)
                     return@collectLatest
                 }
                 while (true) {
                     val speed = withContext(Dispatchers.IO) { engine.core.traffic() }
-                    if (foreground) notificationManager().notify(NOTIFICATION_ID, notification(status, speed))
+                    if (foreground) notifyIfChanged(status, speed)
                     delay(1000)
                 }
             }
@@ -97,12 +100,14 @@ class Po0VpnService : VpnService() {
         if (!reconcile) engine.vpnActive.value = true
         engine.vpnError.value = null
         try {
+            val content = notificationContent(engine.status.value)
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                notification(engine.status.value),
+                notification(content),
                 if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
             )
+            shownNotificationKey = notificationKey(content)
             foreground = true
         } catch (e: IllegalStateException) {
             fail(engine, generation, e.userMessage(), fromApp)
@@ -136,7 +141,7 @@ class Po0VpnService : VpnService() {
             VpnAction.NONE -> return
             VpnAction.PAUSE -> {
                 pause(engine)
-                notificationManager().notify(NOTIFICATION_ID, notification(engine.status.value))
+                notifyIfChanged(engine.status.value)
                 return
             }
             VpnAction.START -> Unit
@@ -191,6 +196,7 @@ class Po0VpnService : VpnService() {
         RestoreReceiver.disarm(this)
         engine.updateTile()
         foreground = false
+        shownNotificationKey = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         if (!fromApp) notificationManager().notify(FAILURE_ID, failureNotification(message))
         stopSelf()
@@ -259,6 +265,7 @@ class Po0VpnService : VpnService() {
 
     override fun onDestroy() {
         foreground = false
+        shownNotificationKey = null
         scope.cancel()
         notificationManager().cancel(NOTIFICATION_ID)
         super.onDestroy()
@@ -279,9 +286,9 @@ class Po0VpnService : VpnService() {
         return manager
     }
 
-    /** FlClash's ongoing notification; [speed] adds the current rates while the screen is on. */
-    private fun notification(status: Status, speed: Traffic? = null): Notification {
-        notificationManager()
+    private data class NotificationContent(val text: String, val stopButton: Boolean)
+
+    private fun notificationContent(status: Status, speed: Traffic? = null): NotificationContent {
         val text = if (engine?.onExcludedWifi == true && engine?.vpnActive?.value == true) {
             getString(R.string.vpn_paused_wifi)
         } else when (val state = status.engine) {
@@ -292,21 +299,37 @@ class Po0VpnService : VpnService() {
             EngineState.Starting, EngineState.Stopped -> getString(R.string.state_starting)
             is EngineState.Failed -> state.message
         }
+        return NotificationContent(text, engine?.appSettings?.value?.notificationStopButton != false)
+    }
+
+    /** FlClash's ongoing notification; [speed] adds the current rates while the screen is on. */
+    private fun notification(content: NotificationContent): Notification {
+        notificationManager()
         val stop = PendingIntent.getService(
             this, 1, Intent(this, Po0VpnService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_po0)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
+            .setContentText(content.text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setContentIntent(openAppIntent())
-            .apply { if (engine?.appSettings?.value?.notificationStopButton != false) addAction(0, getString(R.string.disconnect), stop) }
+            .apply { if (content.stopButton) addAction(0, getString(R.string.disconnect), stop) }
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
+
+    private fun notifyIfChanged(status: Status, speed: Traffic? = null) {
+        val content = notificationContent(status, speed)
+        val key = notificationKey(content)
+        if (key == shownNotificationKey) return
+        shownNotificationKey = key
+        notificationManager().notify(NOTIFICATION_ID, notification(content))
+    }
+
+    private fun notificationKey(content: NotificationContent): String = "${content.text}|${content.stopButton}"
 
     private fun rate(bytes: ULong) = Formatter.formatShortFileSize(this, bytes.toLong()) + "/s"
 

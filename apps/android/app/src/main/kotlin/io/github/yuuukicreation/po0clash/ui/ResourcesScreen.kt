@@ -19,6 +19,7 @@ import io.github.yuuukicreation.po0clash.core.GeodataLoader
 import io.github.yuuukicreation.po0clash.core.Provider
 import io.github.yuuukicreation.po0clash.core.ProviderKind
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.take
 
 /** Geo databases, their download settings, and the profile's proxy and rule providers. */
 @Composable
@@ -28,7 +29,9 @@ fun ResourcesScreen(vm: AppViewModel, onBack: () -> Unit) {
     val busy by vm.busy.collectAsStateWithLifecycle()
     val status by engine.status.collectAsStateWithLifecycle()
     val running = status.engine == EngineState.Running
-    val geo by remember { engine.poll { geoFiles() } }.collectAsStateWithLifecycle(emptyList())
+    val geo by remember(running, AppViewModel.BUSY_GEO in busy) {
+        if (running) engine.poll { geoFiles() } else engine.poll { geoFiles() }.take(1)
+    }.collectAsStateWithLifecycle(emptyList())
     val providers by remember(running) {
         if (running) engine.poll { runCatching { providers() }.getOrDefault(emptyList()) } else flowOf(emptyList())
     }.collectAsStateWithLifecycle(emptyList())

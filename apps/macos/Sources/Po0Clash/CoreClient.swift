@@ -131,6 +131,9 @@ final class CoreClient: @unchecked Sendable {
     func removeWhitelistEntry(_ id: String) async throws { try await control { try $0.removeWhitelistEntry(id: id) } }
     func whitelistNow() async throws { try await work { $0.whitelistNow() } }
 
+    func setMonitorActive(_ active: Bool) async throws { try await control { try $0.setMonitorActive(active: active) } }
+    func setTrafficActive(_ active: Bool) async throws { try await control { try $0.setTrafficActive(active: active) } }
+
     func networkChanged() async throws { try await work { $0.networkChanged() } }
     func exportDiagnostics(to path: String) async throws { try await work { try $0.exportDiagnostics(path: path) } }
     func backup() async throws -> Data { try await work { try $0.backup() } }

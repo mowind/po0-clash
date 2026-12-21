@@ -253,6 +253,8 @@ pub struct TrafficOverview {
     pub upload_total: u64,
     pub download_total: u64,
     pub active_count: u32,
+    pub tcp_count: u32,
+    pub udp_count: u32,
     pub request_count: u32,
 }
 

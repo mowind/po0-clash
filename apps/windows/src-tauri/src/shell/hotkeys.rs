@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::po0::{Core, Hotkey, HotkeyAction, HotkeyModifier, Mode, RouteMode};
-use super::{show_window, tray};
+use super::{set_window_active, show_window, tray};
 
 const RELOAD: u32 = WM_APP + 1;
 
@@ -145,6 +145,7 @@ fn fire(app: &AppHandle, action: HotkeyAction) {
         match window {
             Some(window) if shown => {
                 let _ = window.hide();
+                set_window_active(app, false);
             }
             _ => show_window(app),
         }

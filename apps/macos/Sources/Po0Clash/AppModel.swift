@@ -21,6 +21,7 @@ final class AppModel: ObservableObject {
             Theme.apply(appSettings)
             Hotkeys.shared.register(appSettings?.hotkeys ?? [])
             updateTrafficTimer()
+            updateTrafficActiveState()
         }
     }
     @Published private(set) var profiles: [Profile] = []
@@ -54,6 +55,11 @@ final class AppModel: ObservableObject {
     private var exitIpTask: Task<Void, Never>?
     private var exitIpFetchedAt: Date?
     private var menuVisible = false
+    private var windowVisible = false
+    private var monitorActiveState: Bool?
+    private var monitorActiveTask: Task<Void, Never>?
+    private var trafficActiveState: Bool?
+    private var trafficActiveTask: Task<Void, Never>?
     private var busyCount = 0
     private var settingsSaveTask: Task<Void, Never>?
     private var pendingSettings: AppSettings?
@@ -87,6 +93,8 @@ final class AppModel: ObservableObject {
                 }
                 let client = try await CoreClient.open(options, listener: forwarder)
                 self.client = client
+                updateMonitorActiveState()
+                updateTrafficActiveState()
                 logger.notice("core ready")
                 let launchCheck = try await client.launchStarted()
                 if launchCheck.recovery != .normal {
@@ -405,12 +413,45 @@ final class AppModel: ObservableObject {
     func setMenuVisible(_ visible: Bool) {
         guard menuVisible != visible else { return }
         menuVisible = visible
+        updateTrafficActiveState()
         if visible {
             logger.notice("menu panel shown")
             Task { await refreshGroups() }
             if exitIpFetchedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true { refreshExitIp() }
         }
         updateTrafficTimer()
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        guard windowVisible != visible else { return }
+        windowVisible = visible
+        updateMonitorActiveState()
+    }
+
+    private func updateMonitorActiveState() {
+        guard let client else { return }
+        let active = windowVisible
+        guard monitorActiveState != active else { return }
+        monitorActiveState = active
+        let previous = monitorActiveTask
+        monitorActiveTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.monitorActiveState == active else { return }
+            try? await client.setMonitorActive(active)
+        }
+    }
+
+    private func updateTrafficActiveState() {
+        guard let client else { return }
+        let active = isRunning && (showsMenuBarSpeed || menuVisible)
+        guard trafficActiveState != active else { return }
+        trafficActiveState = active
+        let previous = trafficActiveTask
+        trafficActiveTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.trafficActiveState == active else { return }
+            try? await client.setTrafficActive(active)
+        }
     }
 
     // MARK: Refresh
@@ -441,6 +482,7 @@ final class AppModel: ObservableObject {
                 || old.currentNode != next.currentNode || old.profileId != next.profileId
         } ?? true
         status = next
+        updateTrafficActiveState()
         updateTrafficTimer()
         proxyPort = try? await client.mixedProxyPort()
         if changed {

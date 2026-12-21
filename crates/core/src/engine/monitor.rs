@@ -21,6 +21,7 @@ const KEPT: usize = 500;
 #[derive(Default)]
 pub struct Monitor {
     inactive: AtomicBool,
+    traffic_wanted: AtomicBool,
     only_proxy: AtomicBool,
     log_level: Mutex<LogLevel>,
     traffic: Mutex<VecDeque<Traffic>>,
@@ -36,7 +37,7 @@ impl Monitor {
         self.follow(
             controller,
             stop,
-            |_| Some("/traffic".into()),
+            |monitor| monitor.traffic_path(),
             |monitor, value| {
                 if !monitor.only_proxy.load(Ordering::Relaxed) {
                     monitor.record(Traffic {
@@ -49,18 +50,14 @@ impl Monitor {
         self.follow(
             controller,
             stop,
-            |_| Some("/memory".into()),
+            |monitor| monitor.active_path("/memory"),
             |monitor, value| {
                 monitor
                     .memory
                     .store(number(value, "inuse"), Ordering::Relaxed);
             },
         );
-        let logs_path = |monitor: &Self| {
-            let level = *lock(&monitor.log_level);
-            (level != LogLevel::Silent).then(|| format!("/logs?level={}", level.as_str()))
-        };
-        self.follow(controller, stop, logs_path, |monitor, value| {
+        self.follow(controller, stop, Self::logs_path, |monitor, value| {
             let entry = LogEntry {
                 level: text(value, "type")
                     .and_then(LogLevel::parse)
@@ -84,6 +81,20 @@ impl Monitor {
                 thread::sleep(Duration::from_secs(pause));
             }
         });
+    }
+
+    fn active_path(&self, path: &str) -> Option<String> {
+        (!self.inactive.load(Ordering::Relaxed)).then(|| path.to_owned())
+    }
+
+    fn traffic_path(&self) -> Option<String> {
+        (!self.inactive.load(Ordering::Relaxed) || self.traffic_wanted.load(Ordering::Relaxed))
+            .then(|| "/traffic".to_owned())
+    }
+
+    fn logs_path(&self) -> Option<String> {
+        let level = *lock(&self.log_level);
+        (level != LogLevel::Silent).then(|| format!("/logs?level={}", level.as_str()))
     }
 
     /// Streams `path` until the session stops, subscribing again whenever the path it gives changes.
@@ -180,6 +191,10 @@ impl Monitor {
         self.inactive.store(!active, Ordering::Relaxed);
     }
 
+    pub fn set_traffic_active(&self, active: bool) {
+        self.traffic_wanted.store(active, Ordering::Relaxed);
+    }
+
     pub fn traffic(&self) -> Traffic {
         lock(&self.traffic).back().copied().unwrap_or_default()
     }
@@ -197,12 +212,24 @@ impl Monitor {
         let memory = self.memory();
         let request_count = lock(&self.requests).len() as u32;
         let connections = lock(&self.connections);
+        let tcp_count = connections
+            .items
+            .iter()
+            .filter(|item| item.network.eq_ignore_ascii_case("tcp"))
+            .count() as u32;
+        let udp_count = connections
+            .items
+            .iter()
+            .filter(|item| item.network.eq_ignore_ascii_case("udp"))
+            .count() as u32;
         TrafficOverview {
             history,
             memory,
             upload_total: connections.upload_total,
             download_total: connections.download_total,
             active_count: connections.items.len() as u32,
+            tcp_count,
+            udp_count,
             request_count,
         }
     }
@@ -393,6 +420,34 @@ mod tests {
     }
 
     #[test]
+    fn inactive_monitor_stops_streaming() {
+        let monitor = Monitor::default();
+        assert_eq!(monitor.active_path("/memory").as_deref(), Some("/memory"));
+        monitor.set_log_level(LogLevel::Debug);
+        assert_eq!(monitor.logs_path().as_deref(), Some("/logs?level=debug"));
+        monitor.set_active(false);
+        assert_eq!(monitor.active_path("/memory"), None);
+        assert_eq!(monitor.logs_path().as_deref(), Some("/logs?level=debug"));
+        monitor.set_log_level(LogLevel::Silent);
+        assert_eq!(monitor.logs_path(), None);
+        monitor.set_active(true);
+        assert_eq!(monitor.active_path("/memory").as_deref(), Some("/memory"));
+    }
+
+    #[test]
+    fn traffic_demand_keeps_streaming_while_inactive() {
+        let monitor = Monitor::default();
+        assert_eq!(monitor.traffic_path().as_deref(), Some("/traffic"));
+        monitor.set_active(false);
+        assert_eq!(monitor.traffic_path(), None);
+        monitor.set_traffic_active(true);
+        assert_eq!(monitor.traffic_path().as_deref(), Some("/traffic"));
+        assert_eq!(monitor.active_path("/memory"), None);
+        monitor.set_traffic_active(false);
+        assert_eq!(monitor.traffic_path(), None);
+    }
+
+    #[test]
     fn counts_only_proxied_growth() {
         let connection = |id: &str, chain: &str, upload, download| Connection {
             id: id.into(),
@@ -429,7 +484,10 @@ mod tests {
         *lock(&monitor.connections) = Connections {
             upload_total: 123,
             download_total: 456,
-            items: vec![Connection::default()],
+            items: vec![Connection {
+                network: "tcp".into(),
+                ..Connection::default()
+            }],
         };
         lock(&monitor.requests).resize(KEPT, Connection::default());
 
@@ -441,6 +499,8 @@ mod tests {
                 upload_total: 123,
                 download_total: 456,
                 active_count: 1,
+                tcp_count: 1,
+                udp_count: 0,
                 request_count: KEPT as u32,
             }
         );

@@ -36,11 +36,33 @@ pub struct LaunchNotice {
 
 pub struct Launch(pub Mutex<Option<LaunchNotice>>);
 
+static WINDOW_ACTIVE: Mutex<Option<bool>> = Mutex::new(None);
+
+fn window_active(window: &tauri::Window) -> bool {
+    window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+}
+
+fn set_window_active(app: &AppHandle, active: bool) {
+    let Some(core) = app.try_state::<Arc<Core>>() else {
+        return;
+    };
+    if WINDOW_ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(active)
+        == Some(active)
+    {
+        return;
+    }
+    core.set_monitor_active(active);
+}
+
 pub fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        set_window_active(app, true);
     }
 }
 
@@ -219,6 +241,8 @@ pub fn run() {
             if !autostarted && !settings.silent_launch {
                 show_window(handle);
             }
+            let active = window_active(&window.as_ref().window());
+            set_window_active(handle, active);
             let connect = !recovered
                 && if autostarted {
                     core.was_connected()
@@ -238,8 +262,9 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                set_window_active(window.app_handle(), false);
                 let minimize = window
                     .try_state::<Arc<Core>>()
                     .is_none_or(|core| core.app_settings().minimize_on_close);
@@ -248,6 +273,12 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
+            WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
+                let active = window_active(window);
+                set_window_active(window.app_handle(), active);
+            }
+            WindowEvent::Destroyed => set_window_active(window.app_handle(), false),
+            _ => {}
         })
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| fatal(&e.to_string()));

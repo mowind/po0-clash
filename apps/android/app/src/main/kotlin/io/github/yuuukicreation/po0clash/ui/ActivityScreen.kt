@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -39,7 +40,10 @@ import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.launch
 
 private enum class ActivityTab(@param:StringRes val label: Int) {
     REQUESTS(R.string.requests),
@@ -59,14 +63,25 @@ fun ActivityScreen(vm: AppViewModel, onBack: () -> Unit) {
     var picked by rememberSaveable { mutableStateOf(ActivityTab.REQUESTS) }
     val tab = picked.takeIf { it in tabs } ?: ActivityTab.REQUESTS
     var query by rememberSaveable { mutableStateOf("") }
-    val requests by remember(tab) {
-        if (tab == ActivityTab.REQUESTS) engine.poll { requests().asReversed() } else flowOf(emptyList())
+    val scope = rememberCoroutineScope()
+    var requestsReload by remember { mutableStateOf(0) }
+    var logsReload by remember { mutableStateOf(0) }
+    val requests by remember(tab, running, requestsReload) {
+        when {
+            tab != ActivityTab.REQUESTS -> flowOf(emptyList())
+            running -> engine.poll { requests().asReversed() }
+            else -> engine.poll { requests().asReversed() }.take(1)
+        }
     }.collectAsStateWithLifecycle(emptyList())
     val connections by remember(tab, running) {
         if (tab == ActivityTab.CONNECTIONS && running) engine.poll { connections().items } else flowOf(emptyList())
     }.collectAsStateWithLifecycle(emptyList())
-    val logs by remember(tab) {
-        if (tab == ActivityTab.LOGS) engine.poll { logs().asReversed() } else flowOf(emptyList())
+    val logs by remember(tab, running, logsReload) {
+        when {
+            tab != ActivityTab.LOGS -> flowOf(emptyList())
+            running -> engine.poll { logs().asReversed() }
+            else -> engine.poll { logs().asReversed() }.take(1)
+        }
     }.collectAsStateWithLifecycle(emptyList())
     val needle = query.trim()
     var level by rememberSaveable { mutableStateOf<LogLevel?>(null) }
@@ -78,7 +93,15 @@ fun ActivityScreen(vm: AppViewModel, onBack: () -> Unit) {
         uri?.let { vm.exportText(it, logs.asReversed().joinToString("\n") { e -> "${Date(e.at * 1000)} ${e.level} ${e.message}" }) }
     }
     val actions = when (tab) {
-        ActivityTab.REQUESTS -> listOf(PageAction(LineIcons.Trash, stringResource(R.string.clear), enabled = requests.isNotEmpty(), onClick = vm::clearRequests))
+        ActivityTab.REQUESTS -> listOf(
+            PageAction(LineIcons.Trash, stringResource(R.string.clear), enabled = requests.isNotEmpty()) {
+                vm.clearRequests()
+                scope.launch {
+                    vm.busy.first { "clear-requests" !in it }
+                    requestsReload++
+                }
+            },
+        )
         ActivityTab.CONNECTIONS -> listOf(
             PageAction(
                 LineIcons.Unlink,
@@ -96,7 +119,13 @@ fun ActivityScreen(vm: AppViewModel, onBack: () -> Unit) {
             PageAction(LineIcons.Download, stringResource(R.string.export), enabled = logs.isNotEmpty()) {
                 exportLogs.launch("po0-clash-logs-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.txt")
             },
-            PageAction(LineIcons.Trash, stringResource(R.string.clear), enabled = logs.isNotEmpty(), onClick = vm::clearLogs),
+            PageAction(LineIcons.Trash, stringResource(R.string.clear), enabled = logs.isNotEmpty()) {
+                vm.clearLogs()
+                scope.launch {
+                    vm.busy.first { "clear-logs" !in it }
+                    logsReload++
+                }
+            },
         )
     }
     val showDetail = { connection: Connection, live: Boolean ->

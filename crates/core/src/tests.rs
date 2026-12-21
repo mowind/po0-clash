@@ -1078,6 +1078,9 @@ fn engine_runs_a_real_mihomo() {
     thread::sleep(Duration::from_secs(1));
 
     let core = Core::new(options(&dir)).unwrap();
+    let mut app_settings = core.app_settings();
+    app_settings.capture_logs = true;
+    core.set_app_settings(app_settings).unwrap();
     let userinfo = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
         "aes-128-gcm:test-password-123",

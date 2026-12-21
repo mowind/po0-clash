@@ -55,6 +55,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    func applicationDidHide(_ notification: Notification) {
+        MainWindow.shared.reportWindowVisibility()
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        MainWindow.shared.reportWindowVisibility()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         closeSheets()
         guard AppModel.shared.hasCore else { return .terminateNow }

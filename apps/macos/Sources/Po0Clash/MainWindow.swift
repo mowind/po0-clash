@@ -33,6 +33,13 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
         NSApp.setActivationPolicy(.regular)
         activateApp()
         window?.makeKeyAndOrderFront(nil)
+        reportWindowVisibility()
+    }
+
+    func reportWindowVisibility() {
+        let visible = window?.isVisible == true && window?.isMiniaturized == false
+            && window?.occlusionState.contains(.visible) == true && !NSApp.isHidden
+        AppModel.shared.setWindowVisible(visible)
     }
 
     func toggle() {
@@ -103,6 +110,19 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func windowWillClose(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        AppModel.shared.setWindowVisible(false)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        reportWindowVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        reportWindowVisibility()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        reportWindowVisibility()
     }
 
     private func build() {

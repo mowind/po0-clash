@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_settings::{self, AppSettings};
 use crate::error::Result;
 use crate::model::{Mode, ProfileKind, ProfileOverride, RouteMode, Script, Usage};
-use crate::options::EngineOptions;
+use crate::options::{EngineOptions, LogLevel};
 use crate::util;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +146,20 @@ impl EntryRecord {
 }
 
 impl Settings {
+    pub fn effective_log_level(&self) -> LogLevel {
+        if self.app.capture_logs {
+            self.options.log_level
+        } else {
+            LogLevel::Silent
+        }
+    }
+
+    pub fn effective_options(&self) -> EngineOptions {
+        let mut options = self.options.clone();
+        options.log_level = self.effective_log_level();
+        options
+    }
+
     pub fn profile(&self, id: &str) -> Option<&ProfileRecord> {
         self.profiles.iter().find(|profile| profile.id == id)
     }
@@ -295,5 +309,14 @@ mod tests {
         .unwrap();
         assert!(plain.get("slot").is_none());
         assert_eq!(plain["intervalSecs"], 5);
+    }
+
+    #[test]
+    fn capture_logs_gates_the_effective_log_level() {
+        let mut settings = Settings::default();
+        settings.options.log_level = LogLevel::Debug;
+        assert_eq!(settings.effective_log_level(), LogLevel::Silent);
+        settings.app.capture_logs = true;
+        assert_eq!(settings.effective_log_level(), LogLevel::Debug);
     }
 }

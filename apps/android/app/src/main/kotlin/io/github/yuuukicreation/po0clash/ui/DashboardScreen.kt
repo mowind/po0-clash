@@ -79,12 +79,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.yuuukicreation.po0clash.R
-import io.github.yuuukicreation.po0clash.core.Connections
 import io.github.yuuukicreation.po0clash.core.DashboardCard
 import io.github.yuuukicreation.po0clash.core.EngineState
 import io.github.yuuukicreation.po0clash.core.IntranetIp
 import io.github.yuuukicreation.po0clash.core.Mode
 import io.github.yuuukicreation.po0clash.core.Traffic
+import io.github.yuuukicreation.po0clash.core.TrafficOverview
 import io.github.yuuukicreation.po0clash.core.WhitelistOutcome
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -103,8 +103,6 @@ private val designOrder = listOf(
 fun shownCards(saved: List<DashboardCard>): List<DashboardCard> =
     (if (saved == DashboardCard.entries) designOrder else saved).distinct()
 
-private class Snapshot(val history: List<Traffic>, val memory: ULong, val connections: Connections)
-
 private val cardGap = 8.dp
 
 @Composable
@@ -119,7 +117,7 @@ fun DashboardScreen(vm: AppViewModel, onConnect: () -> Unit, editing: Boolean, o
     val sheets = LocalSheets.current
     val running = status.engine == EngineState.Running
     val snapshot by remember(running) {
-        if (running) engine.poll { Snapshot(trafficHistory(), memory(), connections()) } else flowOf(null)
+        if (running) engine.poll { trafficOverview() } else flowOf(null)
     }.collectAsStateWithLifecycle(null)
     val group = currentGroup(groups, status.currentNode)
     val actions = listOf(
@@ -343,7 +341,7 @@ private fun ModeCard(vm: AppViewModel) {
 private fun DashboardCardContent(
     card: DashboardCard,
     vm: AppViewModel,
-    snapshot: Snapshot?,
+    snapshot: TrafficOverview?,
     onConnect: () -> Unit,
     onOpen: (Page) -> Unit,
     onOpenGroup: (String?) -> Unit,
@@ -358,7 +356,7 @@ private fun DashboardCardContent(
                 listOf(true, false).forEach { upload ->
                     val now = snapshot?.history?.lastOrNull()
                     val rate = if (upload) now?.up else now?.down
-                    val total = if (upload) snapshot?.connections?.uploadTotal else snapshot?.connections?.downloadTotal
+                    val total = if (upload) snapshot?.uploadTotal else snapshot?.downloadTotal
                     val (number, unit) = byteParts(rate ?: 0u, perSecond = true)
                     Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(22.dp)).background(colors.block)) {
                         SpeedChart(snapshot?.history.orEmpty(), upload, Modifier.fillMaxWidth().height(70.dp).align(Alignment.BottomCenter))
@@ -411,8 +409,8 @@ private fun DashboardCardContent(
             }
         }
         DashboardCard.TRAFFIC -> {
-            val up = snapshot?.connections?.uploadTotal ?: 0u
-            val down = snapshot?.connections?.downloadTotal ?: 0u
+            val up = snapshot?.uploadTotal ?: 0u
+            val down = snapshot?.downloadTotal ?: 0u
             val downColor = colors.ink3
             InfoCard(stringResource(R.string.traffic_total), Icons.Filled.DataSaverOff) {
                 Row(
@@ -432,10 +430,19 @@ private fun DashboardCardContent(
             }
         }
         DashboardCard.CONNECTIONS -> {
-            val items = snapshot?.connections?.items.orEmpty()
-            val tcp = items.count { it.network.equals("tcp", ignoreCase = true) }
-            InfoCard(stringResource(R.string.connections), Icons.Filled.Link, note = "TCP $tcp  UDP ${items.size - tcp}") {
-                CardValue(items.size.toString())
+            val count = snapshot?.activeCount ?: 0u
+            val tcp = snapshot?.tcpCount ?: 0u
+            val udp = snapshot?.udpCount ?: 0u
+            InfoCard(stringResource(R.string.connections), Icons.Filled.Link) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Bottom) {
+                    CardValue(count.toString(), Modifier.weight(1f))
+                    listOf("TCP" to tcp, "UDP" to udp).forEach { (label, value) ->
+                        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            CardValue(value.toString())
+                            Text(label, style = MaterialTheme.typography.bodySmall, color = colors.ink2)
+                        }
+                    }
+                }
             }
         }
         DashboardCard.MEMORY -> {

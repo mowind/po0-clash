@@ -128,7 +128,7 @@ private fun ToolList(vm: AppViewModel, onOpen: (Tool) -> Unit) {
     val settings by vm.appSettings.collectAsStateWithLifecycle()
     val running = status.engine == EngineState.Running
     val connections by remember(running) {
-        if (running) engine.poll { connections().items.size } else flowOf(null)
+        if (running) engine.poll { trafficOverview().activeCount.toInt() } else flowOf(null)
     }.collectAsStateWithLifecycle(null)
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         uri?.let(vm::exportDiagnostics)

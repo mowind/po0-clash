@@ -796,6 +796,8 @@ pub struct TrafficOverview {
     pub upload_total: u64,
     pub download_total: u64,
     pub active_count: u32,
+    pub tcp_count: u32,
+    pub udp_count: u32,
     pub request_count: u32,
 }
 
@@ -1168,6 +1170,8 @@ impl Po0Core {
             upload_total: overview.upload_total,
             download_total: overview.download_total,
             active_count: overview.active_count,
+            tcp_count: overview.tcp_count,
+            udp_count: overview.udp_count,
             request_count: overview.request_count,
         }
     }
@@ -1483,6 +1487,14 @@ impl Po0Core {
 
     pub fn set_active(&self, active: bool) {
         self.inner.set_active(active);
+    }
+
+    pub fn set_monitor_active(&self, active: bool) {
+        self.inner.set_monitor_active(active);
+    }
+
+    pub fn set_traffic_active(&self, active: bool) {
+        self.inner.set_traffic_active(active);
     }
 
     pub fn export_diagnostics(&self, path: String) -> Result<()> {
