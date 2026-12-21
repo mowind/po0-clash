@@ -2127,10 +2127,10 @@ impl Core {
                 session.controller().clone()
             })
         };
-        if let Some(controller) = controller {
-            if let Err(error) = controller.json("POST", "/network", None) {
-                logfile::warn(format!("notify network change failed: {error}"));
-            }
+        if let Some(controller) = controller
+            && let Err(error) = controller.json("POST", "/network", None)
+        {
+            logfile::warn(format!("notify network change failed: {error}"));
         }
         self.whitelist.network_changed();
         self.emit(&[Change::Status]);
