@@ -1,15 +1,15 @@
-8.9.1-tsu 合并上游 8.9.1：三端原生界面同步更新，po0 自动加白升级到新主接口并支持旧接口自动回退，节点测速支持流式并发并逐个刷新延迟，优化「导入订阅」/「导入单个节点」文案并显示「上次更新于」相对时间，原有配置和订阅可直接覆盖升级。tsubasa 协议库升级到本地维护的 300.05（基于 `github.com/AFK-in-RL/tsubasa` v1.300.5），客户端支持 QUIC/DTLS 混淆前缀，可直接导入 Yamabiko 脚本生成的 `tsubasa://` 链接，或在 YAML 中开启 `obfs` 并设置 `obfs-prefix: quic`/`dtls`；链接中的 `hop` 端口范围仍被忽略；自签证书的脚本链接需补 `transport=auto`、`sni` 与 `insecure=1`。
+8.9.2-tsu 将 tsubasa 协议库升级到本地维护的 300.07（基于 `github.com/AFK-in-RL/tsubasa` v1.300.7，并合入其后的 PR #22）：FEC 修复不再逐个复制源块并合并分配，编解码在 AVX2 上约快 1.3–1.4 倍、NEON 上约快 1.2 倍，复用编码器时分配次数由 64 次降到 3 次；修复 streams 分条中先丢包、后续包再到达时发送端误以为整条已收齐而不再确认后续数据与 stream 结束，导致已关闭 stream 长期保留的问题；常见包的帧解析改用栈上空间，减少每包切片分配。协议线格式与 generation 300 兼容性不变，原有配置可直接覆盖升级。
 
 ## 安装
 
-每条命令请整行复制。命令安装 8.9.1-tsu，当前发布的安装包也可以直接下载。
+每条命令请整行复制。命令安装 8.9.2-tsu，当前发布的安装包也可以直接下载。
 
 ### macOS（13 及以上，Apple 芯片与 Intel 通用）
 
 在终端运行：
 
 ```bash
-(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.1-tsu/install.sh && /bin/bash "$p" 8.9.1-tsu)
+(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.2-tsu/install.sh && /bin/bash "$p" 8.9.2-tsu)
 ```
 
 脚本会退出并替换已安装的 po0-clash（包括 Flutter 版），装到「应用程序」后启动。应用没有经过苹果公证，脚本会去掉下载带来的隔离标记。
@@ -20,12 +20,12 @@
 在 PowerShell 里运行：
 
 ```powershell
-$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.1-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.1-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.2-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.2-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 ```
 
 脚本会下载安装程序、校验 SHA-256、请求一次管理员权限，装好后打开应用。这样下载的文件没有网络来源标记，不会触发 SmartScreen 提示。
 
-也可以下载 `po0-clash-8.9.1-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
+也可以下载 `po0-clash-8.9.2-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
 
 **智能应用控制：** 这个功能开着时，未受信任签名的应用可能仍被拦截，命令安装也不一定能绕开，微软也不提供单个应用的例外。被拦时要在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」里关闭它。
 
