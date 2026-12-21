@@ -31,7 +31,9 @@ import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,7 +76,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private val optionWriter = Dispatchers.IO.limitedParallelism(1)
     private val overrideWriter = Dispatchers.IO.limitedParallelism(1)
-    private val delayTester = Dispatchers.IO.limitedParallelism(4)
+    private val delayTester = Dispatchers.IO.limitedParallelism(6)
     private val _scripts = MutableStateFlow(emptyList<Script>())
     val scripts = _scripts.asStateFlow()
     private val _shareNodes = MutableStateFlow(emptyList<ShareNode>())
@@ -113,7 +115,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     /** A newer release to offer, and whether the automatic check found it. */
     val release = _release.asStateFlow()
 
-    private fun launch(key: String, dispatcher: CoroutineDispatcher = Dispatchers.IO, block: () -> String?) {
+    private fun launch(key: String, dispatcher: CoroutineDispatcher = Dispatchers.IO, block: suspend () -> String?) {
         if (key in _busy.value) return
         _busy.update { it + key }
         viewModelScope.launch(dispatcher) {
@@ -144,7 +146,22 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun testDelay(group: String) = launch(busyDelay(group), delayTester) {
-        engine.replaceGroup(core.testDelay(group))
+        val nodes = engine.groups.value.firstOrNull { it.name == group }?.nodes.orEmpty().map { it.name }
+        if (nodes.isEmpty()) return@launch null
+        coroutineScope {
+            nodes.map { nodeName ->
+                async(delayTester) {
+                    val key = busyNodeDelay(nodeName)
+                    _busy.update { it + key }
+                    try {
+                        val delay = runCatching { core.testNodeDelay(nodeName) }.getOrDefault(0u)
+                        engine.setNodeDelay(nodeName, delay)
+                    } finally {
+                        _busy.update { it - key }
+                    }
+                }
+            }.forEach { it.await() }
+        }
         null
     }
 
