@@ -1,15 +1,15 @@
-8.9.6-tsu 修复 Android 关闭 VPN IPv6 时 TUN 启动失败的问题：仅在开启 VPN IPv6 时写入 TUN IPv6 地址，恢复 Android 默认 TUN 栈为 gVisor，并在未开启日志捕获时保留启动阶段错误日志以便排障。同时包含 8.9.5-tsu 的 Android 省电优化（Tsubasa 事件驱动与按需会话、关闭 Fake-IP 同步刷盘、前台门控监控与通知、白名单固定槽位停轮询与活跃流量/失败触发）。
+8.9.7-tsu 彻底修复 8.9.5-tsu / 8.9.6-tsu 省电改造引入的切网死锁、Doze 断网与后台空转问题：修复 Tsubasa 多路径切网死锁与哨兵 Failover 溢出，修复 `ackLoop` 100 Hz 空转、空闲保活阻止 3 分钟会话回收与切网误拉起空闲节点，将 Android Doze 挂起与内核重载屏障解耦以保留推送/豁免流量，并完善熄屏切网与失败触发白名单冷却、后台亮屏零监控唤醒及 Android `LinkProperties` 地址变更监听。
 
 ## 安装
 
-每条命令请整行复制。命令安装 8.9.6-tsu，当前发布的安装包也可以直接下载。
+每条命令请整行复制。命令安装 8.9.7-tsu，当前发布的安装包也可以直接下载。
 
 ### macOS（13 及以上，Apple 芯片与 Intel 通用）
 
 在终端运行：
 
 ```bash
-(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.6-tsu/install.sh && /bin/bash "$p" 8.9.6-tsu)
+(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.7-tsu/install.sh && /bin/bash "$p" 8.9.7-tsu)
 ```
 
 脚本会退出并替换已安装的 po0-clash（包括 Flutter 版），装到「应用程序」后启动。应用没有经过苹果公证，脚本会去掉下载带来的隔离标记。
@@ -20,12 +20,12 @@
 在 PowerShell 里运行：
 
 ```powershell
-$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.6-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.6-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.7-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.7-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 ```
 
 脚本会下载安装程序、校验 SHA-256、请求一次管理员权限，装好后打开应用。这样下载的文件没有网络来源标记，不会触发 SmartScreen 提示。
 
-也可以下载 `po0-clash-8.9.6-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
+也可以下载 `po0-clash-8.9.7-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
 
 **智能应用控制：** 这个功能开着时，未受信任签名的应用可能仍被拦截，命令安装也不一定能绕开，微软也不提供单个应用的例外。被拦时要在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」里关闭它。
 
