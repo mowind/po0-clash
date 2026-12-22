@@ -758,21 +758,6 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                     return;
                 }
                 wake.traffic_hint = false;
-                if wake.pending {
-                    wake.pending = false;
-                    let reset = std::mem::take(&mut wake.reset_failures);
-                    if let Some(entries) = entries_of(shared, lane.kind) {
-                        let now = Instant::now();
-                        for (entry, _) in &entries {
-                            if reset {
-                                failures.insert(entry.id.clone(), 0);
-                            }
-                            settled_pinned.remove(&entry.id);
-                            forced.insert(entry.id.clone());
-                            due.insert(entry.id.clone(), now);
-                        }
-                    }
-                }
                 let Some(entries) = entries_of(shared, lane.kind) else {
                     wake = lane
                         .signal
@@ -780,6 +765,19 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                         .unwrap_or_else(PoisonError::into_inner);
                     continue;
                 };
+                if wake.pending {
+                    wake.pending = false;
+                    let reset = std::mem::take(&mut wake.reset_failures);
+                    let now = Instant::now();
+                    for (entry, _) in &entries {
+                        if reset {
+                            failures.insert(entry.id.clone(), 0);
+                        }
+                        settled_pinned.remove(&entry.id);
+                        forced.insert(entry.id.clone());
+                        due.insert(entry.id.clone(), now);
+                    }
+                }
                 failures.retain(|id, _| entries.iter().any(|(entry, _)| entry.id == *id));
                 due.retain(|id, _| entries.iter().any(|(entry, _)| entry.id == *id));
                 forced.retain(|id| entries.iter().any(|(entry, _)| entry.id == *id));
@@ -1195,6 +1193,55 @@ mod tests {
         assert!(whitelist.shared.suspended.load(Ordering::SeqCst));
         whitelist.set_suspended(false);
         assert!(!whitelist.shared.suspended.load(Ordering::SeqCst));
+        whitelist.stop();
+    }
+
+    #[test]
+    fn smart_power_preserves_network_change_while_inactive() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-net-{}", util::random_id()));
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let whitelist = Whitelist::start_with_power(
+            WhitelistSettings::default(),
+            dir.join("results.json"),
+            true,
+            Box::new(move || {
+                let _ = polled_tx.send(());
+                RequestRoute::Listener {
+                    proxy: "http://127.0.0.1:1".into(),
+                    allow_po0_fallback: false,
+                }
+            }),
+            Box::new(|| {}),
+        );
+        whitelist.set_active(false);
+        whitelist.update(WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord {
+                id: "p1".into(),
+                kind: WhitelistKind::Po0,
+                name: "pinned".into(),
+                value: "pgnfw_pinned01".into(),
+                slot: Some(1),
+                interval_secs: DEFAULT_INTERVAL_SECS,
+            }],
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert!(polled_rx.try_recv().is_err());
+
+        whitelist.network_changed();
+        thread::sleep(Duration::from_millis(30));
+        assert!(polled_rx.try_recv().is_err());
+        let po0_lane = whitelist
+            .lanes
+            .iter()
+            .find(|lane| lane.kind == WhitelistKind::Po0)
+            .expect("po0 lane");
+        assert!(lock(&po0_lane.wake).pending);
+
+        whitelist.set_active(true);
+        polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("po0 poll after wake");
         whitelist.stop();
     }
 }

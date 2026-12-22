@@ -18,12 +18,13 @@ index 3fdc0f2..23f623f 100644
  	"github.com/metacubex/mihomo/component/dialer"
  	"github.com/metacubex/mihomo/component/resolver"
  	C "github.com/metacubex/mihomo/constant"
-@@ -40,6 +42,8 @@ const (
+@@ -40,6 +42,9 @@ const (
  	tsubasaDefaultHandshakeTimeout = 15
  	tsubasaAutoUDPTimeout          = 8 * time.Second
  	tsubasaLinkWatchInterval       = 250 * time.Millisecond
 +	tsubasaIdleWatchInterval       = time.Second
-+	tsubasaAndroidIdleTimeout      = 60 * time.Second
++	tsubasaAndroidIdleTimeout      = 3 * time.Minute
++	tsubasaAndroidIdleKeepalive    = 45 * time.Second
  	tsubasaRecoveryBackoffMin      = 500 * time.Millisecond
  	tsubasaRecoveryBackoffMax      = 5 * time.Second
  	tsubasaDatagramMaxFlows        = 256
@@ -370,7 +371,7 @@ index 3fdc0f2..23f623f 100644
 +		cfg.DisableWayOutPoll = true
 +		cfg.IdlePowerSave = true
 +		cfg.TrafficGatedKeepalive = true
-+		cfg.IdleKeepalive = 0
++		cfg.IdleKeepalive = tsubasaAndroidIdleKeepalive
 +		cfg.Calib.Once = true
 +	}
  

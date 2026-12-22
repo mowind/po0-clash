@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -103,6 +104,7 @@ class Engine(private val app: Application) {
     private val networkLock = Any()
     private val physical = mutableSetOf<Network>()
     private val physicalValidated = mutableMapOf<Network, Boolean>()
+    private val physicalLinks = mutableMapOf<Network, LinkFingerprint>()
     private var defaultNetwork: Network? = null
     private var defaultValidated = false
     private var lastNetworkState: NetworkState? = null
@@ -295,9 +297,11 @@ class Engine(private val app: Application) {
                 override fun onAvailable(network: Network) {
                     val validated = connectivity.getNetworkCapabilities(network)
                         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    val link = connectivity.getLinkProperties(network)?.let(::linkFingerprint)
                     networkStateChanged {
                         physical.add(network)
                         if (network !in physicalValidated) physicalValidated[network] = validated
+                        if (link != null && network !in physicalLinks) physicalLinks[network] = link
                     }
                 }
 
@@ -306,9 +310,18 @@ class Engine(private val app: Application) {
                     physicalValidated[network] = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 }
 
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val link = linkFingerprint(linkProperties)
+                    networkStateChanged {
+                        physical.add(network)
+                        physicalLinks[network] = link
+                    }
+                }
+
                 override fun onLost(network: Network) = networkStateChanged {
                     physical.remove(network)
                     physicalValidated.remove(network)
+                    physicalLinks.remove(network)
                 }
             },
         )
@@ -440,6 +453,7 @@ class Engine(private val app: Application) {
             val current = NetworkState(
                 physical.toSet(),
                 physicalValidated.toMap(),
+                physicalLinks.toMap(),
                 defaultNetwork,
                 defaultValidated,
             )
@@ -545,9 +559,24 @@ class Engine(private val app: Application) {
     }
 }
 
+private data class LinkFingerprint(
+    val interfaceName: String?,
+    val addresses: Set<String>,
+)
+
+private fun linkFingerprint(props: LinkProperties): LinkFingerprint = LinkFingerprint(
+    interfaceName = props.interfaceName,
+    addresses = props.linkAddresses
+        .map { it.address }
+        .filter { !it.isLinkLocalAddress && !it.isLoopbackAddress }
+        .mapNotNull { it.hostAddress }
+        .toSet(),
+)
+
 private data class NetworkState(
     val physical: Set<Network>,
     val validated: Map<Network, Boolean>,
+    val links: Map<Network, LinkFingerprint>,
     val defaultNetwork: Network?,
     val defaultValidated: Boolean,
 )

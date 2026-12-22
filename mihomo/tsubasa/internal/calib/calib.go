@@ -146,6 +146,7 @@ type Calibrator struct {
 	mu      sync.Mutex
 	gen     uint32
 	pending map[uint32]map[int]int // gen -> (probe size -> arrivals)
+	recal   chan struct{}
 
 	canary int // a size known to pass, asked for beside every question (0: none yet)
 
@@ -178,6 +179,14 @@ func New(s Settings, sendReq func(uint32, []frame.ProbeSpec) error, onResult fun
 		sendReq:  sendReq,
 		onResult: onResult,
 		pending:  make(map[uint32]map[int]int),
+		recal:    make(chan struct{}, 1),
+	}
+}
+
+func (c *Calibrator) Trigger() {
+	select {
+	case c.recal <- struct{}{}:
+	default:
 	}
 }
 
@@ -208,7 +217,13 @@ func (c *Calibrator) Run(ctx context.Context) {
 		wait := c.nextInterval()
 		if c.runOnce(ctx) {
 			if c.s.Once {
-				return
+				select {
+				case <-ctx.Done():
+					return
+				case <-c.recal:
+					retry = retryAfter
+					continue
+				}
 			}
 			retry = retryAfter
 		} else {
@@ -222,6 +237,9 @@ func (c *Calibrator) Run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-c.recal:
+			timer.Stop()
+			retry = retryAfter
 		case <-timer.C:
 		}
 	}

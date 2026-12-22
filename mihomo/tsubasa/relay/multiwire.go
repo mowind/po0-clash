@@ -33,6 +33,7 @@ type multiWire struct {
 	in     chan []byte   // datagrams read, each in a buffer from multiReadPool
 	failed chan error    // the first wire's read error: without it there is no session
 	closed chan struct{} // closed by Close
+	moved  chan struct{} // nudges a fanned Read when SetReadDeadline changes
 	once   sync.Once
 
 	mu       sync.Mutex
@@ -59,6 +60,7 @@ func newMultiWire(first wireConn, more []wireConn) *multiWire {
 		in:     make(chan []byte, 256),
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
+		moved:  make(chan struct{}, 1),
 	}
 	pw := &pathWire{w: first}
 	m.paths[0].Store(pw)
@@ -178,34 +180,51 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		}
 		m.direct.Unlock()
 	}
-	m.mu.Lock()
-	deadline := m.deadline
-	m.mu.Unlock()
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			// Still take a datagram that is already waiting, as a socket would.
-			select {
-			case b := <-m.in:
-				return m.take(p, b), nil
-			default:
-				return 0, os.ErrDeadlineExceeded
+	for {
+		m.mu.Lock()
+		deadline := m.deadline
+		m.mu.Unlock()
+		var (
+			t       *time.Timer
+			timeout <-chan time.Time
+		)
+		if !deadline.IsZero() {
+			d := time.Until(deadline)
+			if d <= 0 {
+				// Still take a datagram that is already waiting, as a socket would.
+				select {
+				case b := <-m.in:
+					return m.take(p, b), nil
+				default:
+					return 0, os.ErrDeadlineExceeded
+				}
+			}
+			t = time.NewTimer(d)
+			timeout = t.C
+		}
+		select {
+		case b := <-m.in:
+			if t != nil {
+				t.Stop()
+			}
+			return m.take(p, b), nil
+		case err := <-m.failed:
+			if t != nil {
+				t.Stop()
+			}
+			return 0, err
+		case <-timeout:
+			return 0, os.ErrDeadlineExceeded
+		case <-m.closed:
+			if t != nil {
+				t.Stop()
+			}
+			return 0, net.ErrClosed
+		case <-m.moved:
+			if t != nil {
+				t.Stop()
 			}
 		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		timeout = t.C
-	}
-	select {
-	case b := <-m.in:
-		return m.take(p, b), nil
-	case err := <-m.failed:
-		return 0, err
-	case <-timeout:
-		return 0, os.ErrDeadlineExceeded
-	case <-m.closed:
-		return 0, net.ErrClosed
 	}
 }
 
@@ -239,6 +258,10 @@ func (m *multiWire) SetReadDeadline(t time.Time) error {
 		// One wire, read as itself: the deadline is its own. (If it has just
 		// fanned out, fan clears what this sets a moment later or has done.)
 		return m.paths[0].Load().w.SetReadDeadline(t)
+	}
+	select {
+	case m.moved <- struct{}{}:
+	default:
 	}
 	return nil
 }

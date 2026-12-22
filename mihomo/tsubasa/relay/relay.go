@@ -188,6 +188,15 @@ func (c Config) failover() time.Duration {
 	return c.Failover
 }
 
+func (c Config) activeWindow() time.Duration {
+	fo := c.failover()
+	// External failover sentinels (~1<<62 ns) overflow 2*fo to negative.
+	if fo > time.Hour {
+		return 10 * time.Second
+	}
+	return 2 * fo
+}
+
 // maxPaceWait caps how long the pacer delays a datagram before shedding it, so
 // an unreliable tunnel never builds an unbounded queue.
 const maxPaceWait = 50 * time.Millisecond
@@ -3086,8 +3095,17 @@ func (c *Client) handshake() error {
 	sameServer := c.sessionOf == server.String()
 	c.sessionOf = server.String()
 	c.tun, c.link, c.lastHS, c.lastRX = tun, l, now, now
+	if old != nil && c.cal != nil && c.cfg.Calib.Once {
+		c.haveCalib = false
+	}
 	haveCalib, calWin, calMaxW, calFakeTCP := c.haveCalib, c.calWin, c.calMaxW, c.calFakeTCP
 	c.mu.Unlock()
+	if old != nil {
+		c.noteActivity()
+		if c.cal != nil && c.cfg.Calib.Once {
+			c.cal.Trigger()
+		}
+	}
 	if old != nil && oldLink != nil && sameServer {
 		l.InheritFEC(oldLink) // what the server asked of the old session holds for this one: see fecLoops
 	}
@@ -3285,13 +3303,20 @@ func (c *Client) failoverLoop(ctx context.Context) {
 			}
 			c.mu.Unlock()
 			fo := c.cfg.failover()
-			if c.cfg.IdlePowerSave && !kaPending && (tx.IsZero() || time.Since(tx) >= 2*fo) {
+			activeWindow := c.cfg.activeWindow()
+			if c.cfg.IdlePowerSave && !kaPending && (tx.IsZero() || time.Since(tx) >= activeWindow) {
 				t.Stop()
 				ch := c.activity.waitChan()
-				select {
-				case <-ctx.Done():
-					return
-				case <-ch:
+				c.mu.Lock()
+				tx = c.lastTX
+				kaPending = !c.kaSent.IsZero() && c.heard == c.kaAt
+				c.mu.Unlock()
+				if !kaPending && (tx.IsZero() || time.Since(tx) >= activeWindow) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
 				}
 				t.Reset(time.Second)
 				continue
@@ -3693,10 +3718,17 @@ func (c *Client) keepaliveLoop(ctx context.Context) {
 			c.mu.Lock()
 			tx := c.lastTX
 			c.mu.Unlock()
-			activeWindow := 2 * c.cfg.failover()
+			activeWindow := c.cfg.activeWindow()
 			if tx.IsZero() || time.Since(tx) >= activeWindow {
 				t.Stop()
 				ch := c.activity.waitChan()
+				c.mu.Lock()
+				tx = c.lastTX
+				c.mu.Unlock()
+				if !tx.IsZero() && time.Since(tx) < activeWindow {
+					t.Reset(jittered(c.keepalive))
+					continue
+				}
 				if c.cfg.IdleKeepalive <= 0 {
 					select {
 					case <-ctx.Done():
