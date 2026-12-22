@@ -58,6 +58,8 @@ jobs:
           timeout 180 adb wait-for-device
           timeout 180 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
           adb shell input keyevent 82
+          adb shell settings put global hide_error_dialogs 1
+          adb shell settings put secure anr_show_background 0
           adb install -r motion-build/debug/app-x86_64-debug.apk
           adb install -r motion-build/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.yuuukicreation.po0clash.dev.test/androidx.test.runner.AndroidJUnitRunner | tee motion-results.txt
@@ -65,10 +67,19 @@ jobs:
           adb install -r release/*-android-x86_64.apk
           adb shell pm grant io.github.yuuukicreation.po0clash android.permission.POST_NOTIFICATIONS
           adb shell am start -W -n io.github.yuuukicreation.po0clash/.MainActivity
-          sleep 5
-          adb shell pidof io.github.yuuukicreation.po0clash > release-process.txt
-          adb shell uiautomator dump /sdcard/release-home.xml
-          adb pull /sdcard/release-home.xml release-home.xml
+          for attempt in 1 2 3 4 5 6; do
+            sleep 3
+            adb shell pidof io.github.yuuukicreation.po0clash > release-process.txt
+            adb shell uiautomator dump /sdcard/release-home.xml || true
+            adb pull /sdcard/release-home.xml release-home.xml || true
+            if [ -s release-home.xml ] && grep -q 'Dashboard' release-home.xml; then
+              break
+            fi
+            if [ -s release-home.xml ] && grep -q 'aerr_close' release-home.xml; then
+              adb shell input keyevent 4 || true
+              adb shell am start -W -n io.github.yuuukicreation.po0clash/.MainActivity || true
+            fi
+          done
           grep -q 'Dashboard' release-home.xml
           adb exec-out screencap -p > release-home.png
       - name: Collect diagnostics and screenshots
