@@ -99,6 +99,7 @@ class Engine(private val app: Application) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val serial = Dispatchers.IO.limitedParallelism(1)
+    private val exitLock = Any()
     private var exitJob: Job? = null
     private var networkJob: Job? = null
     private val networkLock = Any()
@@ -263,21 +264,24 @@ class Engine(private val app: Application) {
     }
 
     private fun scheduleExitIp(delayMillis: Long = 1000) {
-        exitJob?.cancel()
-        if (!_inForeground.value || !_screenOn.value || _suspended.value) {
-            exitIpStale = true
-            return
-        }
-        exitIpStale = false
-        _exitIp.value = null
-        exitJob = scope.launch {
-            delay(delayMillis)
-            repeat(3) { attempt ->
-                val ip = runCatching { core.exitIp() }.getOrNull()
-                ensureActive()
-                _exitIp.value = ip
-                if (ip != null || _status.value.engine != EngineState.Running) return@launch
-                if (attempt < 2) delay(2000)
+        synchronized(exitLock) {
+            exitJob?.cancel()
+            exitJob = null
+            if (!_inForeground.value || !_screenOn.value || _suspended.value) {
+                exitIpStale = true
+                return
+            }
+            exitIpStale = false
+            _exitIp.value = null
+            exitJob = scope.launch {
+                delay(delayMillis)
+                repeat(3) { attempt ->
+                    val ip = runCatching { core.exitIp() }.getOrNull()
+                    ensureActive()
+                    _exitIp.value = ip
+                    if (ip != null || _status.value.engine != EngineState.Running) return@launch
+                    if (attempt < 2) delay(2000)
+                }
             }
         }
     }
@@ -328,8 +332,9 @@ class Engine(private val app: Application) {
         connectivity.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val validated = connectivity.getNetworkCapabilities(network)
-                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    val caps = connectivity.getNetworkCapabilities(network)
+                    if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) return
+                    val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     networkStateChanged {
                         if (defaultNetwork != network) {
                             defaultNetwork = network
@@ -338,9 +343,12 @@ class Engine(private val app: Application) {
                     }
                 }
 
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = networkStateChanged {
-                    defaultNetwork = network
-                    defaultValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
+                    networkStateChanged {
+                        defaultNetwork = network
+                        defaultValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    }
                 }
 
                 override fun onLost(network: Network) = networkStateChanged {
@@ -545,12 +553,11 @@ class Engine(private val app: Application) {
                     lastCoreSuspended = suspended
                     core.setSuspended(suspended)
                 }
-                val activeChanged = lastCoreActive != screen
-                if (activeChanged) {
+                if (lastCoreActive != screen) {
                     lastCoreActive = screen
-                    core.setActive(screen)
+                    core.setWhitelistActive(screen)
                 }
-                if (activeChanged || lastMonitorActive != monitor) {
+                if (lastMonitorActive != monitor) {
                     lastMonitorActive = monitor
                     core.setMonitorActive(monitor)
                 }

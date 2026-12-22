@@ -531,6 +531,20 @@ func (l *Link) Received() bool {
 	return false
 }
 
+func (l *Link) AckPending() bool {
+	if !l.acksOn.Load() {
+		return false
+	}
+	l.rmu.Lock()
+	defer l.rmu.Unlock()
+	for _, p := range l.paths {
+		if p.owed {
+			return true
+		}
+	}
+	return false
+}
+
 // EncodeAcks seals a report for every path that has received something since
 // its last one, each sent on the path it reports: what arrived there last, when
 // by this end's clock, how long ago that was, and the totals. From these the

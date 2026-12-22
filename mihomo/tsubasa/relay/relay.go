@@ -2534,10 +2534,10 @@ func (c *Client) ackLoop(ctx context.Context) {
 			if tun == nil || l == nil {
 				continue
 			}
-			if c.cfg.IdlePowerSave && !l.Busy() && !l.Received() && c.activity.idleFor() > 2*time.Second {
+			if c.cfg.IdlePowerSave && !l.Busy() && !l.AckPending() && c.activity.idleFor() > 2*time.Second {
 				t.Stop()
 				ch := c.activity.waitChan()
-				if !l.Busy() && !l.Received() {
+				if !l.Busy() && !l.AckPending() && c.activity.idleFor() > 2*time.Second {
 					select {
 					case <-ctx.Done():
 						return
@@ -2721,11 +2721,11 @@ func (c *Client) fecLoops(ctx context.Context) {
 			if l == nil || tun == nil {
 				continue
 			}
-			if c.cfg.IdlePowerSave && !l.Busy() && c.activity.idleFor() > time.Second {
+			if c.cfg.IdlePowerSave && announced == l && !l.Busy() && c.activity.idleFor() > time.Second {
 				flush.Stop()
 				adapt.Stop()
 				ch := c.activity.waitChan()
-				if !l.Busy() {
+				if !l.Busy() && c.activity.idleFor() > time.Second {
 					select {
 					case <-ctx.Done():
 						return
@@ -3297,19 +3297,23 @@ func (c *Client) failoverLoop(ctx context.Context) {
 				waits = time.Since(c.kaSent)
 			}
 			kaPending := !c.kaSent.IsZero() && c.heard == c.kaAt
-			gone := waits > max(c.cfg.failover(), c.keepalive)
-			if gone {
+			fo := c.cfg.failover()
+			externalFailover := fo > time.Hour
+			activeWindow := c.cfg.activeWindow()
+			gone := !externalFailover && waits > max(fo, c.keepalive)
+			if gone || (externalFailover && kaPending && time.Since(c.kaSent) > max(activeWindow, c.keepalive)) {
 				c.kaSent = time.Time{}
+				kaPending = false
+				waits = 0
 			}
 			c.mu.Unlock()
-			fo := c.cfg.failover()
-			activeWindow := c.cfg.activeWindow()
-			if c.cfg.IdlePowerSave && !kaPending && (tx.IsZero() || time.Since(tx) >= activeWindow) {
+			idle := tx.IsZero() || time.Since(tx) >= activeWindow
+			if c.cfg.IdlePowerSave && idle && (!kaPending || externalFailover) {
 				t.Stop()
 				ch := c.activity.waitChan()
 				c.mu.Lock()
 				tx = c.lastTX
-				kaPending = !c.kaSent.IsZero() && c.heard == c.kaAt
+				kaPending = !externalFailover && !c.kaSent.IsZero() && c.heard == c.kaAt
 				c.mu.Unlock()
 				if !kaPending && (tx.IsZero() || time.Since(tx) >= activeWindow) {
 					select {
@@ -3326,7 +3330,7 @@ func (c *Client) failoverLoop(ctx context.Context) {
 				c.reconnect(false)
 				continue
 			}
-			if waits > time.Second {
+			if waits > time.Second && (!externalFailover || !idle) {
 				c.mu.Lock()
 				tun, l := c.tun, c.link
 				c.mu.Unlock()
@@ -3461,7 +3465,7 @@ func (c *Client) pumpLocal(ctx context.Context) {
 			if err == errUpTimeout {
 				continue
 			}
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			continue
@@ -3474,7 +3478,6 @@ func (c *Client) pumpLocal(ctx context.Context) {
 		c.lastTX = time.Now()
 		l, tun := c.link, c.tun
 		c.mu.Unlock()
-		c.noteActivity()
 		var wires [][]byte
 		if cl.bare {
 			if w, ok := encodeBare(l, cl); ok {
@@ -3489,6 +3492,7 @@ func (c *Client) pumpLocal(ctx context.Context) {
 				continue
 			}
 		}
+		c.noteActivity()
 		for _, w := range wires {
 			if c.cfg.CC && pacer.Pace(l.PacingRate(), len(w), maxPaceWait) {
 				continue // shed: over the paced rate

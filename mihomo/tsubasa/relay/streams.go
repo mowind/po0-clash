@@ -557,7 +557,6 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 	l, tun := c.link, c.tun
 	c.lastTX = time.Now()
 	c.mu.Unlock()
-	c.noteActivity()
 	if l == nil {
 		return ErrNoStreams
 	}
@@ -565,6 +564,7 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 	if err != nil {
 		return err
 	}
+	c.noteActivity()
 	c.up.Add(uint64(len(p)))
 	if bw, ok := tun.(bareWire); ok {
 		_, err = bw.writeBare(w) // the wire is a chain's: its hops repair no stream packet

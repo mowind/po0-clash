@@ -30,7 +30,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const PIGGYBACK_WINDOW: Duration = Duration::from_secs(30);
 const COALESCE_WINDOW: Duration = Duration::from_secs(1);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const FAILURE_TRIGGER_COOLDOWN: Duration = Duration::from_secs(2);
+const FAILURE_TRIGGER_COOLDOWN: Duration = Duration::from_secs(15);
 pub const DEFAULT_INTERVAL_SECS: u32 = 5;
 const BAD_SLOT: &str = "slot must be 0, 1, 2, 3, or 4";
 
@@ -396,6 +396,7 @@ struct Wake {
     pending: bool,
     reset_failures: bool,
     traffic_hint: bool,
+    failure_hint: bool,
 }
 
 /// Keeps the current exit whitelisted for as long as the app runs, whether or not the proxy
@@ -575,7 +576,7 @@ impl Whitelist {
             }
             *last = Some(now);
         }
-        self.kick(false);
+        self.kick_on_failure();
     }
 
     pub fn stop(&self) {
@@ -606,6 +607,14 @@ impl Whitelist {
             lane.signal.notify_all();
         }
     }
+
+    fn kick_on_failure(&self) {
+        for lane in &self.lanes {
+            let mut wake = lock(&lane.wake);
+            wake.failure_hint = true;
+            lane.signal.notify_all();
+        }
+    }
 }
 
 fn describe(entry: &EntryRecord) -> Option<Secret> {
@@ -618,10 +627,7 @@ fn describe(entry: &EntryRecord) -> Option<Secret> {
     Some(secret)
 }
 
-fn entries_of(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, Secret)>> {
-    if !shared.active.load(Ordering::SeqCst) || shared.suspended.load(Ordering::SeqCst) {
-        return None;
-    }
+fn configured_entries(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, Secret)>> {
     let settings = lock(&shared.settings);
     if !settings.enabled {
         return None;
@@ -635,6 +641,25 @@ fn entries_of(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, 
         })
         .collect();
     (!entries.is_empty()).then_some(entries)
+}
+
+fn runnable_entries(
+    shared: &Shared,
+    kind: WhitelistKind,
+    allow_inactive: bool,
+) -> Option<Vec<(EntryRecord, Secret)>> {
+    if shared.suspended.load(Ordering::SeqCst) {
+        return None;
+    }
+    if !shared.active.load(Ordering::SeqCst) && !allow_inactive {
+        return None;
+    }
+    configured_entries(shared, kind)
+}
+
+#[cfg(test)]
+fn entries_of(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, Secret)>> {
+    runnable_entries(shared, kind, false)
 }
 
 fn poll_all(shared: &Shared, entries: &[(EntryRecord, Secret)]) -> Vec<client::Polled> {
@@ -669,7 +694,7 @@ fn store_round(
     polled: &[client::Polled],
     signatures: &mut HashMap<String, String>,
 ) {
-    let current = entries_of(shared, lane.kind).unwrap_or_default();
+    let current = configured_entries(shared, lane.kind).unwrap_or_default();
     {
         let mut results = lock(&shared.results);
         let mut changed = false;
@@ -694,30 +719,46 @@ fn run(shared: &Shared, lane: &Lane) {
     let mut forced = false;
     let mut signatures: HashMap<String, String> = HashMap::new();
     loop {
-        {
+        let entries = {
             let mut wake = lock(&lane.wake);
             loop {
                 if shared.stopped.load(Ordering::SeqCst) {
                     return;
                 }
                 wake.traffic_hint = false;
+                let now = Instant::now();
+                let piggyback = shared.can_piggyback_poll(now);
+                let allow_inactive =
+                    shared.smart_power && (wake.failure_hint || (wake.pending && piggyback));
+                let Some(entries) = runnable_entries(shared, lane.kind, allow_inactive) else {
+                    wake = lane
+                        .signal
+                        .wait(wake)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
                 if wake.pending {
                     wake.pending = false;
                     if std::mem::take(&mut wake.reset_failures) {
                         failures = 0;
                     }
-                    due = Instant::now();
+                    due = now;
                     forced = true;
                 }
-                let runnable = entries_of(shared, lane.kind).is_some();
-                let now = Instant::now();
-                let allowed = initial || forced || failures > 0 || shared.can_piggyback_poll(now);
-                if runnable && allowed && now >= due {
+                if wake.failure_hint {
+                    wake.failure_hint = false;
+                    if failures == 0 {
+                        due = now;
+                        forced = true;
+                    }
+                }
+                let allowed = initial || forced || failures > 0 || piggyback;
+                if allowed && now >= due {
                     initial = false;
                     forced = false;
-                    break;
+                    break entries;
                 }
-                wake = if runnable && allowed {
+                wake = if allowed {
                     lane.signal
                         .wait_timeout(wake, due.saturating_duration_since(now))
                         .unwrap_or_else(PoisonError::into_inner)
@@ -728,9 +769,6 @@ fn run(shared: &Shared, lane: &Lane) {
                         .unwrap_or_else(PoisonError::into_inner)
                 };
             }
-        }
-        let Some(entries) = entries_of(shared, lane.kind) else {
-            continue;
         };
         let polled = poll_all(shared, &entries);
         let failed = polled
@@ -758,7 +796,11 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                     return;
                 }
                 wake.traffic_hint = false;
-                let Some(entries) = entries_of(shared, lane.kind) else {
+                let now = Instant::now();
+                let piggyback = shared.can_piggyback_poll(now);
+                let allow_inactive =
+                    shared.smart_power && (wake.failure_hint || (wake.pending && piggyback));
+                let Some(entries) = runnable_entries(shared, lane.kind, allow_inactive) else {
                     wake = lane
                         .signal
                         .wait(wake)
@@ -768,7 +810,6 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                 if wake.pending {
                     wake.pending = false;
                     let reset = std::mem::take(&mut wake.reset_failures);
-                    let now = Instant::now();
                     for (entry, _) in &entries {
                         if reset {
                             failures.insert(entry.id.clone(), 0);
@@ -776,6 +817,16 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                         settled_pinned.remove(&entry.id);
                         forced.insert(entry.id.clone());
                         due.insert(entry.id.clone(), now);
+                    }
+                }
+                if wake.failure_hint {
+                    wake.failure_hint = false;
+                    for (entry, _) in &entries {
+                        if failures.get(&entry.id).copied().unwrap_or(0) == 0 {
+                            settled_pinned.remove(&entry.id);
+                            forced.insert(entry.id.clone());
+                            due.insert(entry.id.clone(), now);
+                        }
                     }
                 }
                 failures.retain(|id, _| entries.iter().any(|(entry, _)| entry.id == *id));
@@ -786,8 +837,6 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                         .iter()
                         .any(|(entry, secret)| entry.id == *id && secret.slot.is_some())
                 });
-                let now = Instant::now();
-                let piggyback = shared.can_piggyback_poll(now);
                 for (entry, secret) in &entries {
                     if shared.smart_power
                         && secret.slot.is_some()
@@ -1242,6 +1291,51 @@ mod tests {
         polled_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("po0 poll after wake");
+        whitelist.stop();
+    }
+
+    #[test]
+    fn smart_power_proxy_failure_polls_while_inactive_but_not_when_suspended() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-fail-{}", util::random_id()));
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let whitelist = Whitelist::start_with_power(
+            WhitelistSettings::default(),
+            dir.join("results.json"),
+            true,
+            Box::new(move || {
+                let _ = polled_tx.send(());
+                RequestRoute::Listener {
+                    proxy: "http://127.0.0.1:1".into(),
+                    allow_po0_fallback: false,
+                }
+            }),
+            Box::new(|| {}),
+        );
+        whitelist.set_active(false);
+        whitelist.update(WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord {
+                id: "p1".into(),
+                kind: WhitelistKind::Po0,
+                name: "pinned".into(),
+                value: "pgnfw_pinned01".into(),
+                slot: Some(1),
+                interval_secs: DEFAULT_INTERVAL_SECS,
+            }],
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert!(polled_rx.try_recv().is_err());
+
+        whitelist.set_suspended(true);
+        whitelist.on_proxy_failure();
+        thread::sleep(Duration::from_millis(30));
+        assert!(polled_rx.try_recv().is_err());
+
+        whitelist.set_suspended(false);
+        whitelist.on_proxy_failure();
+        polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("po0 poll on proxy failure while screen off");
         whitelist.stop();
     }
 }

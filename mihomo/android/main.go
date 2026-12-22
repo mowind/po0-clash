@@ -24,6 +24,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/metacubex/mihomo/common/suspend"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
@@ -70,10 +71,10 @@ func po0_mihomo_free(p *C.char) {
 //export po0_mihomo_set_suspended
 func po0_mihomo_set_suspended(suspended C.int) {
 	if suspended != 0 {
-		tunnel.OnSuspend()
+		suspend.Set(true)
 		debug.FreeOSMemory()
 	} else {
-		tunnel.OnRunning()
+		suspend.Set(false)
 	}
 }
 

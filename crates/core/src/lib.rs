@@ -2162,6 +2162,11 @@ impl Core {
         self.whitelist.set_active(active);
     }
 
+    pub fn set_whitelist_active(&self, active: bool) {
+        logfile::info(if active { "active" } else { "inactive" });
+        self.whitelist.set_active(active);
+    }
+
     pub fn set_monitor_active(&self, active: bool) {
         self.engine.monitor.set_active(active);
     }

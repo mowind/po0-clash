@@ -186,3 +186,144 @@ func TestIdlePowerSaveSwitchToSilentOldNetRecovers(t *testing.T) {
 
 	echo("after-switch", []byte("hello-2"))
 }
+
+type closedApp struct{}
+
+func (closedApp) ReadPacket() ([]byte, error) { return nil, net.ErrClosed }
+func (closedApp) WritePacket([]byte) error    { return nil }
+func (closedApp) Close() error                { return nil }
+
+func TestPumpLocalExitsOnClosedApp(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Client{app: closedApp{}}
+	done := make(chan struct{})
+	go func() {
+		c.pumpLocal(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("pumpLocal did not exit on net.ErrClosed")
+	}
+}
+
+func TestAckLoopSleepsAfterReceivingWhenIdlePowerSave(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:           crypto.DerivePSK("ack-loop-idle-sleep-key"),
+		MaxWire:       1452,
+		Idle:          30 * time.Second,
+		Measure:       true,
+		IdlePowerSave: true,
+	}
+	upstream := startEcho(ctx, t)
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	go NewServer(srvConn, upstream, cfg).Run(ctx)
+	srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, srvAddr, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
+	defer func() {
+		cancel()
+		cli.Wait()
+	}()
+
+	app, err := net.DialUDP("udp", nil, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if _, err := app.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, maxDatagram)
+	if _, err := app.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate >2s idle and verify ackLoop clears AckPending and enters waitChan.
+	cli.activity.lastNS.Store(time.Now().Add(-3 * time.Second).UnixNano())
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cli.mu.Lock()
+		l := cli.link
+		cli.mu.Unlock()
+		if l != nil && l.Received() && !l.AckPending() && cli.activity.waiting.Load() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("ackLoop did not enter idle wait after receiving packets")
+}
+
+func TestFailoverLoopSentinelSleepsOnUnansweredKeepalive(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:                   crypto.DerivePSK("failover-sentinel-idle-key"),
+		MaxWire:               1452,
+		Idle:                  30 * time.Second,
+		Failover:              time.Duration(1 << 62),
+		IdlePowerSave:         true,
+		TrafficGatedKeepalive: true,
+		DisableWayOutPoll:     true,
+	}
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = NewServer(srvConn, startEcho(ctx, t), cfg).Run(srvCtx)
+	}()
+	srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, srvAddr, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
+	defer func() {
+		cancel()
+		cli.Wait()
+	}()
+
+	srvCancel()
+	<-srvDone
+	time.Sleep(50 * time.Millisecond)
+	cli.mu.Lock()
+	cli.kaHeard = cli.link
+	cli.kaSent = time.Now().Add(-20 * time.Second)
+	cli.kaAt = cli.heard
+	cli.lastTX = time.Now().Add(-20 * time.Second)
+	cli.mu.Unlock()
+	cli.noteActivity()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cli.mu.Lock()
+		cleared := cli.kaSent.IsZero()
+		cli.mu.Unlock()
+		if cleared && cli.activity.waiting.Load() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cli.mu.Lock()
+	kaSent, heard, kaAt, lastTX := cli.kaSent, cli.heard, cli.kaAt, cli.lastTX
+	cli.mu.Unlock()
+	t.Fatalf("failoverLoop did not clear stale kaSent and sleep under sentinel Failover (kaSentZero=%v waiting=%v heard=%d kaAt=%d sinceTX=%v)",
+		kaSent.IsZero(), cli.activity.waiting.Load(), heard, kaAt, time.Since(lastTX))
+}

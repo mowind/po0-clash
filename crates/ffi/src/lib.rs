@@ -1489,6 +1489,10 @@ impl Po0Core {
         self.inner.set_active(active);
     }
 
+    pub fn set_whitelist_active(&self, active: bool) {
+        self.inner.set_whitelist_active(active);
+    }
+
     pub fn set_monitor_active(&self, active: bool) {
         self.inner.set_monitor_active(active);
     }
