@@ -187,6 +187,16 @@ impl Monitor {
         *lock(&self.log_level) = level;
     }
 
+    #[cfg(test)]
+    pub fn log_level(&self) -> LogLevel {
+        *lock(&self.log_level)
+    }
+
+    #[cfg(test)]
+    pub fn only_proxy(&self) -> bool {
+        self.only_proxy.load(Ordering::Relaxed)
+    }
+
     pub fn set_active(&self, active: bool) {
         self.inactive.store(!active, Ordering::Relaxed);
     }

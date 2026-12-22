@@ -701,6 +701,7 @@ impl Core {
     pub fn set_app_settings(&self, settings: AppSettings) -> Result<()> {
         let settings = settings.validated()?;
         let _ops = lock(&self.engine.ops);
+        let previous = self.store.get();
         let capture_logs_changed = self.store.update(|s| {
             let changed = s.app.capture_logs != settings.capture_logs;
             s.app = settings;
@@ -708,8 +709,13 @@ impl Core {
         })?;
         let settings = self.store.get();
         self.apply_settings(&settings);
-        if capture_logs_changed {
-            self.reload_settings(&settings)?;
+        if capture_logs_changed && let Err(error) = self.reload_settings(&settings) {
+            self.store.update(|s| {
+                s.app = previous.app.clone();
+                Ok(())
+            })?;
+            self.apply_settings(&previous);
+            return Err(error);
         }
         Ok(())
     }

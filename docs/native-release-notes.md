@@ -1,15 +1,15 @@
-8.9.3-tsu 修复耗电：桌面窗口不可见时暂停流量与内存订阅，连接轮询降到 5 秒，菜单栏速率开启时仍单独更新流量；关闭日志捕获后，内核不再按 info 级别为每条连接写日志；自动加白不再因未连接或窗口隐藏而停止。Android 各屏在未运行时停止每秒全量轮询，断开后仍保留上次的请求和日志列表；VPN 通知只在内容变化时更新，不再每秒重建。首页连接数分别显示 TCP 和 UDP。
+8.9.4-tsu 修复 Tsubasa 自动模式在 UDP 网络切换后一直重握手、不回退 TCP 的问题：只有收到应用数据才顺延 8 秒回退时间，网络确认包不再无限延长等待。修复切换日志捕获后内核重载失败时设置未恢复、重复操作无效的问题。
 
 ## 安装
 
-每条命令请整行复制。命令安装 8.9.3-tsu，当前发布的安装包也可以直接下载。
+每条命令请整行复制。命令安装 8.9.4-tsu，当前发布的安装包也可以直接下载。
 
 ### macOS（13 及以上，Apple 芯片与 Intel 通用）
 
 在终端运行：
 
 ```bash
-(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.3-tsu/install.sh && /bin/bash "$p" 8.9.3-tsu)
+(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.4-tsu/install.sh && /bin/bash "$p" 8.9.4-tsu)
 ```
 
 脚本会退出并替换已安装的 po0-clash（包括 Flutter 版），装到「应用程序」后启动。应用没有经过苹果公证，脚本会去掉下载带来的隔离标记。
@@ -20,12 +20,12 @@
 在 PowerShell 里运行：
 
 ```powershell
-$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.3-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.3-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.4-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.4-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 ```
 
 脚本会下载安装程序、校验 SHA-256、请求一次管理员权限，装好后打开应用。这样下载的文件没有网络来源标记，不会触发 SmartScreen 提示。
 
-也可以下载 `po0-clash-8.9.3-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
+也可以下载 `po0-clash-8.9.4-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
 
 **智能应用控制：** 这个功能开着时，未受信任签名的应用可能仍被拦截，命令安装也不一定能绕开，微软也不提供单个应用的例外。被拦时要在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」里关闭它。
 

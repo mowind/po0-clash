@@ -302,7 +302,6 @@ class Po0VpnService : VpnService() {
         return NotificationContent(text, engine?.appSettings?.value?.notificationStopButton != false)
     }
 
-    /** FlClash's ongoing notification; [speed] adds the current rates while the screen is on. */
     private fun notification(content: NotificationContent): Notification {
         notificationManager()
         val stop = PendingIntent.getService(

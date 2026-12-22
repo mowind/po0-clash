@@ -1657,3 +1657,50 @@ fn backups_go_to_webdav_and_come_back() {
     core.shutdown();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn failed_capture_logs_reload_restores_previous_settings() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    let runtime = Runtime::new(
+        Platform::MacOs,
+        &core.paths.run,
+        core.paths.home.clone(),
+        RouteMode::SystemProxy,
+        None,
+        unused_port(),
+    )
+    .unwrap();
+    let session = Arc::new(Session::new(
+        runtime,
+        engine::Runner::Controlled(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        1,
+    ));
+    engine::save_record(&core.paths.run, &session);
+    core.engine.install(session.clone());
+    core.engine.set_state(EngineState::Running);
+
+    let before = core.app_settings();
+    let before_level = core.store.get().effective_log_level();
+    assert!(!before.capture_logs);
+    let mut changed = before.clone();
+    changed.capture_logs = true;
+    changed.only_proxy_traffic = !before.only_proxy_traffic;
+    assert!(core.set_app_settings(changed.clone()).is_err());
+    assert_eq!(core.app_settings(), before);
+    assert_eq!(core.engine.monitor.log_level(), before_level);
+    assert_eq!(core.engine.monitor.only_proxy(), before.only_proxy_traffic);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.app, before);
+
+    assert!(
+        core.set_app_settings(changed).is_err(),
+        "retrying the same value must still try the reload"
+    );
+    assert_eq!(core.app_settings(), before);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}

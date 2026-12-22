@@ -224,10 +224,10 @@ index 0000000..01af9ea
 +}
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..c1346a4
+index 0000000..3fdc0f2
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,3054 @@
+@@ -0,0 +1,3056 @@
 +package outbound
 +
 +import (
@@ -938,18 +938,15 @@ index 0000000..c1346a4
 +			rx, tx := tsubasaLinkCounters(client)
 +			window := t.failoverWindow()
 +			probe := t.probeKeepalive()
++			if recovery != nil {
++				recovery.noteLinkRX(tsubasaRecoveryProgress(client), now)
++			}
 +			if rx < prevRX {
 +				// In-place SwitchTo installs a fresh link whose counters restart.
 +				lastRX, lastTX, sending = now, now, time.Time{}
-+				if recovery != nil {
-+					recovery.noteLinkRX(rx, now)
-+				}
 +			} else if rx != prevRX {
 +				lastRX = now
 +				sending = time.Time{}
-+				if recovery != nil {
-+					recovery.noteLinkRX(rx, now)
-+				}
 +			}
 +			if !sending.IsZero() && now.Sub(lastTX) > window {
 +				// A send gap longer than the failover window ends the previous episode.
@@ -1068,6 +1065,11 @@ index 0000000..c1346a4
 +		return rx, st.BytesUp
 +	}
 +	return st.BytesDown, st.BytesUp
++}
++
++// tsubasaRecoveryProgress counts application bytes received; PathStat.Recv also counts relay ACKs.
++func tsubasaRecoveryProgress(client relay.Transport) uint64 {
++	return client.Stats().BytesDown
 +}
 +
 +type tsubasaWriter interface {
@@ -1383,9 +1385,9 @@ index 0000000..c1346a4
 +	go func() {
 +		result <- client.SwitchTo(1 - active)
 +	}()
-+	lastRX, _ := tsubasaLinkCounters(client)
++	lastRX := tsubasaRecoveryProgress(client)
 +	sample := func(now time.Time) bool {
-+		if rx, _ := tsubasaLinkCounters(client); rx != lastRX {
++		if rx := tsubasaRecoveryProgress(client); rx != lastRX {
 +			lastRX = rx
 +			deadline = now.Add(tsubasaAutoUDPTimeout)
 +			return true
@@ -1505,7 +1507,7 @@ index 0000000..c1346a4
 +func (t *Tsubasa) startRecovery(client relay.Transport, deadline time.Time) {
 +	var lastRX uint64
 +	if client != nil {
-+		lastRX, _ = tsubasaLinkCounters(client)
++		lastRX = tsubasaRecoveryProgress(client)
 +	}
 +	t.startRecoveryFrom(client, deadline, lastRX)
 +}
@@ -1591,7 +1593,7 @@ index 0000000..c1346a4
 +	if client == nil || r.currentDeadline().IsZero() {
 +		return
 +	}
-+	rx, _ := tsubasaLinkCounters(client)
++	rx := tsubasaRecoveryProgress(client)
 +	r.noteLinkRX(rx, time.Now())
 +}
 +
@@ -3284,10 +3286,10 @@ index 0000000..c1346a4
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..6f994ab
+index 0000000..e868df9
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,5741 @@
+@@ -0,0 +1,5766 @@
 +package outbound
 +
 +import (
@@ -6067,25 +6069,32 @@ index 0000000..6f994ab
 +}
 +
 +type switchProbeTransport struct {
-+	rx    atomic.Uint64
-+	delay time.Duration
++	rx        atomic.Uint64
++	bytesDown atomic.Uint64
++	delay     time.Duration
++	onSwitch  func()
 +}
 +
 +func (p *switchProbeTransport) Start(context.Context) error { return nil }
-+func (p *switchProbeTransport) Stats() relay.Stats          { return relay.Stats{} }
-+func (p *switchProbeTransport) Paths() []link.PathStat      { return []link.PathStat{{Recv: p.rx.Load()}} }
-+func (p *switchProbeTransport) Hops() []link.HopStatus      { return nil }
-+func (p *switchProbeTransport) ActiveServer() int           { return 0 }
-+func (p *switchProbeTransport) ServerCount() int            { return 2 }
++func (p *switchProbeTransport) Stats() relay.Stats {
++	return relay.Stats{BytesDown: p.bytesDown.Load()}
++}
++func (p *switchProbeTransport) Paths() []link.PathStat { return []link.PathStat{{Recv: p.rx.Load()}} }
++func (p *switchProbeTransport) Hops() []link.HopStatus { return nil }
++func (p *switchProbeTransport) ActiveServer() int      { return 0 }
++func (p *switchProbeTransport) ServerCount() int       { return 2 }
 +
 +func (p *switchProbeTransport) SwitchTo(int) error {
 +	time.Sleep(p.delay)
-+	p.rx.Store(1)
++	if p.onSwitch != nil {
++		p.onSwitch()
++	}
 +	return errors.New("handshake failed")
 +}
 +
-+func TestTsubasaSwitchWithDeadlineCapturesLastReplyBeforeHandoff(t *testing.T) {
++func TestTsubasaSwitchWithDeadlineCapturesLastDataBeforeHandoff(t *testing.T) {
 +	probe := &switchProbeTransport{delay: 20 * time.Millisecond}
++	probe.onSwitch = func() { probe.bytesDown.Store(1) }
 +	var out Tsubasa
 +	initial := time.Now().Add(tsubasaAutoUDPTimeout)
 +	err, deadline, timedOut, lastRX := out.switchWithDeadline(probe, initial)
@@ -6093,12 +6102,30 @@ index 0000000..6f994ab
 +		t.Fatalf("expected a failed synchronous handshake, err=%v timedOut=%v", err, timedOut)
 +	}
 +	if lastRX != 1 {
-+		t.Fatalf("handoff missed the final reply: lastRX=%d", lastRX)
++		t.Fatalf("handoff missed the final data: lastRX=%d", lastRX)
 +	}
 +	if !deadline.After(initial) {
 +		t.Fatalf("handoff kept the stale deadline: initial=%v deadline=%v", initial, deadline)
 +	}
 +}
++
++func TestTsubasaSwitchWithDeadlineIgnoresWireOnlyProgress(t *testing.T) {
++	probe := &switchProbeTransport{delay: 20 * time.Millisecond}
++	probe.onSwitch = func() { probe.rx.Store(1) }
++	var out Tsubasa
++	initial := time.Now().Add(time.Second)
++	err, deadline, timedOut, lastRX := out.switchWithDeadline(probe, initial)
++	if err == nil || timedOut {
++		t.Fatalf("expected a failed synchronous handshake, err=%v timedOut=%v", err, timedOut)
++	}
++	if lastRX != 0 {
++		t.Fatalf("wire-only progress was taken for received data: lastRX=%d", lastRX)
++	}
++	if !deadline.Equal(initial) {
++		t.Fatalf("wire-only progress extended the deadline: initial=%v deadline=%v", initial, deadline)
++	}
++}
++
 +func TestTsubasaAutoResetBoundsInPlaceHandshakeByUDPDeadline(t *testing.T) {
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
