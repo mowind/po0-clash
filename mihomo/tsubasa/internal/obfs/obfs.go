@@ -30,7 +30,7 @@
 //     traffic with no recognisable header differently.
 //   - ModeQUIC: an RFC 9000 QUIC 1-RTT short header (0x40 | random low bits)
 //     followed by a 4-byte pseudo-DCID derived from a non-zero session ID,
-//     or random for handshake packets; data packets share a stable DCID.
+//     or random for handshake packets.
 //   - ModeDTLS: a DTLS 1.2 application-data record header (0x17 0xfe 0xfd 0x00 0x01).
 //
 // Because the overhead is mode-independent and the receiver ALWAYS strips a
@@ -94,7 +94,7 @@ func (m Mode) String() string {
 // may be changed concurrently with Wrap/Unwrap.
 type Obfuscator struct {
 	block   cipher.Block
-	cidMask [4]byte // PSK-derived mask turning session IDs into opaque QUIC DCIDs
+	cidMask [4]byte
 	mode    atomic.Int32
 }
 
@@ -126,26 +126,21 @@ func (o *Obfuscator) Mode() Mode { return Mode(o.mode.Load()) }
 // mode-agnostic and the overhead is unchanged.
 func (o *Obfuscator) SetMode(m Mode) { o.mode.Store(int32(m)) }
 
-// Wrap returns the obfuscated datagram: a 5-byte mode-dependent prefix, a fresh
-// random nonce, then pkt XOR keystream(nonce). The layout and length are identical
-// in every mode.
+// Wrap returns the obfuscated datagram: a 5-byte prefix (random in ModePlain,
+// or a fake TLS/QUIC/DTLS header in ModeTLS/ModeQUIC/ModeDTLS), a fresh random
+// nonce, then pkt XOR keystream(nonce). The layout and length are identical in
+// every mode.
 func (o *Obfuscator) Wrap(pkt []byte) []byte {
 	out := make([]byte, overhead+len(pkt))
 	nonce := out[prefixLen : prefixLen+nonceLen]
 	body := out[prefixLen+nonceLen:]
 	switch Mode(o.mode.Load()) {
 	case ModeTLS:
-		// Fake TLS application-data record header; length covers everything
-		// after the 5-byte header (nonce + body), matching a real record.
 		rlen := nonceLen + len(pkt)
 		out[0], out[1], out[2] = 0x17, 0x03, 0x03
 		out[3], out[4] = byte(rlen>>8), byte(rlen)
 		mustRand(nonce)
 	case ModeQUIC:
-		// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,
-		// remaining 6 bits protected/random, followed by a 4-byte DCID.
-		// Data packets carry a stable per-session opaque DCID (sid ^ cidMask);
-		// handshake packets (sid=0) carry a fresh random DCID.
 		mustRand(out[:prefixLen+nonceLen])
 		out[0] = 0x40 | (out[0] & 0x3F)
 		if len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {
@@ -155,11 +150,9 @@ func (o *Obfuscator) Wrap(pkt []byte) []byte {
 			out[4] = pkt[3] ^ o.cidMask[3]
 		}
 	case ModeDTLS:
-		// DTLS 1.2 Application Data magic + version + epoch 1.
 		out[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01
 		mustRand(nonce)
 	default:
-		// Random prefix + nonce in one draw: no fixed bytes anywhere.
 		mustRand(out[:prefixLen+nonceLen])
 	}
 	o.xor(nonce, body, pkt)

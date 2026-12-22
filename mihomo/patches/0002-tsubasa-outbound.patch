@@ -224,10 +224,10 @@ index 0000000..01af9ea
 +}
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..3fdc0f2
+index 0000000..f7c0c83
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,3056 @@
+@@ -0,0 +1,2907 @@
 +package outbound
 +
 +import (
@@ -240,13 +240,12 @@ index 0000000..3fdc0f2
 +	"net"
 +	"net/netip"
 +	"os"
-+	"reflect"
++	"runtime/debug"
 +	"strconv"
 +	"strings"
 +	"sync"
 +	"sync/atomic"
 +	"time"
-+	"unsafe"
 +
 +	tsubasacrypto "github.com/AFK-in-RL/tsubasa/crypto"
 +	"github.com/AFK-in-RL/tsubasa/link"
@@ -282,15 +281,13 @@ index 0000000..3fdc0f2
 +	tsubasaUDPProxyIdle            = 2 * time.Minute
 +	tsubasaUDPProxySweep           = 30 * time.Second
 +	tsubasaMinStreamPayload        = 256
-+	tsubasaStreamHeaderOverhead    = 7 // frame.StreamHdr
-+	tsubasaStreamWireOverhead      = tsubasacrypto.Overhead + tsubasaStreamHeaderOverhead
++	tsubasaStreamHeaderOverhead    = 7  // frame.StreamHdr
++	tsubasaStreamReportReserve     = 41 // 2 + frame.AckLen + 2
++	tsubasaStreamWireOverhead      = tsubasacrypto.Overhead + tsubasaStreamHeaderOverhead + tsubasaStreamReportReserve
 +	tsubasaObfsWireOverhead        = 17
 +	tsubasaLookQUICOverhead        = 9
 +	tsubasaLookSegmentsOverhead    = 5
 +	tsubasaFakeTCPWireOverhead     = 12
-+	// watchLink owns first-hop failover so auto deadlines and domain refreshes
-+	// apply; carried via sessions keep their own failover for the terminal hop.
-+	tsubasaLibraryFailover = time.Duration(1 << 62)
 +)
 +
 +var tsubasaBackgroundHandshakes = make(chan struct{}, tsubasaBackgroundHandshakesCap)
@@ -333,7 +330,6 @@ index 0000000..3fdc0f2
 +	transport  string
 +	tcpAddr    string
 +	keepalive  time.Duration
-+	failover   time.Duration
 +	handshake  time.Duration
 +	streamsTCP bool
 +	streamsUDP bool
@@ -525,11 +521,28 @@ index 0000000..3fdc0f2
 +	var zero relay.Config
 +	cfg.FEC = zero.FEC
 +	cfg.Win = zero.Win
-+	cfg.Calibrate, cfg.CC, cfg.CCCompete = false, false, false
++	cfg.Calibrate, cfg.CC = false, false
 +	cfg.Obfs, cfg.ObfsPrefix, cfg.Look, cfg.LookName, cfg.LookTarget = false, "", "", "", ""
 +	cfg.Transport, cfg.Paths, cfg.Hop, cfg.Autotune = "", 1, 0, 0
++	cfg.ExternalFailover = false
 +	cfg.Control = nil
 +	return cfg
++}
++
++func tsubasaSendBufferFor(limit int64) int {
++	const own = 8 << 20
++	if limit/32 >= own {
++		return 0
++	}
++	return int(max(limit/32, 64<<10))
++}
++
++func tsubasaConnWindowFor(limit int64) uint64 {
++	const own = 32 << 20
++	if limit/4 >= own {
++		return 0
++	}
++	return uint64(max(limit/4, 256<<10))
 +}
 +
 +func tsubasaMinStreamPayloadFor(tp string, cfg relay.Config) int {
@@ -717,33 +730,49 @@ index 0000000..3fdc0f2
 +	}
 +
 +	logger := stdlog.New(tsubasaLogWriter{name: option.Name}, "", 0)
++	memLimit := debug.SetMemoryLimit(-1)
++	connWindow := uint64(option.ConnWindow)
++	if connWindow == 0 {
++		connWindow = tsubasaConnWindowFor(memLimit)
++	}
++	sendBuffer := option.StreamSendBuffer
++	if sendBuffer == 0 {
++		sendBuffer = tsubasaSendBufferFor(memLimit)
++	}
++	var innerAddrs []netip.Prefix
++	if strings.TrimSpace(option.Ip) != "" || strings.TrimSpace(option.Ipv6) != "" {
++		for _, pfx := range prefixes {
++			a := pfx.Addr().Unmap()
++			innerAddrs = append(innerAddrs, netip.PrefixFrom(a, a.BitLen()))
++		}
++	}
 +	baseCfg := relay.Config{
-+		PSK:          make([]byte, tsubasacrypto.PSKSize),
-+		Win:          win,
-+		MaxWire:      maxWire,
-+		Policy:       pol,
-+		Calibrate:    boolOrDefault(option.Calibrate, true),
-+		CC:           option.CC,
-+		CCCompete:    option.CCCompete,
-+		Measure:      option.CC || option.Report > 0 || option.Autotune > 0,
-+		Report:       time.Duration(option.Report) * time.Second,
-+		Autotune:     time.Duration(option.Autotune) * time.Second,
-+		Failover:     tsubasaLibraryFailover,
-+		Obfs:         obfsEnabled,
-+		ObfsPrefix:   obfsPrefix,
-+		Look:         look,
-+		LookName:     lookName,
-+		Reorder:      boolOrDefault(option.Reorder, true),
-+		ReorderDepth: option.ReorderDepth,
-+		ReorderHold:  time.Duration(option.ReorderHold) * time.Millisecond,
-+		Paths:        paths,
-+		Hop:          time.Duration(option.Hop) * time.Second,
-+		MaxRate:      maxRate,
-+		StreamWindow: uint64(option.StreamWindow),
-+		ConnWindow:   uint64(option.ConnWindow),
-+		Transport:    relayTransportFor(tp),
-+		Logger:       logger,
-+		NoTailRepair: !boolOrDefault(option.TailRepair, true),
++		PSK:              make([]byte, tsubasacrypto.PSKSize),
++		Win:              win,
++		MaxWire:          maxWire,
++		Policy:           pol,
++		Calibrate:        boolOrDefault(option.Calibrate, true),
++		CC:               option.CC,
++		Measure:          option.CC || option.Report > 0 || option.Autotune > 0,
++		Report:           time.Duration(option.Report) * time.Second,
++		Autotune:         time.Duration(option.Autotune) * time.Second,
++		ExternalFailover: true,
++		Inner:            innerAddrs,
++		Obfs:             obfsEnabled,
++		ObfsPrefix:       obfsPrefix,
++		Look:             look,
++		LookName:         lookName,
++		Reorder:          boolOrDefault(option.Reorder, true),
++		ReorderDepth:     option.ReorderDepth,
++		ReorderHold:      time.Duration(option.ReorderHold) * time.Millisecond,
++		Paths:            paths,
++		Hop:              time.Duration(option.Hop) * time.Second,
++		MaxRate:          maxRate,
++		StreamWindow:     uint64(option.StreamWindow),
++		ConnWindow:       connWindow,
++		Transport:        relayTransportFor(tp),
++		Logger:           logger,
++		NoTailRepair:     !boolOrDefault(option.TailRepair, true),
 +		FEC: relay.FECConfig{
 +			Enabled:        option.FEC,
 +			MaxGen:         fecGen,
@@ -752,7 +781,7 @@ index 0000000..3fdc0f2
 +			ResidualTarget: option.FECTarget,
 +			HARQ:           boolOrDefault(option.FECHARQ, true),
 +		},
-+		StreamSendBuffer: option.StreamSendBuffer,
++		StreamSendBuffer: sendBuffer,
 +	}
 +	if option.Report > 0 {
 +		baseCfg.OnReport = func(s string) {
@@ -771,7 +800,6 @@ index 0000000..3fdc0f2
 +	if via != "" {
 +		inner := tsubasaCarriedConfig(baseCfg)
 +		inner.MaxWire, _ = relay.CarriedSizes(baseCfg.MaxWire)
-+		inner.Failover = tsubasaFailoverWindow(time.Duration(option.Failover) * time.Second)
 +		if err := inner.Validate(); err != nil {
 +			return nil, fmt.Errorf("tsubasa via: %w", err)
 +		}
@@ -822,7 +850,6 @@ index 0000000..3fdc0f2
 +		transport:   tp,
 +		tcpAddr:     net.JoinHostPort(option.Server, strconv.Itoa(tcpPort)),
 +		keepalive:   time.Duration(keepaliveSec) * time.Second,
-+		failover:    time.Duration(option.Failover) * time.Second,
 +		handshake:   time.Duration(hsSec) * time.Second,
 +		streamsTCP:  streamsTCP,
 +		streamsUDP:  streamsUDP,
@@ -853,6 +880,17 @@ index 0000000..3fdc0f2
 +
 +	go outbound.watchLink()
 +	return outbound, nil
++}
++
++type tsubasaSilenceChecker interface {
++	Silent() bool
++}
++
++func tsubasaIsSilent(client relay.Transport) bool {
++	if sc, ok := client.(tsubasaSilenceChecker); ok {
++		return sc.Silent()
++	}
++	return false
 +}
 +
 +func (t *Tsubasa) ensureL3() error {
@@ -901,11 +939,8 @@ index 0000000..3fdc0f2
 +		gen            uint64
 +		ch             <-chan struct{}
 +		prevRX, prevTX uint64
-+		lastRX, lastTX time.Time
++		lastRX         time.Time
 +		sending        time.Time
-+		prevOuterRX    uint64
-+		prevOuterLink  *link.Link
-+		lastOuterRX    time.Time
 +	)
 +	for {
 +		t.clientMu.Lock()
@@ -919,13 +954,9 @@ index 0000000..3fdc0f2
 +		if clientGen != gen {
 +			gen, ch = clientGen, nextCh
 +			now := time.Now()
-+			lastRX, lastTX, sending = now, now, time.Time{}
-+			prevOuterRX, prevOuterLink, lastOuterRX = 0, nil, now
++			lastRX, sending = now, time.Time{}
 +			if client != nil {
 +				prevRX, prevTX = tsubasaLinkCounters(client)
-+				if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
-+					prevOuterRX, _ = tsubasaPathRecv(via.outer)
-+				}
 +			} else {
 +				prevRX, prevTX = 0, 0
 +			}
@@ -936,74 +967,39 @@ index 0000000..3fdc0f2
 +		if client != nil && transport != "tcp" {
 +			now := time.Now()
 +			rx, tx := tsubasaLinkCounters(client)
-+			window := t.failoverWindow()
-+			probe := t.probeKeepalive()
 +			if recovery != nil {
 +				recovery.noteLinkRX(tsubasaRecoveryProgress(client), now)
 +			}
 +			if rx < prevRX {
-+				// In-place SwitchTo installs a fresh link whose counters restart.
-+				lastRX, lastTX, sending = now, now, time.Time{}
++				lastRX, sending = now, time.Time{}
 +			} else if rx != prevRX {
 +				lastRX = now
 +				sending = time.Time{}
-+			}
-+			if !sending.IsZero() && now.Sub(lastTX) > window {
-+				// A send gap longer than the failover window ends the previous episode.
-+				sending = time.Time{}
-+			}
-+			if tx > prevTX {
-+				lastTX = now
-+				if sending.IsZero() {
-+					sending = now
-+				}
++			} else if tx > prevTX && sending.IsZero() {
++				sending = now
 +			}
 +			prevRX, prevTX = rx, tx
-+			if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
-+				// The carried session keeps the configured keepalive so idle loss
-+				// still waits max(failover, keepalive); while the first hop is
-+				// healthy and the app is actively sending, probe it at the
-+				// first-hop interval so relay's active failover does not treat
-+				// one-way traffic as a dead path.
-+				outerRX, _ := tsubasaPathRecv(via.outer)
-+				if outerRX > prevOuterRX {
-+					lastOuterRX = now
-+				}
-+				prevOuterRX = outerRX
-+				if mirror, ok := tsubasaRelayMirrorOf(via.outer); ok {
-+					if mirror.link != prevOuterLink {
-+						lastOuterRX = now
-+						prevOuterLink = mirror.link
-+					}
-+					if recovery == nil && !sending.IsZero() && now.Sub(lastTX) < window &&
-+						outerRX > 0 && now.Sub(lastOuterRX) >= probe && mirror.sendKeepalive() {
-+						lastOuterRX = now
++			if recovery == nil && tsubasaIsSilent(client) {
++				var deadline time.Time
++				if t.transport == "auto" {
++					if !sending.IsZero() {
++						ref := lastRX
++						if sending.After(ref) {
++							ref = sending
++						}
++						deadline = ref.Add(tsubasaAutoUDPTimeout)
++						if capDeadline := now.Add(tsubasaAutoUDPTimeout); deadline.After(capDeadline) {
++							deadline = capDeadline
++						}
++					} else {
++						deadline = now.Add(tsubasaAutoUDPTimeout)
 +					}
 +				}
-+			}
-+			recover := false
-+			var deadline time.Time
-+			// Idle loss needs a keepalive answered on this session and waits one
-+			// probe past max(window, keepalive) for unanswered keepalives.
-+			switch {
-+			case recovery != nil:
-+			case !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window:
-+				recover = true
-+				if t.transport == "auto" {
-+					deadline = lastRX.Add(tsubasaAutoUDPTimeout)
-+				}
-+			case tsubasaKeepaliveHeard(client) && sending.IsZero() && now.Sub(lastRX) > probe+max(window, t.keepalive):
-+				recover = true
-+				if t.transport == "auto" {
-+					// Idle detection can run past the 8-second active budget; give
-+					// in-place UDP recovery its full budget from here.
-+					deadline = now.Add(tsubasaAutoUDPTimeout)
-+				}
-+			}
-+			if recover {
 +				t.startRecovery(client, deadline)
-+				lastRX, lastTX, sending = now, now, time.Time{}
++				lastRX, sending = now, time.Time{}
 +			}
++		} else if client != nil {
++			prevRX, prevTX = tsubasaLinkCounters(client)
 +		}
 +
 +		select {
@@ -1013,32 +1009,6 @@ index 0000000..3fdc0f2
 +			return
 +		}
 +	}
-+}
-+
-+func (t *Tsubasa) failoverWindow() time.Duration {
-+	return tsubasaFailoverWindow(t.failover)
-+}
-+
-+func tsubasaFailoverWindow(failover time.Duration) time.Duration {
-+	if failover > 0 {
-+		return failover
-+	}
-+	return 5 * time.Second
-+}
-+
-+// probeKeepalive sends keepalives well inside the failover window so a healthy
-+// one-way path still receives relay replies that reset watchLink. relay jitters
-+// its own keepalive timer by ±30%; the carried-session probe uses this interval
-+// directly.
-+func (t *Tsubasa) probeKeepalive() time.Duration {
-+	probe := t.failoverWindow() / 4
-+	if probe > t.keepalive {
-+		probe = t.keepalive
-+	}
-+	if probe < tsubasaLinkWatchInterval {
-+		probe = tsubasaLinkWatchInterval
-+	}
-+	return probe
 +}
 +
 +type tsubasaPathStats interface {
@@ -1057,8 +1027,6 @@ index 0000000..3fdc0f2
 +	return rx, true
 +}
 +
-+// tsubasaLinkCounters reads wire-level receive progress: upload-only traffic
-+// still receives relay ACKs, which application byte counters do not see.
 +func tsubasaLinkCounters(client relay.Transport) (rx, tx uint64) {
 +	st := client.Stats()
 +	if rx, ok := tsubasaPathRecv(client); ok {
@@ -1070,153 +1038,6 @@ index 0000000..3fdc0f2
 +// tsubasaRecoveryProgress counts application bytes received; PathStat.Recv also counts relay ACKs.
 +func tsubasaRecoveryProgress(client relay.Transport) uint64 {
 +	return client.Stats().BytesDown
-+}
-+
-+type tsubasaWriter interface {
-+	Write([]byte) (int, error)
-+}
-+
-+type tsubasaRelayLayout struct {
-+	mu, tun, link, heard int
-+}
-+
-+var (
-+	tsubasaRelayLayoutOnce  sync.Once
-+	tsubasaRelayLayoutValue tsubasaRelayLayout
-+	tsubasaRelayLayoutOK    bool
-+)
-+
-+func tsubasaRelayLayoutOfClient() (tsubasaRelayLayout, bool) {
-+	tsubasaRelayLayoutOnce.Do(func() {
-+		tsubasaRelayLayoutValue, tsubasaRelayLayoutOK = tsubasaRelayLayoutOf(reflect.TypeOf(relay.Client{}))
-+	})
-+	return tsubasaRelayLayoutValue, tsubasaRelayLayoutOK
-+}
-+
-+func tsubasaRelayLayoutOf(typ reflect.Type) (tsubasaRelayLayout, bool) {
-+	if typ.Kind() == reflect.Pointer {
-+		typ = typ.Elem()
-+	}
-+	if typ.Kind() != reflect.Struct {
-+		return tsubasaRelayLayout{}, false
-+	}
-+	linkType := reflect.TypeOf((*link.Link)(nil))
-+	writerType := reflect.TypeOf((*tsubasaWriter)(nil)).Elem()
-+	index := func(name string, ok func(reflect.StructField) bool) (int, bool) {
-+		f, found := typ.FieldByName(name)
-+		if !found || len(f.Index) != 1 || !ok(f) {
-+			return 0, false
-+		}
-+		return f.Index[0], true
-+	}
-+	var layout tsubasaRelayLayout
-+	var ok bool
-+	if layout.mu, ok = index("mu", func(f reflect.StructField) bool {
-+		return f.Type == reflect.TypeOf(sync.Mutex{})
-+	}); !ok {
-+		return tsubasaRelayLayout{}, false
-+	}
-+	if layout.tun, ok = index("tun", func(f reflect.StructField) bool {
-+		return f.Type.Kind() == reflect.Interface && f.Type.Implements(writerType)
-+	}); !ok {
-+		return tsubasaRelayLayout{}, false
-+	}
-+	if layout.link, ok = index("link", func(f reflect.StructField) bool {
-+		return f.Type == linkType
-+	}); !ok {
-+		return tsubasaRelayLayout{}, false
-+	}
-+	if layout.heard, ok = index("kaHeard", func(f reflect.StructField) bool {
-+		return f.Type == linkType
-+	}); !ok {
-+		return tsubasaRelayLayout{}, false
-+	}
-+	return layout, true
-+}
-+
-+type tsubasaRelayMirror struct {
-+	tun   tsubasaWriter
-+	link  *link.Link
-+	heard *link.Link
-+}
-+
-+func (m tsubasaRelayMirror) sendKeepalive() bool {
-+	if m.tun == nil || m.link == nil {
-+		return false
-+	}
-+	_, _ = m.tun.Write(m.link.Keepalive())
-+	return true
-+}
-+
-+// tsubasaRelayMirrorOf reads the protocol state relay.Client keeps for its own
-+// failoverLoop (current wire, link, answered keepalive) under the client mutex
-+// and returns it unlocked; the caller writes outside the mutex like relay does.
-+// The layout is validated once and a changed layout reports false instead of
-+// guessing from byte counters.
-+func tsubasaRelayMirrorOf(c *relay.Client) (tsubasaRelayMirror, bool) {
-+	layout, ok := tsubasaRelayLayoutOfClient()
-+	if !ok || c == nil {
-+		return tsubasaRelayMirror{}, false
-+	}
-+	v := reflect.ValueOf(c).Elem()
-+	mu := (*sync.Mutex)(v.Field(layout.mu).Addr().UnsafePointer())
-+	mu.Lock()
-+	defer mu.Unlock()
-+	var m tsubasaRelayMirror
-+	if tunField := v.Field(layout.tun); !tunField.IsNil() {
-+		tun, ok := reflect.NewAt(tunField.Type(), unsafe.Pointer(tunField.UnsafeAddr())).Elem().Interface().(tsubasaWriter)
-+		if !ok {
-+			return tsubasaRelayMirror{}, false
-+		}
-+		m.tun = tun
-+	}
-+	linkField := v.Field(layout.link)
-+	linkValue, ok := reflect.NewAt(linkField.Type(), unsafe.Pointer(linkField.UnsafeAddr())).Elem().Interface().(*link.Link)
-+	if !ok {
-+		return tsubasaRelayMirror{}, false
-+	}
-+	m.link = linkValue
-+	heardField := v.Field(layout.heard)
-+	heardValue, ok := reflect.NewAt(heardField.Type(), unsafe.Pointer(heardField.UnsafeAddr())).Elem().Interface().(*link.Link)
-+	if !ok {
-+		return tsubasaRelayMirror{}, false
-+	}
-+	m.heard = heardValue
-+	return m, true
-+}
-+
-+// tsubasaPeerAnswersKeepalives rejects 1.0.0-rc.2..rc.2.5 peers that announced
-+// streams with the old caps: their server-side PathProbes are EventKeepalive too
-+// and set kaHeard, but those releases never answer client keepalives. Servers
-+// without streams announce only CapPQ in both generations and cannot be told
-+// apart.
-+func tsubasaPeerAnswersKeepalives(l *link.Link) bool {
-+	if l == nil {
-+		return false
-+	}
-+	return !l.PeerAnnounced(tsubasacrypto.CapOldStream) || l.Has(tsubasacrypto.CapStream)
-+}
-+
-+// tsubasaKeepaliveHeard reports whether the current session has heard a
-+// keepalive answer from a peer known to answer keepalives. relay.Client exposes
-+// no accessor for that protocol state, so read the fields its own failoverLoop
-+// uses under its mutex; a changed layout reports false instead of guessing from
-+// byte counters.
-+func tsubasaKeepaliveHeard(client relay.Transport) bool {
-+	var c *relay.Client
-+	switch v := client.(type) {
-+	case *relay.Client:
-+		c = v
-+	case *tsubasaViaClient:
-+		c = v.hop
-+	default:
-+		return false
-+	}
-+	m, ok := tsubasaRelayMirrorOf(c)
-+	if !ok || m.link == nil || m.heard != m.link {
-+		return false
-+	}
-+	return tsubasaPeerAnswersKeepalives(m.link)
 +}
 +
 +func (t *Tsubasa) run(ctx context.Context) error {
@@ -1986,16 +1807,11 @@ index 0000000..3fdc0f2
 +	if via := t.option.Via; via != "" {
 +		hop, inner := cfg, tsubasaCarriedConfig(cfg)
 +		hop.PSK = tsubasaPSKFor(via)
++		hop.Inner = nil
 +		inner.MaxWire, _ = relay.CarriedSizes(cfg.MaxWire)
-+		inner.Failover = t.failoverWindow()
-+		// First hop probes inside the failover window for watchLink; the
-+		// carried session keeps the configured keepalive for idle failover,
-+		// and watchLink probes it during active sending.
-+		cli = newTsubasaViaClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, hop, inner, t.probeKeepalive(), t.keepalive)
++		cli = newTsubasaViaClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, hop, inner, t.keepalive, t.keepalive)
 +	} else {
-+		// Two slots for the same address let Reset re-handshake in place through
-+		// relay.Client.SwitchTo while keeping streams on the same server string.
-+		cli = relay.NewPacketClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, cfg, t.probeKeepalive())
++		cli = relay.NewPacketClient(gate, []*net.UDPAddr{udpAddr, udpAddr}, cfg, t.keepalive)
 +	}
 +	client, cancel, err := t.launchClient(waitCtx, cli)
 +	if err != nil {
@@ -2220,6 +2036,7 @@ index 0000000..3fdc0f2
 +}
 +
 +func newTsubasaViaClient(app relay.PacketIO, servers []*net.UDPAddr, hopCfg, innerCfg relay.Config, hopKeepalive, carriedKeepalive time.Duration) *tsubasaViaClient {
++	hopCfg.Inner = nil
 +	port := relay.NewCarryPort()
 +	hop := relay.NewPacketClient(port, servers, hopCfg, hopKeepalive)
 +	outer := relay.NewCarriedClient(app, port, innerCfg, carriedKeepalive)
@@ -2244,6 +2061,7 @@ index 0000000..3fdc0f2
 +func (c *tsubasaViaClient) ActiveServer() int      { return c.hop.ActiveServer() }
 +func (c *tsubasaViaClient) ServerCount() int       { return c.hop.ServerCount() }
 +func (c *tsubasaViaClient) SwitchTo(i int) error   { return c.hop.SwitchTo(i) }
++func (c *tsubasaViaClient) Silent() bool           { return c.hop.Silent() }
 +func (c *tsubasaViaClient) StreamsAvailable() bool { return c.outer.StreamsAvailable() }
 +func (c *tsubasaViaClient) OpenStream(addr string) (net.Conn, error) {
 +	return c.outer.OpenStream(addr)
@@ -2575,6 +2393,19 @@ index 0000000..3fdc0f2
 +	}
 +}
 +
++func (p *tsubasaPacketIO) ReadPacketUntil(stopCh, wakeCh <-chan struct{}) ([]byte, error) {
++	select {
++	case pkt := <-p.q:
++		return pkt, nil
++	case <-stopCh:
++		return nil, net.ErrClosed
++	case <-wakeCh:
++		return nil, relay.ErrNoPacket
++	case <-p.done:
++		return nil, relay.ErrNoPacket
++	}
++}
++
 +func (p *tsubasaPacketIO) WritePacket(pkt []byte) error {
 +	if !p.ready.Load() {
 +		return nil
@@ -2626,15 +2457,30 @@ index 0000000..3fdc0f2
 +	parent  *tsubasaPacketIO
 +	mu      sync.Mutex
 +	cond    *sync.Cond
++	stopCh  chan struct{}
++	wakeCh  chan struct{}
 +	stale   bool
 +	readers int
 +	last    []byte
 +}
 +
++var _ relay.ReadWaker = (*tsubasaPacketGate)(nil)
++
 +func newTsubasaPacketGate(parent *tsubasaPacketIO) *tsubasaPacketGate {
-+	gate := &tsubasaPacketGate{parent: parent}
++	gate := &tsubasaPacketGate{
++		parent: parent,
++		stopCh: make(chan struct{}),
++		wakeCh: make(chan struct{}, 1),
++	}
 +	gate.cond = sync.NewCond(&gate.mu)
 +	return gate
++}
++
++func (g *tsubasaPacketGate) WakeRead() {
++	select {
++	case g.wakeCh <- struct{}{}:
++	default:
++	}
 +}
 +
 +func (g *tsubasaPacketGate) releaseLastLocked() {
@@ -2652,8 +2498,10 @@ index 0000000..3fdc0f2
 +		return nil, net.ErrClosed
 +	}
 +	g.readers++
++	stopCh := g.stopCh
++	wakeCh := g.wakeCh
 +	g.mu.Unlock()
-+	pkt, err := g.parent.ReadPacket()
++	pkt, err := g.parent.ReadPacketUntil(stopCh, wakeCh)
 +	g.mu.Lock()
 +	g.readers--
 +	g.cond.Broadcast()
@@ -2686,7 +2534,10 @@ index 0000000..3fdc0f2
 +
 +func (g *tsubasaPacketGate) stopReading() {
 +	g.mu.Lock()
-+	g.stale = true
++	if !g.stale {
++		g.stale = true
++		close(g.stopCh)
++	}
 +	for g.readers > 0 {
 +		g.cond.Wait()
 +	}
@@ -3286,10 +3137,10 @@ index 0000000..3fdc0f2
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..e868df9
+index 0000000..7d73aab
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,5766 @@
+@@ -0,0 +1,5710 @@
 +package outbound
 +
 +import (
@@ -3315,9 +3166,7 @@ index 0000000..e868df9
 +	"sync/atomic"
 +	"testing"
 +	"time"
-+	"unsafe"
 +
-+	tsubasacrypto "github.com/AFK-in-RL/tsubasa/crypto"
 +	"github.com/AFK-in-RL/tsubasa/link"
 +	"github.com/AFK-in-RL/tsubasa/relay"
 +	"github.com/AFK-in-RL/tsubasa/sizing"
@@ -3447,11 +3296,11 @@ index 0000000..e868df9
 +		{name: "max rate underflow", mutate: func(o *TsubasaOption) { o.MaxRate = "0.00001k" }, wantErr: true},
 +		{name: "max rate none", mutate: func(o *TsubasaOption) { o.MaxRate = "none" }},
 +		{name: "max rate one megabyte", mutate: func(o *TsubasaOption) { o.MaxRate = "1M" }},
-+		{name: "via max wire below stream minimum", mutate: func(o *TsubasaOption) { o.Via = "chain"; o.MaxWire = 360 }, wantErr: true},
-+		{name: "via max wire at stream minimum", mutate: func(o *TsubasaOption) { o.Via = "chain"; o.MaxWire = 365 }},
++		{name: "via max wire below stream minimum", mutate: func(o *TsubasaOption) { o.Via = "chain"; o.MaxWire = 405 }, wantErr: true},
++		{name: "via max wire at stream minimum", mutate: func(o *TsubasaOption) { o.Via = "chain"; o.MaxWire = 406 }},
 +		{name: "via small max wire with streams off", mutate: func(o *TsubasaOption) {
 +			o.Via = "chain"
-+			o.MaxWire = 360
++			o.MaxWire = 405
 +			o.StreamsTCP = boolPtr(false)
 +			o.StreamsUDP = false
 +		}},
@@ -3461,26 +3310,26 @@ index 0000000..e868df9
 +			o.StreamsTCP = boolPtr(false)
 +			o.StreamsUDP = false
 +		}, wantErr: true},
-+		{name: "udp max wire with obfs below stream minimum", mutate: func(o *TsubasaOption) { o.Obfs = true; o.MaxWire = 300 }, wantErr: true},
-+		{name: "udp max wire with obfs at stream minimum", mutate: func(o *TsubasaOption) { o.Obfs = true; o.MaxWire = 308 }},
-+		{name: "udp max wire below stream minimum", mutate: func(o *TsubasaOption) { o.MaxWire = 290 }, wantErr: true},
-+		{name: "udp max wire at stream minimum", mutate: func(o *TsubasaOption) { o.MaxWire = 291 }},
-+		{name: "udp window below stream minimum", mutate: func(o *TsubasaOption) { o.Window = "300-1500" }, wantErr: true},
-+		{name: "udp window at stream minimum", mutate: func(o *TsubasaOption) { o.Window = "320-1500" }},
++		{name: "udp max wire with obfs below stream minimum", mutate: func(o *TsubasaOption) { o.Obfs = true; o.MaxWire = 348 }, wantErr: true},
++		{name: "udp max wire with obfs at stream minimum", mutate: func(o *TsubasaOption) { o.Obfs = true; o.MaxWire = 349 }},
++		{name: "udp max wire below stream minimum", mutate: func(o *TsubasaOption) { o.MaxWire = 331 }, wantErr: true},
++		{name: "udp max wire at stream minimum", mutate: func(o *TsubasaOption) { o.MaxWire = 332 }},
++		{name: "udp window below stream minimum", mutate: func(o *TsubasaOption) { o.Window = "360-1500" }, wantErr: true},
++		{name: "udp window at stream minimum", mutate: func(o *TsubasaOption) { o.Window = "361-1500" }},
 +		{name: "tcp max wire with obfs", mutate: func(o *TsubasaOption) { o.Transport = "tcp"; o.Obfs = true; o.MaxWire = 300 }},
-+		{name: "look quic max wire below stream minimum", mutate: func(o *TsubasaOption) { o.Look = "quic"; o.SNI = "www.example.com"; o.MaxWire = 299 }, wantErr: true},
-+		{name: "look quic max wire at stream minimum", mutate: func(o *TsubasaOption) { o.Look = "quic"; o.SNI = "www.example.com"; o.MaxWire = 300 }},
++		{name: "look quic max wire below stream minimum", mutate: func(o *TsubasaOption) { o.Look = "quic"; o.SNI = "www.example.com"; o.MaxWire = 340 }, wantErr: true},
++		{name: "look quic max wire at stream minimum", mutate: func(o *TsubasaOption) { o.Look = "quic"; o.SNI = "www.example.com"; o.MaxWire = 341 }},
 +		{name: "faketcp auto look quic max wire below stream minimum", mutate: func(o *TsubasaOption) {
 +			o.Look = "quic"
 +			o.SNI = "www.example.com"
 +			o.Transport = "faketcp-auto"
-+			o.MaxWire = 307
++			o.MaxWire = 348
 +		}, wantErr: true},
 +		{name: "faketcp auto look quic max wire at stream minimum", mutate: func(o *TsubasaOption) {
 +			o.Look = "quic"
 +			o.SNI = "www.example.com"
 +			o.Transport = "faketcp-auto"
-+			o.MaxWire = 308
++			o.MaxWire = 349
 +		}},
 +	}
 +
@@ -5267,54 +5116,23 @@ index 0000000..e868df9
 +	}
 +}
 +
-+func TestTsubasaAutoNaturalDisconnectNeedsContinuousSending(t *testing.T) {
++func TestTsubasaAutoSinglePacketDetectsDeadServer(t *testing.T) {
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +
-+	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7840, 7841)
-+	pw := "tsubasa-auto-idle-single-password"
-+	relaySrv := startTsubasaAutoRelay(t, ctx, pw, upstreamAddr, false)
++	f := startTsubasaIdleFixture(t, ctx, "auto-single-detect", "tsubasa-auto-single-detect-password", 7840, 7841, 3, 30, []byte("before-idle-single"))
++	time.Sleep(350 * time.Millisecond)
++	f.relaySrv.stopUDP(t)
 +
-+	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "auto-idle-single",
-+		Server:           "127.0.0.1",
-+		Port:             relaySrv.udpPort,
-+		TCPPort:          relaySrv.tcpPort,
-+		Password:         pw,
-+		Transport:        "auto",
-+		SNI:              "tsubasa.test",
-+		SkipCertVerify:   true,
-+		Calibrate:        boolPtr(false),
-+		HandshakeTimeout: 12,
-+		Failover:         3,
-+		Keepalive:        30,
-+	})
-+	if err != nil {
-+		t.Fatalf("NewTsubasa: %v", err)
-+	}
-+	t.Cleanup(func() { _ = out.Close() })
-+	pc, dst, _ := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7841, []byte("before-idle-single"))
-+	out.clientMu.Lock()
-+	before := out.client
-+	beforeTransport := out.clientTransport
-+	out.clientMu.Unlock()
-+	if beforeTransport != "udp" || before == nil {
-+		t.Fatalf("expected an active udp client, transport=%q client=%T", beforeTransport, before)
-+	}
-+	relaySrv.stopUDP(t)
-+
-+	time.Sleep(3500 * time.Millisecond)
-+	if _, err := pc.WriteTo([]byte("single-probe"), dst); err != nil {
++	if _, err := f.pc.WriteTo([]byte("single-probe"), f.dst); err != nil {
 +		t.Fatalf("single probe WriteTo: %v", err)
 +	}
-+	time.Sleep(1500 * time.Millisecond)
-+	out.clientMu.Lock()
-+	transport := out.clientTransport
-+	client := out.client
-+	recovering := out.recovery != nil
-+	out.clientMu.Unlock()
-+	if transport != "udp" || client != before || recovering {
-+		t.Fatalf("a single packet after idle started recovery: transport=%q same_client=%v recovering=%v", transport, client == before, recovering)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 10*time.Second)
++
++	f.relaySrv.restartUDP(t)
++	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
++	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("after-idle-single"), 10*time.Second) {
++		t.Fatal("echo did not recover after single-packet detection")
 +	}
 +}
 +
@@ -5379,20 +5197,12 @@ index 0000000..e868df9
 +
 +	f := startTsubasaIdleFixture(t, ctx, "single-packet-recover", "tsubasa-single-packet-recover-password", 7872, 7873, 2, 3, []byte("before-single"))
 +
-+	time.Sleep(1500 * time.Millisecond)
++	time.Sleep(500 * time.Millisecond)
 +	f.relaySrv.stopUDP(t)
-+	time.Sleep(1500 * time.Millisecond)
 +	if _, err := f.pc.WriteTo([]byte("single-probe"), f.dst); err != nil {
 +		t.Fatalf("single probe WriteTo: %v", err)
 +	}
-+	time.Sleep(time.Second)
-+	f.out.clientMu.Lock()
-+	recovering := f.out.recovery != nil
-+	f.out.clientMu.Unlock()
-+	if recovering {
-+		t.Fatal("a single packet after idle started recovery before its send window ended")
-+	}
-+	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 3*time.Second)
++	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 10*time.Second)
 +
 +	f.relaySrv.restartUDP(t)
 +	waitTsubasaInPlaceRehandshake(t, f.out, f.client, f.beforeActive, 10*time.Second)
@@ -5405,9 +5215,9 @@ index 0000000..e868df9
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +
-+	// The idle threshold (probe + max(failover, keepalive)) exceeds auto's
-+	// 8-second UDP budget, so detection must still try an in-place UDP
-+	// re-handshake before any TCP fallback.
++	// Idle keepalive detection can run past auto's 8-second UDP budget, so
++	// detection must still try an in-place UDP re-handshake before any TCP
++	// fallback.
 +	f := startTsubasaIdleFixture(t, ctx, "idle-reconnect", "tsubasa-idle-reconnect-password", 7852, 7853, 1, 8, []byte("before-idle"))
 +
 +	// Let keepalives be answered so the idle path is known alive before it dies.
@@ -5476,13 +5286,6 @@ index 0000000..e868df9
 +	t.Cleanup(cancel)
 +
 +	f := startTsubasaIdleFixture(t, ctx, "before-periodic-keepalive", "before-periodic-keepalive", 7912, 7913, 2, 3, []byte("before-periodic-keepalive"))
-+	if !tsubasaKeepaliveHeard(f.client) {
-+		t.Fatal("expected the arrival keepalive to be answered")
-+	}
-+
-+	// The arrival keepalive is answered during the handshake, before the first
-+	// periodic keepalive; stopping right after the echo must still start idle
-+	// recovery from the protocol state.
 +	f.relaySrv.stopUDP(t)
 +
 +	waitTsubasaIdleRecoveryStarted(t, f.out, f.client, 8*time.Second)
@@ -5494,102 +5297,61 @@ index 0000000..e868df9
 +	}
 +}
 +
-+type tsubasaMirrorWriter struct{}
++func TestTsubasaMemoryScalingAndInnerConfig(t *testing.T) {
++	if got := tsubasaSendBufferFor(48 << 20); got != 1536<<10 {
++		t.Fatalf("48MiB sendBuffer = %d, want %d", got, 1536<<10)
++	}
++	if got := tsubasaConnWindowFor(48 << 20); got != 12<<20 {
++		t.Fatalf("48MiB connWindow = %d, want %d", got, 12<<20)
++	}
++	if got := tsubasaSendBufferFor(1 << 30); got != 0 {
++		t.Fatalf("1GiB sendBuffer = %d, want 0", got)
++	}
++	if got := tsubasaConnWindowFor(1 << 30); got != 0 {
++		t.Fatalf("1GiB connWindow = %d, want 0", got)
++	}
++	if got := tsubasaSendBufferFor(1 << 20); got != 64<<10 {
++		t.Fatalf("1MiB sendBuffer floor = %d, want %d", got, 64<<10)
++	}
++	if got := tsubasaConnWindowFor(512 << 10); got != 256<<10 {
++		t.Fatalf("512KiB connWindow floor = %d, want %d", got, 256<<10)
++	}
 +
-+func (tsubasaMirrorWriter) Write(p []byte) (int, error) { return len(p), nil }
++	defOut, err := NewTsubasa(TsubasaOption{
++		Name:     "inner-default",
++		Server:   "127.0.0.1",
++		Port:     15300,
++		Password: "pw",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa default: %v", err)
++	}
++	defer defOut.Close()
++	if len(defOut.baseCfg.Inner) != 0 {
++		t.Fatalf("default Inner should be empty, got %v", defOut.baseCfg.Inner)
++	}
 +
-+func TestTsubasaRelayMirrorLayout(t *testing.T) {
-+	if layout, ok := tsubasaRelayLayoutOf(reflect.TypeOf(relay.Client{})); !ok {
-+		t.Fatal("relay.Client mirror layout no longer matches the pinned tsubasa library")
-+	} else if layout.mu == layout.tun || layout.mu == layout.link || layout.mu == layout.heard ||
-+		layout.tun == layout.link || layout.tun == layout.heard || layout.link == layout.heard {
-+		t.Fatalf("mirror layout has overlapping field indexes: %+v", layout)
++	expOut, err := NewTsubasa(TsubasaOption{
++		Name:     "inner-explicit",
++		Server:   "127.0.0.1",
++		Port:     15300,
++		Password: "pw",
++		Ip:       "10.9.0.5/24",
++		Ipv6:     "fd09::5/64",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa explicit: %v", err)
 +	}
-+	if _, ok := tsubasaRelayLayoutOf(reflect.TypeOf((*relay.Client)(nil))); !ok {
-+		t.Fatal("mirror layout does not accept *relay.Client")
++	defer expOut.Close()
++	want := []netip.Prefix{
++		netip.MustParsePrefix("10.9.0.5/32"),
++		netip.MustParsePrefix("fd09::5/128"),
 +	}
-+	cases := []struct {
-+		name string
-+		typ  reflect.Type
-+		want bool
-+	}{
-+		{
-+			name: "matching",
-+			typ: reflect.TypeOf(struct {
-+				mu      sync.Mutex
-+				tun     tsubasaWriter
-+				link    *link.Link
-+				kaHeard *link.Link
-+			}{}),
-+			want: true,
-+		},
-+		{
-+			name: "missing kaHeard",
-+			typ: reflect.TypeOf(struct {
-+				mu   sync.Mutex
-+				tun  tsubasaWriter
-+				link *link.Link
-+			}{}),
-+		},
-+		{
-+			name: "renamed kaHeard",
-+			typ: reflect.TypeOf(struct {
-+				mu       sync.Mutex
-+				tun      tsubasaWriter
-+				link     *link.Link
-+				answered *link.Link
-+			}{}),
-+		},
-+		{
-+			name: "wrong mutex",
-+			typ: reflect.TypeOf(struct {
-+				mu      sync.RWMutex
-+				tun     tsubasaWriter
-+				link    *link.Link
-+				kaHeard *link.Link
-+			}{}),
-+		},
-+		{
-+			name: "wrong writer",
-+			typ: reflect.TypeOf(struct {
-+				mu      sync.Mutex
-+				tun     int
-+				link    *link.Link
-+				kaHeard *link.Link
-+			}{}),
-+		},
-+		{
-+			name: "pointer writer",
-+			typ: reflect.TypeOf(struct {
-+				mu      sync.Mutex
-+				tun     *tsubasaMirrorWriter
-+				link    *link.Link
-+				kaHeard *link.Link
-+			}{}),
-+		},
-+		{
-+			name: "wrong link",
-+			typ: reflect.TypeOf(struct {
-+				mu      sync.Mutex
-+				tun     tsubasaWriter
-+				link    **link.Link
-+				kaHeard *link.Link
-+			}{}),
-+		},
-+		{
-+			name: "wrong kaHeard",
-+			typ: reflect.TypeOf(struct {
-+				mu      sync.Mutex
-+				tun     tsubasaWriter
-+				link    *link.Link
-+				kaHeard *tsubasaMirrorWriter
-+			}{}),
-+		},
++	if !reflect.DeepEqual(expOut.baseCfg.Inner, want) {
++		t.Fatalf("explicit Inner = %v, want %v", expOut.baseCfg.Inner, want)
 +	}
-+	for _, tc := range cases {
-+		if _, ok := tsubasaRelayLayoutOf(tc.typ); ok != tc.want {
-+			t.Errorf("%s: layout ok=%v, want %v", tc.name, ok, tc.want)
-+		}
++	if !reflect.DeepEqual(tsubasaCarriedConfig(expOut.baseCfg).Inner, want) {
++		t.Fatalf("carried Inner = %v, want %v", tsubasaCarriedConfig(expOut.baseCfg).Inner, want)
 +	}
 +}
 +
@@ -5667,11 +5429,10 @@ index 0000000..e868df9
 +		t.Fatalf("expected a via client, got %T", beforeClient)
 +	}
 +	beforeActive := via.ActiveServer()
-+	mirror, ok := tsubasaRelayMirrorOf(via.outer)
-+	if !ok || mirror.link == nil {
-+		t.Fatal("cannot read carried relay link")
++	beforeOuterID := via.outer.SessionID()
++	if beforeOuterID == 0 {
++		t.Fatal("cannot read carried relay session id")
 +	}
-+	beforeLink := mirror.link
 +	beforeBytes := via.Stats().BytesUp
 +
 +	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); {
@@ -5695,29 +5456,19 @@ index 0000000..e868df9
 +	if via.ActiveServer() != beforeActive {
 +		t.Fatalf("first hop switched under healthy one-way traffic: active=%d want=%d", via.ActiveServer(), beforeActive)
 +	}
-+	afterMirror, ok := tsubasaRelayMirrorOf(via.outer)
-+	if !ok || afterMirror.link != beforeLink {
-+		t.Fatal("carried session re-handshook under healthy one-way traffic")
++	if afterOuterID := via.outer.SessionID(); afterOuterID != beforeOuterID {
++		t.Fatalf("carried session re-handshook under healthy one-way traffic: before=%d after=%d", beforeOuterID, afterOuterID)
 +	}
 +	if via.Stats().BytesUp <= beforeBytes {
 +		t.Fatal("expected application bytes to grow")
 +	}
 +}
 +
-+func setTsubasaOldStreams(t *testing.T, cfg *relay.Config) {
-+	t.Helper()
-+	v := reflect.ValueOf(cfg).Elem().FieldByName("oldStreams")
-+	if !v.IsValid() || v.Kind() != reflect.Bool || !v.CanAddr() {
-+		t.Fatal("relay.Config.oldStreams test hook is no longer a settable bool")
-+	}
-+	reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().SetBool(true)
-+}
-+
-+func TestTsubasaLegacyMultiPathStaysConnected(t *testing.T) {
++func TestTsubasaMultiPathStaysConnected(t *testing.T) {
 +	ctx, cancel := context.WithCancel(context.Background())
 +	t.Cleanup(cancel)
 +	upstreamAddr := startEchoIPStack(t, ctx, "10.9.0.1", 7942, 7943)
-+	pw := "legacy-multipath-streams"
++	pw := "multipath-v2-streams"
 +	const portCount = 2
 +	base := freeUDPPortRange(t, []string{"127.0.0.1"}, portCount)
 +	wire, err := relay.ListenPorts(fmt.Sprintf("127.0.0.1:%d-%d", base, base+portCount-1), false)
@@ -5731,11 +5482,10 @@ index 0000000..e868df9
 +		Policy:  sizing.Auto,
 +		Streams: true,
 +	}
-+	setTsubasaOldStreams(t, &serverCfg)
 +	go func() { _ = relay.NewServer(wire, upstreamAddr, serverCfg).Run(ctx) }()
 +
 +	out, err := NewTsubasa(TsubasaOption{
-+		Name:             "legacy-multipath",
++		Name:             "multipath-v2",
 +		Server:           "127.0.0.1",
 +		Port:             base,
 +		Password:         pw,
@@ -5750,45 +5500,33 @@ index 0000000..e868df9
 +		t.Fatalf("NewTsubasa: %v", err)
 +	}
 +	t.Cleanup(func() { closeTsubasaAndWaitRecovery(out) })
-+	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7943, []byte("before-legacy"))
++	pc, dst, buf := openTsubasaPacketEcho(t, ctx, out, "10.9.0.1", 7943, []byte("before-multipath"))
 +	before := out.activeClient()
 +	client, ok := before.(*relay.Client)
 +	if !ok {
 +		t.Fatalf("expected a packet relay client, got %T", before)
 +	}
 +	if paths := client.Paths(); len(paths) < 2 {
-+		t.Fatalf("expected two paths on the legacy server, got %d", len(paths))
++		t.Fatalf("expected two paths, got %d", len(paths))
 +	}
-+	mirror, ok := tsubasaRelayMirrorOf(client)
-+	if !ok || mirror.link == nil {
-+		t.Fatal("cannot read legacy relay link")
-+	}
-+	if !mirror.link.PeerAnnounced(tsubasacrypto.CapOldStream) || mirror.link.Has(tsubasacrypto.CapStream) {
-+		t.Fatalf("legacy server caps not announced through mirror: old=%v new=%v",
-+			mirror.link.PeerAnnounced(tsubasacrypto.CapOldStream), mirror.link.Has(tsubasacrypto.CapStream))
-+	}
-+	if tsubasaKeepaliveHeard(before) {
-+		t.Fatal("legacy old-streams server must not qualify for idle keepalive recovery")
-+	}
-+	beforeLink := mirror.link
-+	time.Sleep(13 * time.Second)
++	beforeID := client.SessionID()
++	time.Sleep(6 * time.Second)
 +	out.clientMu.Lock()
 +	recovering := out.recovery != nil
 +	transport := out.clientTransport
 +	out.clientMu.Unlock()
 +	if recovering || transport != "udp" || out.activeClient() != before {
-+		t.Fatalf("legacy multipath idle connection changed: recovering=%v transport=%q same_client=%v",
++		t.Fatalf("multipath idle connection changed: recovering=%v transport=%q same_client=%v",
 +			recovering, transport, out.activeClient() == before)
 +	}
-+	afterMirror, ok := tsubasaRelayMirrorOf(client)
-+	if !ok || afterMirror.link != beforeLink {
-+		t.Fatal("legacy multipath session re-handshook while idle")
++	if afterID := client.SessionID(); afterID != beforeID {
++		t.Fatalf("multipath session re-handshook while idle: before=%d after=%d", beforeID, afterID)
 +	}
 +	if paths := client.Paths(); len(paths) < 2 {
-+		t.Fatalf("legacy multipath lost a path while idle: %d", len(paths))
++		t.Fatalf("multipath lost a path while idle: %d", len(paths))
 +	}
-+	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-legacy"), 10*time.Second) {
-+		t.Fatal("echo did not recover on the legacy multipath session")
++	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-multipath"), 10*time.Second) {
++		t.Fatal("echo did not recover on the multipath session")
 +	}
 +}
 +
@@ -6862,10 +6600,17 @@ index 0000000..e868df9
 +		pio.activateGate(next)
 +		activated <- next
 +	}()
++	var next *tsubasaPacketGate
 +	select {
-+	case <-activated:
-+		t.Fatal("new gate activated before old reader exited")
-+	case <-time.After(50 * time.Millisecond):
++	case next = <-activated:
++		oldGate.mu.Lock()
++		readers := oldGate.readers
++		oldGate.mu.Unlock()
++		if readers != 0 {
++			t.Fatalf("new gate activated while %d old reader(s) still active", readers)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("new gate did not activate")
 +	}
 +	select {
 +	case err := <-readerDone:
@@ -6875,17 +6620,85 @@ index 0000000..e868df9
 +	case <-time.After(2 * time.Second):
 +		t.Fatal("old reader did not exit")
 +	}
-+	var next *tsubasaPacketGate
-+	select {
-+	case next = <-activated:
-+	case <-time.After(2 * time.Second):
-+		t.Fatal("new gate did not activate")
-+	}
 +
 +	pio.enqueue([]byte("fresh"))
 +	pkt, err := next.ReadPacket()
 +	if err != nil || string(pkt) != "fresh" {
 +		t.Fatalf("new gate packet = %q err=%v", pkt, err)
++	}
++}
++
++func TestTsubasaPacketGateStopsImmediatelyOnClose(t *testing.T) {
++	outbound, err := NewTsubasa(TsubasaOption{
++		Name:     "gate-stop-test",
++		Server:   "127.0.0.1",
++		Port:     15301,
++		Password: "test-password",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer outbound.Close()
++
++	gate := newTsubasaPacketGate(outbound.packetIO)
++	done := make(chan error, 1)
++	go func() {
++		_, err := gate.ReadPacket()
++		done <- err
++	}()
++	time.Sleep(15 * time.Millisecond)
++	start := time.Now()
++	gate.stopReading()
++	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
++		t.Fatalf("stopReading took %v, expected immediate unblock", elapsed)
++	}
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected error after stopReading")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("ReadPacket did not unblock")
++	}
++}
++
++func TestTsubasaPacketGateWakeReadUnblocksWithErrNoPacket(t *testing.T) {
++	outbound, err := NewTsubasa(TsubasaOption{
++		Name:     "gate-wake-test",
++		Server:   "127.0.0.1",
++		Port:     15303,
++		Password: "test-password",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer outbound.Close()
++
++	gate := newTsubasaPacketGate(outbound.packetIO)
++	done := make(chan error, 1)
++	go func() {
++		_, err := gate.ReadPacket()
++		done <- err
++	}()
++	time.Sleep(15 * time.Millisecond)
++	gate.WakeRead()
++	select {
++	case err := <-done:
++		if err != relay.ErrNoPacket {
++			t.Fatalf("expected ErrNoPacket, got %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("ReadPacket did not unblock after WakeRead")
++	}
++
++	payload := []byte{1, 2, 3, 4}
++	outbound.packetIO.enqueue(payload)
++	pkt, err := gate.ReadPacket()
++	if err != nil {
++		t.Fatalf("subsequent ReadPacket failed: %v", err)
++	}
++	if len(pkt) != len(payload) {
++		t.Fatalf("unexpected payload length %d, want %d", len(pkt), len(payload))
 +	}
 +}
 +
@@ -8921,26 +8734,10 @@ index 0000000..e868df9
 +		t.Fatal("via fixture did not expose terminal server controls")
 +	}
 +
-+	// Let the carried session answer a keepalive so the library's idle
-+	// detection is armed before the terminal goes away.
-+	waitOuter := func() tsubasaRelayMirror {
-+		t.Helper()
-+		deadline := time.Now().Add(5 * time.Second)
-+		for {
-+			mirror, ok := tsubasaRelayMirrorOf(viaClient.outer)
-+			if ok && mirror.link != nil && mirror.heard == mirror.link {
-+				return mirror
-+			}
-+			if !time.Now().Before(deadline) {
-+				t.Fatal("carried session did not answer its keepalive")
-+			}
-+			time.Sleep(50 * time.Millisecond)
-+		}
-+	}
-+	outerBefore := waitOuter()
-+	hopBefore, ok := tsubasaRelayMirrorOf(viaClient.hop)
-+	if !ok || hopBefore.link == nil {
-+		t.Fatal("cannot read first-hop relay link")
++	outerBeforeID := viaClient.outer.SessionID()
++	hopBeforeID := viaClient.hop.SessionID()
++	if outerBeforeID == 0 || hopBeforeID == 0 {
++		t.Fatalf("expected non-zero session ids: outer=%d hop=%d", outerBeforeID, hopBeforeID)
 +	}
 +	beforeActive := viaClient.ActiveServer()
 +	beforeBytes := viaClient.Stats().BytesUp
@@ -8954,8 +8751,7 @@ index 0000000..e868df9
 +
 +	deadline := time.Now().Add(15 * time.Second)
 +	for {
-+		outerAfter, ok := tsubasaRelayMirrorOf(viaClient.outer)
-+		if ok && outerAfter.link != nil && outerAfter.link != outerBefore.link {
++		if afterID := viaClient.outer.SessionID(); afterID != 0 && afterID != outerBeforeID {
 +			break
 +		}
 +		if !time.Now().Before(deadline) {
@@ -8976,9 +8772,8 @@ index 0000000..e868df9
 +	if viaClient.ActiveServer() != beforeActive {
 +		t.Fatalf("idle carried-session recovery switched the first hop: active=%d want=%d", viaClient.ActiveServer(), beforeActive)
 +	}
-+	hopAfter, ok := tsubasaRelayMirrorOf(viaClient.hop)
-+	if !ok || hopAfter.link != hopBefore.link {
-+		t.Fatal("idle carried-session recovery changed the first-hop link")
++	if hopAfterID := viaClient.hop.SessionID(); hopAfterID != hopBeforeID {
++		t.Fatalf("idle carried-session recovery changed the first-hop session: before=%d after=%d", hopBeforeID, hopAfterID)
 +	}
 +	if bytes := viaClient.Stats().BytesUp; bytes != beforeBytes {
 +		t.Fatalf("idle carried-session re-handshake sent application bytes: before=%d after=%d", beforeBytes, bytes)
@@ -10122,7 +9917,7 @@ index 2db43ca..8170c47 100644
  	if index, ok := names[name]; ok {
  		index++
 diff --git a/common/convert/converter_test.go b/common/convert/converter_test.go
-index c33fb91..6dfe089 100644
+index c33fb91..c7d911c 100644
 --- a/common/convert/converter_test.go
 +++ b/common/convert/converter_test.go
 @@ -2,6 +2,7 @@ package convert_test
@@ -10133,7 +9928,7 @@ index c33fb91..6dfe089 100644
  	"testing"
  
  	"github.com/metacubex/mihomo/adapter"
-@@ -329,3 +330,439 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
+@@ -329,3 +330,454 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
  	_, err = adapter.ParseProxy(proxies[0])
  	assert.NoError(t, err)
  }
@@ -10408,19 +10203,24 @@ index c33fb91..6dfe089 100644
 +func TestConvertsV2RayTsubasaWindowsAndBools(t *testing.T) {
 +	bounds := "tsubasa://pw@host.example:15300?stream-window=0&conn-window=8#WindowBounds"
 +	windows := "tsubasa://pw@host.example:15300?stream-window=65536&conn-window=131072#Windows"
++	suffixes := "tsubasa://pw@host.example:15300?stream-window=256K&conn-window=32M#WindowSuffixes"
 +	maximum := "tsubasa://pw@host.example:15300?stream-window=536870912&conn-window=536870912#WindowMax"
 +	boolsOn := "tsubasa://pw@host.example:15300?fec=1&insecure=true#BoolsOn"
 +	boolsOff := "tsubasa://pw@host.example:15300?fec=0&insecure=0#BoolsOff"
 +	badWindows := []string{
 +		"tsubasa://pw@host.example:15300?stream-window=-1#BadStreamNegative",
++		"tsubasa://pw@host.example:15300?stream-window=-1K#BadStreamNegativeSuffix",
 +		"tsubasa://pw@host.example:15300?stream-window=1#BadStreamOne",
 +		"tsubasa://pw@host.example:15300?stream-window=7#BadStreamSeven",
 +		"tsubasa://pw@host.example:15300?stream-window=abc#BadStreamText",
++		"tsubasa://pw@host.example:15300?stream-window=K#BadStreamBareSuffix",
 +		"tsubasa://pw@host.example:15300?conn-window=-1#BadConnNegative",
 +		"tsubasa://pw@host.example:15300?conn-window=1#BadConnOne",
 +		"tsubasa://pw@host.example:15300?conn-window=7#BadConnSeven",
 +		"tsubasa://pw@host.example:15300?conn-window=abc#BadConnText",
 +		"tsubasa://pw@host.example:15300?stream-window=536870913#BadStreamTooLarge",
++		"tsubasa://pw@host.example:15300?conn-window=513M#BadConnSuffixTooLarge",
++		"tsubasa://pw@host.example:15300?conn-window=1G#BadConnGigabyteTooLarge",
 +		"tsubasa://pw@host.example:15300?conn-window=1073741824#BadConnTooLarge",
 +		"tsubasa://pw@host.example:15300?stream-window=#BadStreamEmpty",
 +		"tsubasa://pw@host.example:15300?conn-window=%20#BadConnBlank",
@@ -10429,10 +10229,10 @@ index c33fb91..6dfe089 100644
 +		"tsubasa://pw@host.example:15300?insecure=maybe#BadInsecure",
 +	}
 +
-+	input := strings.Join(append([]string{bounds, windows, maximum, boolsOn, boolsOff}, badWindows...), "\n")
++	input := strings.Join(append([]string{bounds, windows, suffixes, maximum, boolsOn, boolsOff}, badWindows...), "\n")
 +	proxies, err := ConvertsV2Ray([]byte(input))
 +	assert.NoError(t, err)
-+	if !assert.Len(t, proxies, 5) {
++	if !assert.Len(t, proxies, 6) {
 +		return
 +	}
 +
@@ -10457,6 +10257,16 @@ index c33fb91..6dfe089 100644
 +		"conn-window":   int64(131072),
 +	}, proxies[1])
 +	assert.Equal(t, map[string]any{
++		"name":          "WindowSuffixes",
++		"type":          "tsubasa",
++		"server":        "host.example",
++		"port":          "15300",
++		"password":      "pw",
++		"udp":           true,
++		"stream-window": int64(256 << 10),
++		"conn-window":   int64(32 << 20),
++	}, proxies[2])
++	assert.Equal(t, map[string]any{
 +		"name":          "WindowMax",
 +		"type":          "tsubasa",
 +		"server":        "host.example",
@@ -10465,7 +10275,7 @@ index c33fb91..6dfe089 100644
 +		"udp":           true,
 +		"stream-window": int64(536870912),
 +		"conn-window":   int64(536870912),
-+	}, proxies[2])
++	}, proxies[3])
 +	assert.Equal(t, map[string]any{
 +		"name":             "BoolsOn",
 +		"type":             "tsubasa",
@@ -10475,7 +10285,7 @@ index c33fb91..6dfe089 100644
 +		"udp":              true,
 +		"fec":              true,
 +		"skip-cert-verify": true,
-+	}, proxies[3])
++	}, proxies[4])
 +	assert.Equal(t, map[string]any{
 +		"name":     "BoolsOff",
 +		"type":     "tsubasa",
@@ -10483,7 +10293,7 @@ index c33fb91..6dfe089 100644
 +		"port":     "15300",
 +		"password": "pw",
 +		"udp":      true,
-+	}, proxies[4])
++	}, proxies[5])
 +
 +	for _, proxy := range proxies {
 +		_, err := adapter.ParseProxy(proxy)
@@ -10575,10 +10385,10 @@ index c33fb91..6dfe089 100644
 +}
 diff --git a/common/convert/tsubasa.go b/common/convert/tsubasa.go
 new file mode 100644
-index 0000000..6265674
+index 0000000..1832ece
 --- /dev/null
 +++ b/common/convert/tsubasa.go
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,120 @@
 +package convert
 +
 +import (
@@ -10668,9 +10478,31 @@ index 0000000..6265674
 +	if raw == "" {
 +		return 0, fmt.Errorf("tsubasa: invalid %s %q", field, raw)
 +	}
-+	v, err := strconv.ParseInt(raw, 10, 64)
++	var shift uint
++	num := raw
++	switch raw[len(raw)-1] {
++	case 'k', 'K':
++		shift = 10
++		num = raw[:len(raw)-1]
++	case 'm', 'M':
++		shift = 20
++		num = raw[:len(raw)-1]
++	case 'g', 'G':
++		shift = 30
++		num = raw[:len(raw)-1]
++	}
++	v, err := strconv.ParseInt(num, 10, 64)
 +	if err != nil {
 +		return 0, fmt.Errorf("tsubasa: invalid %s %q", field, raw)
++	}
++	if v < 0 {
++		return 0, fmt.Errorf("tsubasa: %s must be non-negative", field)
++	}
++	if shift > 0 {
++		if v > MaxTsubasaWindow>>shift {
++			return 0, fmt.Errorf("tsubasa: %s must not exceed %d", field, MaxTsubasaWindow)
++		}
++		v <<= shift
 +	}
 +	if err := ValidateTsubasaWindow(field, v); err != nil {
 +		return 0, err
@@ -10793,7 +10625,7 @@ index 9b0b70c..c684aa1 100644
  		return "Relay"
  	case Selector:
 diff --git a/go.mod b/go.mod
-index 661c0bd..0e90650 100644
+index 661c0bd..8fc62ac 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,8 +1,9 @@
@@ -10803,7 +10635,7 @@ index 661c0bd..0e90650 100644
 +go 1.27.3
  
  require (
-+	github.com/AFK-in-RL/tsubasa v1.300.7
++	github.com/AFK-in-RL/tsubasa v1.310.29
  	github.com/bahlo/generic-list-go v0.2.0
  	github.com/coreos/go-iptables v0.8.0
  	github.com/dlclark/regexp2 v1.12.0

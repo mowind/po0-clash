@@ -54,16 +54,6 @@ func TestActivitySignalBroadcastsToAllWaiters(t *testing.T) {
 	}
 }
 
-func TestConfigActiveWindowDoesNotOverflowSentinelFailover(t *testing.T) {
-	cfg := Config{Failover: time.Duration(1 << 62)}
-	if w := cfg.activeWindow(); w <= 0 {
-		t.Fatalf("activeWindow overflowed: %v", w)
-	}
-	if w := (Config{Failover: 7 * time.Second}).activeWindow(); w != 14*time.Second {
-		t.Fatalf("expected 14s, got %v", w)
-	}
-}
-
 func TestFannedMultiWireSetReadDeadlineWakesRead(t *testing.T) {
 	c1 := udpListen(t)
 	defer c1.Close()
@@ -103,11 +93,11 @@ func TestIdlePowerSaveSwitchToSilentOldNetRecovers(t *testing.T) {
 		PSK:                   crypto.DerivePSK("idle-power-save-switch-key"),
 		MaxWire:               1452,
 		Idle:                  30 * time.Second,
-		Failover:              time.Duration(1 << 62),
 		Paths:                 2,
 		IdlePowerSave:         true,
 		TrafficGatedKeepalive: true,
 		DisableWayOutPoll:     true,
+		ExternalFailover:      true,
 	}
 
 	upstream := startEcho(ctx, t)
@@ -159,22 +149,11 @@ func TestIdlePowerSaveSwitchToSilentOldNetRecovers(t *testing.T) {
 
 	echo("before-switch", []byte("hello-1"))
 
-	// Verify active keepalive is answered despite sentinel Failover + TrafficGatedKeepalive.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		cli.mu.Lock()
-		heard := cli.kaHeard == cli.link && cli.link != nil
-		cli.mu.Unlock()
-		if heard {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	if cli.Silent() {
+		t.Fatal("expected active session not to be silent")
 	}
-	cli.mu.Lock()
-	heard := cli.kaHeard == cli.link && cli.link != nil
-	cli.mu.Unlock()
-	if !heard {
-		t.Fatal("expected keepalive while active with sentinel Failover")
+	if paths := cli.Paths(); len(paths) == 0 || paths[0].Recv == 0 {
+		t.Fatalf("expected received packets on path 0, got %+v", paths)
 	}
 
 	srv1Cancel()
@@ -251,33 +230,95 @@ func TestAckLoopSleepsAfterReceivingWhenIdlePowerSave(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate >2s idle and verify ackLoop clears AckPending and enters waitChan.
-	cli.activity.lastNS.Store(time.Now().Add(-3 * time.Second).UnixNano())
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		cli.mu.Lock()
 		l := cli.link
 		cli.mu.Unlock()
-		if l != nil && l.Received() && !l.AckPending() && cli.activity.waiting.Load() {
+		if l != nil && !l.Due() && !l.Asking() && cli.ackIdle.Load() {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("ackLoop did not enter idle wait after receiving packets")
 }
 
-func TestFailoverLoopSentinelSleepsOnUnansweredKeepalive(t *testing.T) {
+func TestFailoverLoopExternalFailoverSleepsOnSilence(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	cfg := Config{
-		PSK:                   crypto.DerivePSK("failover-sentinel-idle-key"),
+		PSK:                   crypto.DerivePSK("failover-external-idle-key"),
 		MaxWire:               1452,
 		Idle:                  30 * time.Second,
-		Failover:              time.Duration(1 << 62),
 		IdlePowerSave:         true,
 		TrafficGatedKeepalive: true,
 		DisableWayOutPoll:     true,
+		ExternalFailover:      true,
+	}
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = NewServer(srvConn, startEcho(ctx, t), cfg).Run(srvCtx)
+	}()
+	srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, srvAddr, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
+	defer func() {
+		cancel()
+		cli.Wait()
+	}()
+
+	beforeID := cli.SessionID()
+	srvCancel()
+	<-srvDone
+
+	cli.sendKeepalive()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cli.Silent() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !cli.Silent() {
+		t.Fatal("expected session to become Silent after server stopped")
+	}
+	if cli.SessionID() != beforeID {
+		t.Fatalf("ExternalFailover must not replace session: before=%d after=%d", beforeID, cli.SessionID())
+	}
+
+	cli.activity.lastNS.Store(time.Now().Add(-idleActiveWindow - time.Second).UnixNano())
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cli.ackIdle.Load() && cli.failoverIdle.Load() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected loops to enter idle wait after silence under ExternalFailover: ackIdle=%v failoverIdle=%v", cli.ackIdle.Load(), cli.failoverIdle.Load())
+}
+
+func TestIdlePowerSaveCarriedSilentSleeps(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:                   crypto.DerivePSK("carried-silent-idle-key"),
+		MaxWire:               1452,
+		Idle:                  30 * time.Second,
+		IdlePowerSave:         true,
+		TrafficGatedKeepalive: true,
+		DisableWayOutPoll:     true,
+		ExternalFailover:      false,
 	}
 	srvConn := udpListen(t)
 	defer srvConn.Close()
@@ -302,28 +343,74 @@ func TestFailoverLoopSentinelSleepsOnUnansweredKeepalive(t *testing.T) {
 
 	srvCancel()
 	<-srvDone
-	time.Sleep(50 * time.Millisecond)
-	cli.mu.Lock()
-	cli.kaHeard = cli.link
-	cli.kaSent = time.Now().Add(-20 * time.Second)
-	cli.kaAt = cli.heard
-	cli.lastTX = time.Now().Add(-20 * time.Second)
-	cli.mu.Unlock()
-	cli.noteActivity()
 
-	deadline := time.Now().Add(2 * time.Second)
+	cli.sendKeepalive()
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		cli.mu.Lock()
-		cleared := cli.kaSent.IsZero()
-		cli.mu.Unlock()
-		if cleared && cli.activity.waiting.Load() {
+		if cli.Silent() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !cli.Silent() {
+		t.Fatal("expected carried session to become Silent after server stopped")
+	}
+
+	cli.activity.lastNS.Store(time.Now().Add(-idleActiveWindow - time.Second).UnixNano())
+	// Wait past one 5s handshakeTimeout attempt plus one failoverLoop tick.
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if cli.ackIdle.Load() && cli.failoverIdle.Load() {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	cli.mu.Lock()
-	kaSent, heard, kaAt, lastTX := cli.kaSent, cli.heard, cli.kaAt, cli.lastTX
-	cli.mu.Unlock()
-	t.Fatalf("failoverLoop did not clear stale kaSent and sleep under sentinel Failover (kaSentZero=%v waiting=%v heard=%d kaAt=%d sinceTX=%v)",
-		kaSent.IsZero(), cli.activity.waiting.Load(), heard, kaAt, time.Since(lastTX))
+	t.Fatalf("expected ackLoop and failoverLoop to sleep after carried silence: ackIdle=%v failoverIdle=%v", cli.ackIdle.Load(), cli.failoverIdle.Load())
+}
+
+func TestExploreLoopSleepsWhenPortsUnanswered(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:                   crypto.DerivePSK("explore-unanswered-ports-key"),
+		MaxWire:               1452,
+		Idle:                  30 * time.Second,
+		IdlePowerSave:         true,
+		TrafficGatedKeepalive: true,
+		DisableWayOutPoll:     true,
+		ExternalFailover:      true,
+	}
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = NewServer(srvConn, startEcho(ctx, t), cfg).Run(srvCtx)
+	}()
+	srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, srvAddr, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
+	defer func() {
+		cancel()
+		cli.Wait()
+	}()
+
+	srvCancel()
+	<-srvDone
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cli.exploreIdle.Load() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("expected exploreLoop to sleep when EventPorts is unanswered")
 }

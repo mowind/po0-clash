@@ -1,9 +1,9 @@
 # tsubasa 出站
 
-tsubasa 是 tsubasa 协议（wire v1）的 mihomo 出站。内核使用本地 fork 的 Go 库
-`mihomo/tsubasa`（基于 `github.com/AFK-in-RL/tsubasa` v1.300.7 / 300.07，与 rc.3、300.04、300.05 同属 generation 300，
-补充客户端 QUIC/DTLS 混淆前缀），代码在
-`mihomo/upstream/adapter/outbound/tsubasa.go`，通过 `mihomo/patches/0002-tsubasa-outbound.patch` 打到上游 mihomo。
+tsubasa 是 tsubasa 协议（wire v2）的 mihomo 出站。内核使用本地 fork 的 Go 库
+`mihomo/tsubasa`（基于 `github.com/AFK-in-RL/tsubasa` v1.310.29 / 310.29，wire protocol v2，与 generation 300/rc.3 不兼容，两端须同步升级，
+补充客户端 QUIC/DTLS 混淆前缀与 Android 省电调度），代码在
+`mihomo/upstream/adapter/outbound/tsubasa.go`，通过 `mihomo/patches/0002-tsubasa-outbound.patch` 和 `0003-android-power-optimization.patch` 打到上游 mihomo。
 原生版和 Flutter 版共用这个内核出站。
 
 ## 配置
@@ -29,17 +29,17 @@ fake-TCP 没开 look 或 `obfs-prefix: tls` 时也会告警。
 |---|---|
 | `udp`（默认） | UDP 承载 relay 协议。服务端开 streams 时，`streams-tcp` 走协议内 stream，`streams-udp` 走协议内 datagram；`look: quic` 时以 QUIC 握手开局。 |
 | `tcp` | 用 `tcp-port`（默认同上 `port`）建立 TCP 流承载。`sni` 非空时启用 TLS，`skip-cert-verify` 跳过校验；配 `look: tls` 时 `sni` 是 look 的站点名，不再另套 TLS。 |
-| `auto` | 先试 UDP 8 秒，失败后回退 `tcp`。UDP 会话在 `Reset` 后，或持续发包却超过 `failover` 秒（未设时为 5 秒）没有回包时，从最后一次收到数据（`Reset` 时为调用时刻）起 8 秒内无法恢复就回退 `tcp` 并重建会话；恢复期间重新收到数据会顺延这 8 秒。空闲时会话在最后一次收到数据后，若超过 `failover` 与 `keepalive` 中较大者再加一次标称主动探测间隔（`keepalive` 与 `failover/4` 中较小者，不低于 250 毫秒）仍没有保活应答，也进入恢复；空闲恢复的 8 秒预算从判定时起算，先尝试原地重握手保留会话，超时才回退 `tcp`。等待后台握手名额、`Reset` 的同步重握手和重新解析域名都计入这 8 秒。TCP 回退失败后重新按 `auto` 选择（仍可回到 UDP）。`look` 只能写 `quic`：UDP 走 QUIC，回退的 TCP 流走 TLS look。不要和 tsubasa CLI 的 `-transport auto`（UDP 失败回退 fake-TCP）混淆。 |
+| `auto` | 先试 UDP 8 秒，失败后回退 `tcp`。UDP 会话在 `Reset` 后，或协议层通过带 `FlagWant` 的保活/报告探测判定所有路径失联（`Silent()`）时，在 8 秒预算内尝试原地重握手，超时后回退 `tcp` 并重建会话；恢复期间收到应用数据会顺延这 8 秒。等待后台握手名额、`Reset` 的同步重握手和重新解析域名都计入这 8 秒。TCP 回退失败后重新按 `auto` 选择（仍可回到 UDP）。`look` 只能写 `quic`：UDP 走 QUIC，回退的 TCP 流走 TLS look。不要和 tsubasa CLI 的 `-transport auto`（UDP 失败后对比吞吐/RTT 切换到 fake-TCP）混淆。 |
 | `faketcp` | 裸套接字 fake-TCP，服务端需 Linux；Linux 客户端需 root，Windows 客户端需管理员和可执行文件旁的 `WinDivert.dll`/`WinDivert64.sys`（本仓库未随包提供）；不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
-| `faketcp-auto` | 库的 UDP→fake-TCP 自动回退；同样不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
+| `faketcp-auto` | 库的 UDP↔fake-TCP 自动切换（310.29 起通过比较吞吐与 RTT 判断，仅在 fake-TCP 明显更快或 UDP 失联时切换，并定期回探 UDP）；同样不能配 `dialer-proxy`、`interface-name`、`routing-mark`，TUN/接口路由生效时会拒绝启动。 |
 
 `udp`、`auto`（UDP 阶段）和 `faketcp`/`faketcp-auto` 的包会话都可以协商协议内 stream/datagram；`tcp` 是
 TCP 流承载，没有协议内 streams，最终走本地 IP 栈（L3）。`streams-tcp` 默认 true，`streams-udp` 默认 false；
 服务端没有开 streams 时自动退回 L3；`auto` 回退 `tcp` 后，已有的 `streams-udp` 连接改为走 L3 继续收发。回退失败后客户端暂时为空或代际变化时不会立即切 L3，新会话能力确定后，支持 datagram 则原连接继续走 datagram，不支持才切 L3。
 streams 建议走 UDP 承载效果最好；多 path 只做冗余不做聚合，建议 `paths: 1`。
 构造时按实际传输和线层开销校验 stream 载荷：UDP/fake-TCP 的 `max-wire` 扣除传输与 `obfs`/`look` 开销、`window`
-上限后再减 stream 头，开启任一 stream 时至少要有 256 字节；不满足会拒绝配置（例如 `max-wire: 300` 配 `obfs: true`，
-或 `window: 300-1500` 配默认 `max-wire`）。`tcp` 不加载协议内 streams，不做此校验。
+上限后再减 stream 头与 report 预留（310.29 在欠报告时额外扣除 41 字节），开启任一 stream 时至少要有 256 字节；不满足会拒绝配置（例如 `max-wire: 340` 配 `obfs: true`，
+或 `window: 360-1500` 配默认 `max-wire`）。`tcp` 不加载协议内 streams，不做此校验。
 
 `dialer-proxy`（及 API 指定的 dialer）对 `udp`、`tcp`、`auto` 生效：UDP 线通过本机回环 UDP 桥接到代理
 dialer 的 UDP 连接，TCP 流直接走代理 dialer。`udp`/`auto` 的 `server` 为域名时，即使没有配 `dialer-proxy`，
@@ -69,20 +69,20 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 | `window` | 库默认 | 窗口，`auto`/`none`/`0` 或 `LO-HI`（IPv4 total length 范围）。 |
 | `policy` | `auto` | 发送策略：`auto`、`padup`/`pad-up`、`pad`、`split`。 |
 | `calibrate` | true | 线路校准。`pmtu` 默认 true，控制路径 MTU 发现。 |
-| `keepalive` | 15 秒 | 包会话保活间隔。标称发送间隔取 `keepalive` 与 `failover/4` 的较小值（不低于 250 毫秒），在故障窗口内主动探测回包；库给该间隔加 ±30% 抖动，250 毫秒下限时相邻保活可短至约 175 毫秒。空闲失联判定以配置的 `keepalive` 与 `failover` 较大者为宽限再加一次标称主动探测间隔，需服务端（rc.3 及以上）回答保活；调大可减少丢包链路误重连，调小可更快发现失联。`handshake-timeout` 默认 15 秒。 |
-| `failover` | 5 秒 | 持续发包超过该秒数没有回包时开始重握手；出站通过上述主动保活探测保持健康单向 UDP 会话。空闲时会话丢失保活应答也会重连同服务器，不切换服务器、沿用已学端口并保留现有会话；`tcp` 不检测。 |
-| `hop` | 0（关） | 每隔约 `hop` 秒换新会话（±30% 抖动，需会话有流量）；只对 UDP/fake-TCP 包会话生效，TCP 流不换。 |
+| `keepalive` | 15 秒 | 包会话空闲保活间隔。有流量时由协议层通过捎带报告和 `FlagWant` 探测活跃状态；空闲时按 `keepalive`（Android 省电模式下流量门控为 45 秒）发起保活。`handshake-timeout` 默认 15 秒。 |
+| `failover` | 5 秒 | 兼容保留字段（必须非负）；310.29 已改用基于统计概率的探测失联判定（`Silent()`），不再使用固定超时钟。 |
+| `hop` | 0（关） | 每隔约 `hop` 秒换新会话（±30% 抖动，需会话有流量）；只对 UDP/fake-TCP 包会话生效，TCP 流不换，切换时通过 Careful Resume（`InheritRate`）延续路径速率估计。 |
 | `max-rate` | 空 | streams 发送上限，如 `30M`（`k`/`M`/`G` 十进制 bit/s；`0`/`none` 不限）；不限制 packets。其他值解析后必须为正，否则报错。 |
-| `stream-window` / `conn-window` | 0（库默认 8 MB / 32 MB） | 单条流 / 全部流允许对端未读先发的字节数；必须为 0 或 8–536870912（512 MiB），负数、1–7 与超上限会报错（库按窗口/8 计算更新阈值，过小会变成 0；上限防止 `2*conn-window + 4 MiB` 在 32 位接收路径溢出）。 |
-| `stream-send-buffer` | 0（库默认 8 MB） | 每条流在发送前可持有的写入字节数。 |
-| `reorder` | true | 乱序重排；`reorder-depth`（库默认 256）、`reorder-hold`（毫秒，库默认 40）。 |
+| `stream-window` / `conn-window` | 0（库默认或按内存上限缩放） | 单条流 / 全部流允许对端未读先发的字节数（分享链接支持 `K`/`M`/`G` 后缀，1024 进制）；必须为 0 或 8–536870912（512 MiB）。`conn-window` 未显式设置且设置了 `GOMEMLIMIT` 时，按内存上限的 1/4 自动缩放（下限 256 KiB；如 Android 48 MiB → 12 MiB）。 |
+| `stream-send-buffer` | 0（库默认或按内存上限缩放） | 每条流在发送前可持有的写入字节数；未显式设置且设置了 `GOMEMLIMIT` 时，按内存上限的 1/32 自动缩放（下限 64 KiB；如 Android 48 MiB → 1.5 MiB）。 |
+| `reorder` | true | 乱序重排；`reorder-depth`（库默认 256，向上取 2 的幂）、`reorder-hold`（毫秒，库默认 40）。 |
 | `paths` | 1 | 多路径；>1 只支持 UDP，会为每条 path 建一个 socket。 |
 | `fec` | false | Reed-Solomon FEC。`fec-gen` 16、`fec-min` 0（库默认：一条修复，路径长期无损后不发，即 calm；设 1 保持旧行为）、`fec-max` 0（库默认）、`fec-target` 0（库默认 1e-3）、`fec-harq` true。 |
-| `cc` / `cc-compete` | false | 拥塞控制及其竞争模式（`cc-compete` 需要同时开 `cc`）。 |
+| `cc` / `cc-compete` | false | 拥塞控制（310.29 统一为单路径账本驱动 streams 与 `-cc` 数据报 pacing）；`cc-compete` 仅为兼容旧配置/链接保留，不再产生效果。 |
 | `tail-repair` | true | 尾部丢包修复（`tail-repair: false` 对应库的 NoTailRepair）。 |
 | `streams-tcp` / `streams-udp` | true / false | 能否用协议内 stream / datagram；需要服务端支持。 |
 | `udp` | true | 是否接受 UDP 流量。 |
-| `ip` / `ipv6` | `10.9.0.2/24` / 空 | 本地 IP 栈地址（不带掩码时分别按 /32、/128）。 |
+| `ip` / `ipv6` | `10.9.0.2/24` / 空 | 本地 IP 栈地址（不带掩码时分别按 /32、/128）。显式配置时会通过协议层向服务端宣告内网 `/32`/`/128` 地址；未显式配置时不宣告，以兼容仅开流的 `ips = "none"` 服务端。 |
 | `ip-stack.mode` | `auto` | `auto`、`mips` 或 `gvisor`（gvisor 需要 `with_gvisor` build tag）。 |
 | `remote-dns-resolve` / `dns` | false / 空 | 用指定 DNS 服务器在隧道内解析。 |
 | `report` / `autotune` | 0 | 上报间隔 / 自动调参周期（秒，0 = 关）。 |
@@ -100,13 +100,10 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 `faketcp-auto`），配 `tcp`/`auto` 会报错。第一跳沿用节点的 `obfs`/`look`、`fec`、`paths`、`reorder`、`calibrate` 等
 线上选项，`Reset` 或后台重试也保留第一跳的已学端口并轮换，`server` 为域名的 `faketcp`/`faketcp-auto` 同样保留；
 末端会话使用节点 `password`，其
-`max-wire` 按链的余量由 `CarriedSizes` 收窄（默认 1452 → 1378）。第一跳仍由出站按 `failover` 检测并走恢复流程，
-保活使用与普通会话相同的标称主动探测间隔；末端会话继承节点的 `failover` 窗口和 `keepalive`：
-有应用流量且 `failover` 内没有末端回包时，出站按同一标称探测间隔替 carried 会话发送保活，避免健康单向流量在短
-`failover` 下误重握手；空闲时末端 carried 会话仍按 `failover` 与 `keepalive` 中较大者等待保活应答，失联或末端重启时
-在 carried 会话内自行重握手，第一跳连接和已学端口保持不变。
-构造时会校验收窄后的包长；streams 开启时还要求收窄后的 `max-wire` 至少 291（流载荷 256 字节，对应第一跳
-`max-wire` 至少 365），否则报错；`streams-tcp: false` 且 `streams-udp: false` 可关闭 streams 只走 L3，此时仍须满足库的最小包长。
+`max-wire` 按链的余量由 `CarriedSizes` 收窄（默认 1452 → 1378）。第一跳通过 `ExternalFailover` 由出站根据 `Silent()` 执行恢复；
+末端 carried 会话保持 `ExternalFailover: false`，在末端失联或重启时由 310.29 协议库自身在 carried 会话内重握手，第一跳连接和已学端口保持不变，不再依赖反射读取私有字段。
+构造时会校验收窄后的包长；streams 开启时还要求收窄后的 `max-wire` 至少 332（流载荷 256 字节，含 41 字节 report 预留，对应第一跳
+`max-wire` 至少 406），否则报错；`streams-tcp: false` 且 `streams-udp: false` 可关闭 streams 只走 L3，此时仍须满足库的最小包长。
 
 ## 分享链接
 
@@ -121,7 +118,7 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 合法，表示默认上限。
 `obfs` 取 `true`/`1`/`plain`（启用，`obfs-prefix` 缺省为 `none`）、`tls`/`quic`/`dtls`（启用并指定模式）或关闭值；
 模式与不同的 `obfs-prefix` 组合（包括 `none`）会跳过该链接，脚本生成链接里的 `hop` 端口范围参数会被忽略。
-`stream-window`/`conn-window` 会按 YAML 相同规则校验（0 或 8–536870912），非整数、负数、1–7 或超上限会跳过整条链接。`hop` 和
+`stream-window`/`conn-window` 会按 YAML 相同规则校验（0 或 8–536870912，支持 `K`/`M`/`G` 1024 进制后缀），非整数、负数、1–7 或超上限会跳过整条链接。`hop` 和
 `max-rate` 不在分享链接中，需要在 YAML 里配置。
 查询串按严格规则解析：非法百分号转义或未转义的分号等会让整个链接被跳过，而不是静默丢掉该参数；显式空值
 （如 `?stream-window=`、`?conn-window=%20`、`?fec=`，以及重复参数中的任意一个空值或纯空白值，如
@@ -131,14 +128,13 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 
 ## 限制
 
-- streams 需要服务端允许（如 tsubasa-tun 的 `-streams` 或 yamabiko 的 streams 开关）且两端都是 rc.3 或 300.04 及以上；否则 TCP 走 L3，
-  UDP 走 packets。rc.3 连 rc.2–rc.2.5 服务端时数据报仍互通，但不会建 stream，TCP 走 packets（日志会提示对端版本）。
+- streams 需要服务端允许（如 tsubasa-tun 的 `-streams` 或 yamabiko 的 streams 开关）且两端都是 310.29（wire v2）；旧版（300.x/rc.3，wire v1）握手时会直接返回版本不匹配错误（`*crypto.VersionError`）而不会建立会话。
 - `faketcp` 服务端仅 Linux，客户端 Linux 需要 root；`faketcp` / `faketcp-auto` 不能配 `dialer-proxy`、`interface-name`、`routing-mark`。
   库的 fake-TCP 直接开裸套接字，不经过 mihomo 的 socket control；检测到 TUN/接口路由生效时会拒绝启动，
   否则可能绕过物理网卡形成自环。TUN 场景请用 `udp` 或 `tcp`。
 - Windows 上 `faketcp` 需要管理员权限，且 `WinDivert.dll`、`WinDivert64.sys` 放在可执行文件同目录。
 - QUIC look 需要路径能承载 1250 字节的数据报；它只模仿连接开局的握手，不模仿浏览器后续行为。
-- 版本要求：服务端保活应答需服务端 rc.3 及以上；空闲会话重建（首跳由出站完成，via 末端由 300.04 协议库在 carried 会话内完成）需客户端 300.04 及以上且服务端支持保活应答；300.04 客户端在 via 有流量时按标称主动探测间隔探测 carried 会话，空闲判定仍使用 `failover`/`keepalive` 中较大者。rc.2.x 服务端开启 streams 时会公告旧 caps，客户端可识别其不应答保活，空闲时不会据此重建会话；未开启 streams 的 rc.2.x 服务端与 rc.3+/300.04 的未开 streams 服务端都只公告 CapPQ，无法仅凭握手区分，rc.2.x 多路径的 PathProbes 也是 EventKeepalive，可能被当作保活应答，但服务端存活时这些探测持续刷新回包、失联后仍会触发重建，属兼容边界。同一内网地址多会话修复需服务端 300.04。streams 分条传输、`hop` 无损切换、多端口择优需两端 rc.3 或 300.04 及以上；300.04/300.05/300.07 与 rc.3 同属 generation 300，和 rc.2.x 的数据报互通。
+- 版本要求：wire protocol v2（310.29 / `v1.310.29`）要求客户端与服务端同步升级到 310 及以上；`failover` 和 `cc-compete` 仅为兼容旧配置/分享链接保留，不再生效。
 - 构建需 Go 1.27.3 及以上：本地 tsubasa 库声明 `go 1.27.3`，补丁相应把 `mihomo/upstream/go.mod` 的 `go` 指令从 1.20 升到 1.27.3，并修正了 Go 1.27 `vet` 报出的非恒定格式串调用。
 - 协议库使用 PolyForm-Noncommercial-1.0.0 许可；商用需要单独授权。分发时须保留 `mihomo/tsubasa/LICENSE` 与
   `mihomo/tsubasa/NOTICE` 中的 Required Notice。
@@ -147,11 +143,13 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 
 | 位置 | 内容 |
 |---|---|
-| `mihomo/tsubasa` | 本地 tsubasa 库 fork：`internal/obfs` 增加 QUIC/DTLS 前缀，`relay` 校验并映射前缀模式 |
+| `mihomo/tsubasa` | 本地 tsubasa 库 fork（310.29 / wire v2）：`internal/obfs` 增加 QUIC/DTLS 前缀，`relay`/`internal/calib` 补充前缀映射与 Android 省电调度 |
 | `mihomo/upstream/adapter/outbound/tsubasa.go` | 出站实现：选项、传输选择、IP 栈、packet gate、streams/datagram、后台恢复与 via 客户端 |
 | `mihomo/upstream/adapter/outbound/tsubasa_udp_proxy.go` | UDP dialer 代理桥：主 listener 与按服务端公告端口按需绑定的 listener、域名地址刷新 |
-| `mihomo/upstream/adapter/outbound/tsubasa_test.go` | 回环隧道、streams/datagram、重连、多端口代理恢复与边界测试 |
+| `mihomo/upstream/adapter/outbound/tsubasa_test.go` | 回环隧道、streams/datagram、重连、多端口代理恢复、packet gate 与边界测试 |
+| `mihomo/upstream/adapter/outbound/tsubasa_power_test.go` | Android 省电回归测试（惰性 watchLink、空闲回收、单包长静默恢复） |
 | `mihomo/upstream/common/convert/converter.go` | `tsubasa://` 分享链接解析（严格 query 解析、重复参数空值检查） |
 | `mihomo/upstream/common/convert/tsubasa.go` | 出站与分享链接共用的 `transport`/`look`（含 `sni`、`obfs` 互斥）/`via`/stream 窗口校验 |
 | `mihomo/upstream/adapter/tsubasa_test.go` | `ParseProxy` 窗口边界（0 或 8–上限）的回归测试 |
-| `mihomo/patches/0002-tsubasa-outbound.patch` | 对上游 mihomo 的补丁 |
+| `mihomo/patches/0002-tsubasa-outbound.patch` | 对上游 mihomo 的 tsubasa 出站补丁 |
+| `mihomo/patches/0003-android-power-optimization.patch` | 对上游 mihomo 的 Android 省电与挂起补丁 |

@@ -44,7 +44,7 @@ type Settings struct {
 	MinWire      int           // smallest size the bisection will probe
 	MaxWire      int           // largest legal wire size (PMTU cap / ceiling)
 	DiscoverMTU  bool          // also probe for the largest non-fragmenting wire size
-	Once         bool          // stop after the first successful calibration
+	Once         bool
 	WaitActive   func(context.Context) bool
 	Logger       *log.Logger
 }

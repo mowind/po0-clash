@@ -1,16 +1,16 @@
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
-index 3fdc0f2..ef6bd59 100644
+index f7c0c83..9c252a9 100644
 --- a/adapter/outbound/tsubasa.go
 +++ b/adapter/outbound/tsubasa.go
-@@ -11,6 +11,7 @@ import (
+@@ -10,6 +10,7 @@ import (
+ 	"net"
  	"net/netip"
  	"os"
- 	"reflect"
 +	"runtime"
+ 	"runtime/debug"
  	"strconv"
  	"strings"
- 	"sync"
-@@ -24,6 +25,7 @@ import (
+@@ -23,6 +24,7 @@ import (
  	"github.com/AFK-in-RL/tsubasa/streamconn"
  	"github.com/metacubex/mihomo/common/convert"
  	"github.com/metacubex/mihomo/common/pool"
@@ -18,7 +18,7 @@ index 3fdc0f2..ef6bd59 100644
  	"github.com/metacubex/mihomo/component/dialer"
  	"github.com/metacubex/mihomo/component/resolver"
  	C "github.com/metacubex/mihomo/constant"
-@@ -40,6 +42,9 @@ const (
+@@ -39,6 +41,9 @@ const (
  	tsubasaDefaultHandshakeTimeout = 15
  	tsubasaAutoUDPTimeout          = 8 * time.Second
  	tsubasaLinkWatchInterval       = 250 * time.Millisecond
@@ -28,13 +28,19 @@ index 3fdc0f2..ef6bd59 100644
  	tsubasaRecoveryBackoffMin      = 500 * time.Millisecond
  	tsubasaRecoveryBackoffMax      = 5 * time.Second
  	tsubasaDatagramMaxFlows        = 256
-@@ -105,9 +110,11 @@ type Tsubasa struct {
- 	keepalive  time.Duration
- 	failover   time.Duration
- 	handshake  time.Duration
+@@ -98,12 +103,14 @@ type Tsubasa struct {
+ 	option     TsubasaOption
+ 	baseCfg    relay.Config
+ 	transport  string
+-	tcpAddr    string
+-	keepalive  time.Duration
+-	handshake  time.Duration
 -	streamsTCP bool
 -	streamsUDP bool
 -	has6       bool
++	tcpAddr     string
++	keepalive   time.Duration
++	handshake   time.Duration
 +	streamsTCP  bool
 +	streamsUDP  bool
 +	has6        bool
@@ -43,7 +49,7 @@ index 3fdc0f2..ef6bd59 100644
  
  	tunDevice ipStack
  	packetIO  *tsubasaPacketIO
-@@ -140,6 +147,7 @@ type Tsubasa struct {
+@@ -136,6 +143,7 @@ type Tsubasa struct {
  	everStarted     bool
  	lastErr         error
  	recovery        *tsubasaRecovery
@@ -51,7 +57,7 @@ index 3fdc0f2..ef6bd59 100644
  }
  
  type TsubasaOption struct {
-@@ -597,6 +605,8 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
+@@ -624,6 +632,8 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
  		streamsTCP:  streamsTCP,
  		streamsUDP:  streamsUDP,
  		has6:        has6,
@@ -60,7 +66,7 @@ index 3fdc0f2..ef6bd59 100644
  		tunDevice:   tunDevice,
  		clientGenCh: make(chan struct{}),
  	}
-@@ -621,10 +631,61 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
+@@ -648,14 +658,41 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
  		})
  	}
  
@@ -80,22 +86,33 @@ index 3fdc0f2..ef6bd59 100644
 +}
 +
 +type tsubasaStreamCounter interface {
-+	ActiveStreams() int
++	StreamsOpen() int
 +}
 +
+ type tsubasaSilenceChecker interface {
+ 	Silent() bool
+ }
+ 
 +func tsubasaSetSuspended(client relay.Transport, suspended bool) {
 +	if s, ok := client.(tsubasaSuspendable); ok {
 +		s.SetSuspended(suspended)
 +	}
 +}
 +
-+func tsubasaActiveStreams(client relay.Transport) int {
++func tsubasaOpenStreams(client relay.Transport) int {
 +	if sc, ok := client.(tsubasaStreamCounter); ok {
-+		return sc.ActiveStreams()
++		return sc.StreamsOpen()
 +	}
 +	return 0
 +}
 +
+ func tsubasaIsSilent(client relay.Transport) bool {
+ 	if sc, ok := client.(tsubasaSilenceChecker); ok {
+ 		return sc.Silent()
+@@ -663,6 +700,30 @@ func tsubasaIsSilent(client relay.Transport) bool {
+ 	return false
+ }
+ 
 +func (t *Tsubasa) ensureWatchLinkLocked() {
 +	if t.watchRunning || t.runCtx.Err() != nil {
 +		return
@@ -107,7 +124,7 @@ index 3fdc0f2..ef6bd59 100644
 +func (t *Tsubasa) closeIdleClient(client relay.Transport) bool {
 +	t.gateMu.Lock()
 +	t.clientMu.Lock()
-+	if t.client != client || t.recovery != nil || t.starting || tsubasaActiveStreams(client) > 0 {
++	if t.client != client || t.recovery != nil || t.starting || tsubasaOpenStreams(client) > 0 {
 +		t.clientMu.Unlock()
 +		t.gateMu.Unlock()
 +		return false
@@ -123,7 +140,7 @@ index 3fdc0f2..ef6bd59 100644
  func (t *Tsubasa) ensureL3() error {
  	if t.runDevice.Load() {
  		return nil
-@@ -665,114 +726,170 @@ func (t *Tsubasa) openL3PacketConn(ctx context.Context) (net.PacketConn, error)
+@@ -703,79 +764,147 @@ func (t *Tsubasa) openL3PacketConn(ctx context.Context) (net.PacketConn, error)
  // recovery flow as Reset, so domain refreshes and the auto TCP deadline apply
  // to natural disconnects too.
  func (t *Tsubasa) watchLink() {
@@ -144,21 +161,15 @@ index 3fdc0f2..ef6bd59 100644
 -		gen            uint64
 -		ch             <-chan struct{}
 -		prevRX, prevTX uint64
--		lastRX, lastTX time.Time
+-		lastRX         time.Time
 -		sending        time.Time
--		prevOuterRX    uint64
--		prevOuterLink  *link.Link
--		lastOuterRX    time.Time
 +		gen                  uint64
 +		ch                   <-chan struct{}
 +		prevRX, prevTX       uint64
 +		prevAppRX, prevAppTX uint64
-+		lastRX, lastTX       time.Time
++		lastRX               time.Time
 +		lastActivity         time.Time
 +		sending              time.Time
-+		prevOuterRX          uint64
-+		prevOuterLink        *link.Link
-+		lastOuterRX          time.Time
  	)
  	for {
 +		if suspend.Is() {
@@ -176,7 +187,7 @@ index 3fdc0f2..ef6bd59 100644
 +				return
 +			}
 +			now := time.Now()
-+			lastRX, lastTX, lastActivity, sending = now, now, now, time.Time{}
++			lastRX, lastActivity, sending = now, now, time.Time{}
 +			t.clientMu.Lock()
 +			client = t.client
 +			t.clientMu.Unlock()
@@ -202,15 +213,11 @@ index 3fdc0f2..ef6bd59 100644
  		if clientGen != gen {
  			gen, ch = clientGen, nextCh
  			now := time.Now()
--			lastRX, lastTX, sending = now, now, time.Time{}
-+			lastRX, lastTX, lastActivity, sending = now, now, now, time.Time{}
- 			prevOuterRX, prevOuterLink, lastOuterRX = 0, nil, now
+-			lastRX, sending = now, time.Time{}
++			lastRX, lastActivity, sending = now, now, time.Time{}
  			if client != nil {
  				prevRX, prevTX = tsubasaLinkCounters(client)
 +				prevAppRX, prevAppTX = tsubasaAppCounters(client)
- 				if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
- 					prevOuterRX, _ = tsubasaPathRecv(via.outer)
- 				}
  			} else {
  				prevRX, prevTX = 0, 0
 +				prevAppRX, prevAppTX = 0, 0
@@ -223,135 +230,78 @@ index 3fdc0f2..ef6bd59 100644
 +		if client != nil {
  			now := time.Now()
  			rx, tx := tsubasaLinkCounters(client)
--			window := t.failoverWindow()
--			probe := t.probeKeepalive()
 -			if recovery != nil {
 -				recovery.noteLinkRX(tsubasaRecoveryProgress(client), now)
+-			}
+-			if rx < prevRX {
+-				lastRX, sending = now, time.Time{}
+-			} else if rx != prevRX {
+-				lastRX = now
+-				sending = time.Time{}
+-			} else if tx > prevTX && sending.IsZero() {
+-				sending = now
 +			appRX, appTX := tsubasaAppCounters(client)
 +			if appRX != prevAppRX || appTX != prevAppTX {
 +				lastActivity = now
 +				prevAppRX, prevAppTX = appRX, appTX
  			}
--			if rx < prevRX {
--				// In-place SwitchTo installs a fresh link whose counters restart.
--				lastRX, lastTX, sending = now, now, time.Time{}
--			} else if rx != prevRX {
--				lastRX = now
--				sending = time.Time{}
--			}
--			if !sending.IsZero() && now.Sub(lastTX) > window {
--				// A send gap longer than the failover window ends the previous episode.
--				sending = time.Time{}
--			}
--			if tx > prevTX {
--				lastTX = now
--				if sending.IsZero() {
--					sending = now
+-			prevRX, prevTX = rx, tx
+-			if recovery == nil && tsubasaIsSilent(client) {
+-				var deadline time.Time
+-				if t.transport == "auto" {
+-					if !sending.IsZero() {
+-						ref := lastRX
+-						if sending.After(ref) {
+-							ref = sending
+-						}
+-						deadline = ref.Add(tsubasaAutoUDPTimeout)
+-						if capDeadline := now.Add(tsubasaAutoUDPTimeout); deadline.After(capDeadline) {
+-							deadline = capDeadline
 +			if transport != "tcp" {
-+				window := t.failoverWindow()
-+				probe := t.probeKeepalive()
 +				if recovery != nil {
 +					recovery.noteLinkRX(tsubasaRecoveryProgress(client), now)
- 				}
--			}
--			prevRX, prevTX = rx, tx
--			if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
--				// The carried session keeps the configured keepalive so idle loss
--				// still waits max(failover, keepalive); while the first hop is
--				// healthy and the app is actively sending, probe it at the
--				// first-hop interval so relay's active failover does not treat
--				// one-way traffic as a dead path.
--				outerRX, _ := tsubasaPathRecv(via.outer)
--				if outerRX > prevOuterRX {
--					lastOuterRX = now
++				}
 +				if rx < prevRX {
-+					lastRX, lastTX, sending = now, now, time.Time{}
++					lastRX, sending = now, time.Time{}
 +				} else if rx != prevRX {
 +					lastRX = now
 +					sending = time.Time{}
- 				}
--				prevOuterRX = outerRX
--				if mirror, ok := tsubasaRelayMirrorOf(via.outer); ok {
--					if mirror.link != prevOuterLink {
--						lastOuterRX = now
--						prevOuterLink = mirror.link
-+				if !sending.IsZero() && now.Sub(lastTX) > window {
-+					sending = time.Time{}
-+				}
-+				if tx > prevTX {
-+					lastTX = now
-+					if sending.IsZero() {
-+						sending = now
- 					}
--					if recovery == nil && !sending.IsZero() && now.Sub(lastTX) < window &&
--						outerRX > 0 && now.Sub(lastOuterRX) >= probe && mirror.sendKeepalive() {
++				} else if tx > prevTX && sending.IsZero() {
++					sending = now
 +				}
 +				prevRX, prevTX = rx, tx
-+				if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
-+					outerRX, _ := tsubasaPathRecv(via.outer)
-+					if outerRX > prevOuterRX {
- 						lastOuterRX = now
++				if recovery == nil && tsubasaIsSilent(client) && (!t.powerSave || !sending.IsZero()) {
++					var deadline time.Time
++					if t.transport == "auto" {
++						if !sending.IsZero() {
++							ref := lastRX
++							if sending.After(ref) {
++								ref = sending
++							}
++							deadline = ref.Add(tsubasaAutoUDPTimeout)
++							if capDeadline := now.Add(tsubasaAutoUDPTimeout); deadline.After(capDeadline) {
++								deadline = capDeadline
++							}
++						} else {
++							deadline = now.Add(tsubasaAutoUDPTimeout)
+ 						}
+-					} else {
+-						deadline = now.Add(tsubasaAutoUDPTimeout)
  					}
-+					prevOuterRX = outerRX
-+					if mirror, ok := tsubasaRelayMirrorOf(via.outer); ok {
-+						if mirror.link != prevOuterLink {
-+							lastOuterRX = now
-+							prevOuterLink = mirror.link
-+						}
-+						if recovery == nil && !sending.IsZero() && now.Sub(lastTX) < window &&
-+							outerRX > 0 && now.Sub(lastOuterRX) >= probe && mirror.sendKeepalive() {
-+							lastOuterRX = now
-+						}
-+					}
- 				}
--			}
--			recover := false
--			var deadline time.Time
--			// Idle loss needs a keepalive answered on this session and waits one
--			// probe past max(window, keepalive) for unanswered keepalives.
--			switch {
--			case recovery != nil:
--			case !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window:
--				recover = true
--				if t.transport == "auto" {
--					deadline = lastRX.Add(tsubasaAutoUDPTimeout)
-+				recover := false
-+				var deadline time.Time
-+				switch {
-+				case recovery != nil:
-+				case !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window:
-+					recover = true
-+					if t.transport == "auto" {
-+						deadline = lastRX.Add(tsubasaAutoUDPTimeout)
-+					}
-+				case !t.powerSave && tsubasaKeepaliveHeard(client) && sending.IsZero() && now.Sub(lastRX) > probe+max(window, t.keepalive):
-+					recover = true
-+					if t.transport == "auto" {
-+						deadline = now.Add(tsubasaAutoUDPTimeout)
-+					}
-+				}
-+				if recover {
 +					t.startRecovery(client, deadline)
-+					lastRX, lastTX, sending = now, now, time.Time{}
++					lastRX, sending = now, time.Time{}
  				}
--			case tsubasaKeepaliveHeard(client) && sending.IsZero() && now.Sub(lastRX) > probe+max(window, t.keepalive):
--				recover = true
--				if t.transport == "auto" {
--					// Idle detection can run past the 8-second active budget; give
--					// in-place UDP recovery its full budget from here.
--					deadline = now.Add(tsubasaAutoUDPTimeout)
+-				t.startRecovery(client, deadline)
+-				lastRX, sending = now, time.Time{}
 +			} else {
 +				prevRX, prevTX = rx, tx
 +			}
 +			if t.idleTimeout > 0 && recovery == nil && sending.IsZero() &&
-+				tsubasaActiveStreams(client) == 0 && now.Sub(lastActivity) >= t.idleTimeout {
++				tsubasaOpenStreams(client) == 0 && now.Sub(lastActivity) >= t.idleTimeout {
 +				if t.closeIdleClient(client) {
 +					continue
- 				}
- 			}
--			if recover {
--				t.startRecovery(client, deadline)
--				lastRX, lastTX, sending = now, now, time.Time{}
++				}
++			}
 +			nextInterval := tsubasaLinkWatchInterval
 +			if t.powerSave && recovery == nil && sending.IsZero() {
 +				nextInterval = tsubasaIdleWatchInterval
@@ -360,9 +310,11 @@ index 3fdc0f2..ef6bd59 100644
 +				watchInterval = nextInterval
 +				ticker.Reset(watchInterval)
  			}
+-		} else if client != nil {
+-			prevRX, prevTX = tsubasaLinkCounters(client)
  		}
  
-@@ -780,6 +897,9 @@ func (t *Tsubasa) watchLink() {
+ 		select {
  		case <-ticker.C:
  		case <-ch:
  		case <-t.runCtx.Done():
@@ -372,11 +324,10 @@ index 3fdc0f2..ef6bd59 100644
  			return
  		}
  	}
-@@ -837,6 +957,12 @@ func tsubasaLinkCounters(client relay.Transport) (rx, tx uint64) {
+@@ -805,6 +934,11 @@ func tsubasaLinkCounters(client relay.Transport) (rx, tx uint64) {
  	return st.BytesDown, st.BytesUp
  }
  
-+// tsubasaAppCounters reads application-level bytes so idle keepalive replies do not reset idle teardown.
 +func tsubasaAppCounters(client relay.Transport) (rx, tx uint64) {
 +	st := client.Stats()
 +	return st.BytesDown, st.BytesUp
@@ -385,7 +336,7 @@ index 3fdc0f2..ef6bd59 100644
  // tsubasaRecoveryProgress counts application bytes received; PathStat.Recv also counts relay ACKs.
  func tsubasaRecoveryProgress(client relay.Transport) uint64 {
  	return client.Stats().BytesDown
-@@ -1420,6 +1546,17 @@ func (r *tsubasaRecovery) switchLoop(client relay.Transport) {
+@@ -1241,6 +1375,17 @@ func (r *tsubasaRecovery) switchLoop(client relay.Transport) {
  		if r.ctx.Err() != nil || t.runCtx.Err() != nil {
  			return
  		}
@@ -403,7 +354,7 @@ index 3fdc0f2..ef6bd59 100644
  		t.clientMu.Lock()
  		current := t.client == client
  		t.clientMu.Unlock()
-@@ -1558,6 +1695,9 @@ func (r *tsubasaRecovery) reconnectLoop(forceTCP bool) {
+@@ -1379,6 +1524,9 @@ func (r *tsubasaRecovery) reconnectLoop(forceTCP bool) {
  		if r.ctx.Err() != nil || t.runCtx.Err() != nil {
  			return
  		}
@@ -413,7 +364,7 @@ index 3fdc0f2..ef6bd59 100644
  		if consumeRecoveryWake(r.wake) {
  			backoff = tsubasaRecoveryBackoffMin
  		}
-@@ -1654,6 +1794,10 @@ func (t *Tsubasa) startAttempt(waitCtx context.Context, cancel context.CancelFun
+@@ -1475,6 +1623,10 @@ func (t *Tsubasa) startAttempt(waitCtx context.Context, cancel context.CancelFun
  			t.bumpClientGenLocked()
  			t.everStarted = true
  			t.running.Store(true)
@@ -424,7 +375,7 @@ index 3fdc0f2..ef6bd59 100644
  			t.clientMu.Unlock()
  		}
  	}
-@@ -1681,6 +1825,13 @@ type tsubasaStarted struct {
+@@ -1502,6 +1654,13 @@ type tsubasaStarted struct {
  func (t *Tsubasa) startTransport(waitCtx context.Context, token uint64, forceTCP bool) (*tsubasaStarted, error) {
  	cfg := t.baseCfg
  	cfg.PSK = tsubasaPSKFor(t.option.Password)
@@ -438,7 +389,7 @@ index 3fdc0f2..ef6bd59 100644
  
  	var (
  		started *tsubasaStarted
-@@ -1880,7 +2031,7 @@ func (t *Tsubasa) streamDialer() func(context.Context) (net.Conn, error) {
+@@ -1696,7 +1855,7 @@ func (t *Tsubasa) streamDialer() func(context.Context) (net.Conn, error) {
  		if err != nil {
  			return nil, err
  		}
@@ -447,7 +398,7 @@ index 3fdc0f2..ef6bd59 100644
  			_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3})
  		}
  		if tlsConf == nil {
-@@ -2014,6 +2165,11 @@ func (c *tsubasaViaClient) Hops() []link.HopStatus { return c.hop.Hops() }
+@@ -1831,6 +1990,11 @@ func (c *tsubasaViaClient) Hops() []link.HopStatus { return c.hop.Hops() }
  func (c *tsubasaViaClient) ActiveServer() int      { return c.hop.ActiveServer() }
  func (c *tsubasaViaClient) ServerCount() int       { return c.hop.ServerCount() }
  func (c *tsubasaViaClient) SwitchTo(i int) error   { return c.hop.SwitchTo(i) }
@@ -455,73 +406,16 @@ index 3fdc0f2..ef6bd59 100644
 +	c.hop.SetSuspended(s)
 +	c.outer.SetSuspended(s)
 +}
-+func (c *tsubasaViaClient) ActiveStreams() int     { return c.outer.ActiveStreams() }
++func (c *tsubasaViaClient) StreamsOpen() int       { return c.outer.StreamsOpen() }
+ func (c *tsubasaViaClient) Silent() bool           { return c.hop.Silent() }
  func (c *tsubasaViaClient) StreamsAvailable() bool { return c.outer.StreamsAvailable() }
  func (c *tsubasaViaClient) OpenStream(addr string) (net.Conn, error) {
- 	return c.outer.OpenStream(addr)
-@@ -2345,6 +2501,17 @@ func (p *tsubasaPacketIO) ReadPacket() ([]byte, error) {
- 	}
- }
- 
-+func (p *tsubasaPacketIO) ReadPacketUntil(stopCh <-chan struct{}) ([]byte, error) {
-+	select {
-+	case pkt := <-p.q:
-+		return pkt, nil
-+	case <-stopCh:
-+		return nil, net.ErrClosed
-+	case <-p.done:
-+		return nil, relay.ErrNoPacket
-+	}
-+}
-+
- func (p *tsubasaPacketIO) WritePacket(pkt []byte) error {
- 	if !p.ready.Load() {
- 		return nil
-@@ -2396,13 +2563,14 @@ type tsubasaPacketGate struct {
- 	parent  *tsubasaPacketIO
- 	mu      sync.Mutex
- 	cond    *sync.Cond
-+	stopCh  chan struct{}
- 	stale   bool
- 	readers int
- 	last    []byte
- }
- 
- func newTsubasaPacketGate(parent *tsubasaPacketIO) *tsubasaPacketGate {
--	gate := &tsubasaPacketGate{parent: parent}
-+	gate := &tsubasaPacketGate{parent: parent, stopCh: make(chan struct{})}
- 	gate.cond = sync.NewCond(&gate.mu)
- 	return gate
- }
-@@ -2422,8 +2590,9 @@ func (g *tsubasaPacketGate) ReadPacket() ([]byte, error) {
- 		return nil, net.ErrClosed
- 	}
- 	g.readers++
-+	stopCh := g.stopCh
- 	g.mu.Unlock()
--	pkt, err := g.parent.ReadPacket()
-+	pkt, err := g.parent.ReadPacketUntil(stopCh)
- 	g.mu.Lock()
- 	g.readers--
- 	g.cond.Broadcast()
-@@ -2456,7 +2625,10 @@ func (g *tsubasaPacketGate) WritePacket(pkt []byte) error {
- 
- func (g *tsubasaPacketGate) stopReading() {
- 	g.mu.Lock()
--	g.stale = true
-+	if !g.stale {
-+		g.stale = true
-+		close(g.stopCh)
-+	}
- 	for g.readers > 0 {
- 		g.cond.Wait()
- 	}
 diff --git a/adapter/outbound/tsubasa_power_test.go b/adapter/outbound/tsubasa_power_test.go
 new file mode 100644
-index 0000000..b5bc4e8
+index 0000000..ea87414
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_power_test.go
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,196 @@
 +package outbound
 +
 +import (
@@ -538,6 +432,8 @@ index 0000000..b5bc4e8
 +	wireRecv atomic.Uint64
 +	appDown  atomic.Uint64
 +	appUp    atomic.Uint64
++	silent   atomic.Bool
++	switched atomic.Int32
 +}
 +
 +func (f *fakeKeepaliveTransport) Start(context.Context) error { return nil }
@@ -550,8 +446,12 @@ index 0000000..b5bc4e8
 +func (f *fakeKeepaliveTransport) Hops() []link.HopStatus { return nil }
 +func (f *fakeKeepaliveTransport) ActiveServer() int      { return 0 }
 +func (f *fakeKeepaliveTransport) ServerCount() int       { return 1 }
-+func (f *fakeKeepaliveTransport) SwitchTo(int) error     { return nil }
-+func (f *fakeKeepaliveTransport) ActiveStreams() int     { return 0 }
++func (f *fakeKeepaliveTransport) SwitchTo(int) error {
++	f.switched.Add(1)
++	return nil
++}
++func (f *fakeKeepaliveTransport) StreamsOpen() int { return 0 }
++func (f *fakeKeepaliveTransport) Silent() bool     { return f.silent.Load() }
 +
 +func TestTsubasaLazyWatchLinkNotStartedOnParse(t *testing.T) {
 +	outbound, err := NewTsubasa(TsubasaOption{
@@ -570,40 +470,6 @@ index 0000000..b5bc4e8
 +	outbound.clientMu.Unlock()
 +	if running {
 +		t.Fatal("watchLink should not start before first connection")
-+	}
-+}
-+
-+func TestTsubasaPacketGateStopsImmediatelyOnClose(t *testing.T) {
-+	outbound, err := NewTsubasa(TsubasaOption{
-+		Name:     "gate-stop-test",
-+		Server:   "127.0.0.1",
-+		Port:     15301,
-+		Password: "test-password",
-+	})
-+	if err != nil {
-+		t.Fatalf("NewTsubasa: %v", err)
-+	}
-+	defer outbound.Close()
-+
-+	gate := newTsubasaPacketGate(outbound.packetIO)
-+	done := make(chan error, 1)
-+	go func() {
-+		_, err := gate.ReadPacket()
-+		done <- err
-+	}()
-+	time.Sleep(15 * time.Millisecond)
-+	start := time.Now()
-+	gate.stopReading()
-+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-+		t.Fatalf("stopReading took %v, expected immediate unblock", elapsed)
-+	}
-+	select {
-+	case err := <-done:
-+		if err == nil {
-+			t.Fatal("expected error after stopReading")
-+		}
-+	case <-time.After(time.Second):
-+		t.Fatal("ReadPacket did not unblock")
 +	}
 +}
 +
@@ -667,44 +533,85 @@ index 0000000..b5bc4e8
 +		t.Fatal("Reset resurrected an intentionally idle-closed outbound")
 +	}
 +}
-diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
-index e868df9..a0eba12 100644
---- a/adapter/outbound/tsubasa_test.go
-+++ b/adapter/outbound/tsubasa_test.go
-@@ -3570,10 +3570,17 @@ func TestTsubasaPacketGateActivationWaitsOldReaders(t *testing.T) {
- 		pio.activateGate(next)
- 		activated <- next
- 	}()
-+	var next *tsubasaPacketGate
- 	select {
--	case <-activated:
--		t.Fatal("new gate activated before old reader exited")
--	case <-time.After(50 * time.Millisecond):
-+	case next = <-activated:
-+		oldGate.mu.Lock()
-+		readers := oldGate.readers
-+		oldGate.mu.Unlock()
-+		if readers != 0 {
-+			t.Fatalf("new gate activated while %d old reader(s) still active", readers)
++
++func TestTsubasaPowerSaveSinglePacketRecoversAfterLongSilence(t *testing.T) {
++	outbound, err := NewTsubasa(TsubasaOption{
++		Name:     "powersave-single-pkt",
++		Server:   "127.0.0.1",
++		Port:     15304,
++		Password: "test-password",
++		Failover: 1,
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer outbound.Close()
++
++	fake := &fakeKeepaliveTransport{}
++	outbound.powerSave = true
++	outbound.clientMu.Lock()
++	outbound.client = fake
++	outbound.clientCancel = func() {}
++	outbound.clientTransport = "udp"
++	outbound.everStarted = true
++	outbound.bumpClientGenLocked()
++	outbound.ensureWatchLinkLocked()
++	outbound.clientMu.Unlock()
++
++	// Wait past watchLink's initial 250ms tick so it baselines prevTX=0.
++	time.Sleep(350 * time.Millisecond)
++	fake.appUp.Add(64)
++	time.Sleep(1200 * time.Millisecond)
++	fake.silent.Store(true)
++
++	deadline := time.Now().Add(2 * time.Second)
++	for time.Now().Before(deadline) {
++		if fake.switched.Load() > 0 {
++			return
 +		}
-+	case <-time.After(2 * time.Second):
-+		t.Fatal("new gate did not activate")
- 	}
- 	select {
- 	case err := <-readerDone:
-@@ -3583,12 +3590,6 @@ func TestTsubasaPacketGateActivationWaitsOldReaders(t *testing.T) {
- 	case <-time.After(2 * time.Second):
- 		t.Fatal("old reader did not exit")
- 	}
--	var next *tsubasaPacketGate
--	select {
--	case next = <-activated:
--	case <-time.After(2 * time.Second):
--		t.Fatal("new gate did not activate")
--	}
- 
- 	pio.enqueue([]byte("fresh"))
- 	pkt, err := next.ReadPacket()
++		time.Sleep(25 * time.Millisecond)
++	}
++	t.Fatal("powerSave did not start recovery for single packet after Silent() exceeded legacy failover")
++}
++
++func TestTsubasaIdleTeardownAfterSameTickRequestAndReply(t *testing.T) {
++	outbound, err := NewTsubasa(TsubasaOption{
++		Name:     "same-tick-idle-teardown",
++		Server:   "127.0.0.1",
++		Port:     15305,
++		Password: "test-password",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer outbound.Close()
++
++	fake := &fakeKeepaliveTransport{}
++	var canceled atomic.Bool
++	outbound.powerSave = true
++	outbound.idleTimeout = 150 * time.Millisecond
++	outbound.clientMu.Lock()
++	outbound.client = fake
++	outbound.clientCancel = func() { canceled.Store(true) }
++	outbound.clientTransport = "udp"
++	outbound.everStarted = true
++	outbound.bumpClientGenLocked()
++	outbound.ensureWatchLinkLocked()
++	outbound.clientMu.Unlock()
++
++	time.Sleep(350 * time.Millisecond)
++	fake.appUp.Add(64)
++	fake.wireRecv.Add(1)
++
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		if canceled.Load() {
++			return
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++	t.Fatal("idle client was not torn down after same-tick request and reply")
++}
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
 index 822a00d..d291553 100644
 --- a/adapter/provider/healthcheck.go

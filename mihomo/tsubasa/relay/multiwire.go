@@ -33,7 +33,7 @@ type multiWire struct {
 	in     chan []byte   // datagrams read, each in a buffer from multiReadPool
 	failed chan error    // the first wire's read error: without it there is no session
 	closed chan struct{} // closed by Close
-	moved  chan struct{} // nudges a fanned Read when SetReadDeadline changes
+	moved  chan struct{}
 	once   sync.Once
 
 	mu       sync.Mutex
@@ -191,7 +191,6 @@ func (m *multiWire) Read(p []byte) (int, error) {
 		if !deadline.IsZero() {
 			d := time.Until(deadline)
 			if d <= 0 {
-				// Still take a datagram that is already waiting, as a socket would.
 				select {
 				case b := <-m.in:
 					return m.take(p, b), nil

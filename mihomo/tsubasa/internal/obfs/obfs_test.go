@@ -147,7 +147,6 @@ func TestModeSwitchConstantOverheadAndAgnosticUnwrap(t *testing.T) {
 		if !bytes.Equal(got, pkt) {
 			t.Fatalf("mode %v: cross-mode round trip mismatch", m)
 		}
-		// The selected shaping must actually appear on the wire.
 		isTLS := w[0] == 0x17 && w[1] == 0x03 && w[2] == 0x03
 		if (m == ModeTLS) != isTLS {
 			t.Fatalf("mode %v: wire prefix %x mismatch (isTLS=%v)", m, w[:3], isTLS)
