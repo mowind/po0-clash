@@ -71,36 +71,63 @@ const (
 // authenticated has arrived for streamDeadBeats of them. A peer that predates
 // this never sends a keepalive on a stream, so nothing is ever held against it.
 type streamPulse struct {
-	every  time.Duration
-	lastRX atomic.Int64 // unix nanoseconds of the latest authenticated message
-	armed  atomic.Bool  // the peer sends keepalives
-	wg     sync.WaitGroup
+	every   time.Duration
+	lastRX  atomic.Int64 // unix nanoseconds of the latest authenticated message
+	armed   atomic.Bool  // the peer sends keepalives
+	suspend *suspendSignal
+	wg      sync.WaitGroup
 }
 
-// startStreamPulse runs the pulse until done closes; kill ends the session (it
-// must unblock a writer stuck on the dead stream). every == 0 selects streamBeat,
-// and every < 0 sends no keepalives at all, as an older peer would not.
 func startStreamPulse(every time.Duration, done <-chan struct{}, l *link.Link, sc *streamconn.Conn, kill func(silent time.Duration)) *streamPulse {
+	return startStreamPulseWithSuspend(every, done, l, sc, nil, kill)
+}
+
+func startStreamPulseWithSuspend(every time.Duration, done <-chan struct{}, l *link.Link, sc *streamconn.Conn, suspend *suspendSignal, kill func(silent time.Duration)) *streamPulse {
 	mute := every < 0
 	if every <= 0 {
 		every = streamBeat
 	}
-	p := &streamPulse{every: every}
+	p := &streamPulse{every: every, suspend: suspend}
 	p.lastRX.Store(time.Now().UnixNano())
+	waitDone := func() bool {
+		if suspend == nil || !suspend.is() {
+			return true
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		ok := suspend.wait(ctx)
+		cancel()
+		p.lastRX.Store(time.Now().UnixNano())
+		return ok
+	}
 	if !mute {
 		p.wg.Add(1)
 		go func() { // may block in a write to a dead stream; kill closes it
 			defer p.wg.Done()
-			// A drawn beat, not a fixed one. Its longest gap, 1+jitterSpread beats,
-			// stays well inside the streamDeadBeats of silence the far end allows.
 			t := time.NewTimer(jittered(every))
 			defer t.Stop()
 			for {
+				if suspend != nil && suspend.is() {
+					t.Stop()
+					if !waitDone() {
+						return
+					}
+					t.Reset(jittered(every))
+				}
 				select {
 				case <-done:
 					return
 				case <-t.C:
 					t.Reset(jittered(every))
+					if suspend != nil && suspend.is() {
+						continue
+					}
 					if sc.WriteMsg(l.Keepalive()) != nil {
 						return
 					}
@@ -114,10 +141,20 @@ func startStreamPulse(every time.Duration, done <-chan struct{}, l *link.Link, s
 		t := time.NewTicker(every / 2)
 		defer t.Stop()
 		for {
+			if suspend != nil && suspend.is() {
+				t.Stop()
+				if !waitDone() {
+					return
+				}
+				t.Reset(every / 2)
+			}
 			select {
 			case <-done:
 				return
 			case now := <-t.C:
+				if suspend != nil && suspend.is() {
+					continue
+				}
 				if silent := now.Sub(time.Unix(0, p.lastRX.Load())); p.armed.Load() && silent > streamDeadBeats*every {
 					kill(silent)
 					return
@@ -504,8 +541,13 @@ type StreamClient struct {
 	cfg     Config
 	started atomic.Bool
 	beat    time.Duration // keepalive interval override (see startStreamPulse); tests set it
+	suspend suspendSignal
 
 	traffic // the application's bytes in and out
+}
+
+func (c *StreamClient) SetSuspended(suspended bool) {
+	c.suspend.set(suspended)
 }
 
 type streamClientSession struct {
@@ -665,6 +707,9 @@ func (c *StreamClient) supervise(ctx context.Context, s *streamClientSession) {
 			return
 		}
 		for {
+			if !c.suspend.wait(ctx) {
+				return
+			}
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
@@ -694,7 +739,7 @@ func (c *StreamClient) runSession(ctx context.Context, s *streamClientSession) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 2)
-	pulse := startStreamPulse(c.beat, sessionCtx.Done(), s.link, s.sc, func(silent time.Duration) {
+	pulse := startStreamPulseWithSuspend(c.beat, sessionCtx.Done(), s.link, s.sc, &c.suspend, func(silent time.Duration) {
 		c.cfg.logf("stream silent for %v, dropping it", silent.Round(time.Millisecond))
 		_ = s.conn.Close()
 	})

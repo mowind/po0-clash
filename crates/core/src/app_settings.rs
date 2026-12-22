@@ -181,22 +181,12 @@ pub enum AppSort {
     InstallTime,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AndroidVpnOptions {
     pub allow_bypass: bool,
     pub system_proxy: bool,
     pub ipv6: bool,
-}
-
-impl Default for AndroidVpnOptions {
-    fn default() -> Self {
-        Self {
-            allow_bypass: false,
-            system_proxy: false,
-            ipv6: true,
-        }
-    }
 }
 
 /// Android's per-app proxy; each mode keeps its own list, as in the Flutter app.
@@ -411,7 +401,7 @@ mod tests {
             serde_json::from_str(r#"{"androidVpn":{"allowBypass":true}}"#).unwrap();
         assert!(settings.android_vpn.allow_bypass);
         assert!(!settings.android_vpn.system_proxy);
-        assert!(settings.android_vpn.ipv6);
+        assert!(!settings.android_vpn.ipv6);
         let encoded = serde_json::to_string(&settings).unwrap();
         assert_eq!(
             serde_json::from_str::<AppSettings>(&encoded).unwrap(),

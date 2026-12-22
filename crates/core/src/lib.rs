@@ -186,9 +186,10 @@ impl Core {
                 mihomo_path: Mutex::new(options.mihomo_path.clone()),
                 store,
                 engine: Engine::default(),
-                whitelist: Whitelist::start(
+                whitelist: Whitelist::start_with_power(
                     whitelist_settings,
                     data_dir.join("whitelist-results.json"),
+                    options.platform == Platform::Android,
                     Box::new(move || {
                         let Some(session) =
                             route_core.upgrade().and_then(|core| core.engine.session())
@@ -218,6 +219,8 @@ impl Core {
             }
         });
         let updater = Arc::downgrade(&core);
+        #[cfg(target_os = "android")]
+        register_android_activity_callback(&core);
         thread::Builder::new()
             .name("profile-updater".into())
             .spawn(move || run_updater(&updater))
@@ -368,6 +371,7 @@ impl Core {
         match self.launch(tun_fd) {
             Ok(()) => {
                 self.engine.set_state(EngineState::Running);
+                self.whitelist.set_engine_running(true);
                 logfile::info("engine running");
                 self.set_connected(true);
                 Ok(())
@@ -532,6 +536,7 @@ impl Core {
                 .map_or(Ok(()), |session| self.teardown(&session));
             if stopped.is_ok() {
                 self.engine.set_state(EngineState::Stopped);
+                self.whitelist.set_engine_running(false);
                 logfile::info("engine stopped");
             }
         }
@@ -2163,6 +2168,14 @@ impl Core {
         self.engine.monitor.set_traffic_active(active);
     }
 
+    pub fn set_suspended(&self, suspended: bool) {
+        logfile::info(if suspended { "suspended" } else { "resumed" });
+        self.engine.monitor.set_suspended(suspended);
+        self.whitelist.set_suspended(suspended);
+        #[cfg(target_os = "android")]
+        engine::inproc::set_suspended(suspended);
+    }
+
     // Backup and restore.
 
     pub fn backup(&self) -> Result<Vec<u8>> {
@@ -2474,6 +2487,28 @@ fn node_index(names: &[Option<String>], name: &str) -> Result<usize> {
         .iter()
         .position(|candidate| candidate.as_deref() == Some(name))
         .ok_or_else(|| CoreError::Invalid("no such node".into()))
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_CORE: Mutex<Option<Weak<Core>>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+extern "C" fn on_mihomo_activity(kind: libc::c_int) {
+    let core = lock(&ANDROID_CORE).as_ref().and_then(Weak::upgrade);
+    let Some(core) = core else {
+        return;
+    };
+    match kind {
+        engine::inproc::ACTIVITY_TRAFFIC => core.whitelist.on_traffic_activity(),
+        engine::inproc::ACTIVITY_PROXY_FAILURE => core.whitelist.on_proxy_failure(),
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "android")]
+fn register_android_activity_callback(core: &Arc<Core>) {
+    *lock(&ANDROID_CORE) = Some(Arc::downgrade(core));
+    engine::inproc::set_activity_callback(Some(on_mihomo_activity));
 }
 
 #[cfg(test)]

@@ -1,0 +1,990 @@
+diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
+index 3fdc0f2..23f623f 100644
+--- a/adapter/outbound/tsubasa.go
++++ b/adapter/outbound/tsubasa.go
+@@ -11,6 +11,7 @@ import (
+ 	"net/netip"
+ 	"os"
+ 	"reflect"
++	"runtime"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -24,6 +25,7 @@ import (
+ 	"github.com/AFK-in-RL/tsubasa/streamconn"
+ 	"github.com/metacubex/mihomo/common/convert"
+ 	"github.com/metacubex/mihomo/common/pool"
++	"github.com/metacubex/mihomo/common/suspend"
+ 	"github.com/metacubex/mihomo/component/dialer"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -40,6 +42,8 @@ const (
+ 	tsubasaDefaultHandshakeTimeout = 15
+ 	tsubasaAutoUDPTimeout          = 8 * time.Second
+ 	tsubasaLinkWatchInterval       = 250 * time.Millisecond
++	tsubasaIdleWatchInterval       = time.Second
++	tsubasaAndroidIdleTimeout      = 60 * time.Second
+ 	tsubasaRecoveryBackoffMin      = 500 * time.Millisecond
+ 	tsubasaRecoveryBackoffMax      = 5 * time.Second
+ 	tsubasaDatagramMaxFlows        = 256
+@@ -105,9 +109,11 @@ type Tsubasa struct {
+ 	keepalive  time.Duration
+ 	failover   time.Duration
+ 	handshake  time.Duration
+-	streamsTCP bool
+-	streamsUDP bool
+-	has6       bool
++	streamsTCP  bool
++	streamsUDP  bool
++	has6        bool
++	powerSave   bool
++	idleTimeout time.Duration
+ 
+ 	tunDevice ipStack
+ 	packetIO  *tsubasaPacketIO
+@@ -140,6 +146,7 @@ type Tsubasa struct {
+ 	everStarted     bool
+ 	lastErr         error
+ 	recovery        *tsubasaRecovery
++	watchRunning    bool
+ }
+ 
+ type TsubasaOption struct {
+@@ -597,6 +604,8 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
+ 		streamsTCP:  streamsTCP,
+ 		streamsUDP:  streamsUDP,
+ 		has6:        has6,
++		powerSave:   runtime.GOOS == "android",
++		idleTimeout: defaultTsubasaIdleTimeout(),
+ 		tunDevice:   tunDevice,
+ 		clientGenCh: make(chan struct{}),
+ 	}
+@@ -621,10 +630,60 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
+ 		})
+ 	}
+ 
+-	go outbound.watchLink()
+ 	return outbound, nil
+ }
+ 
++func defaultTsubasaIdleTimeout() time.Duration {
++	if runtime.GOOS == "android" {
++		return tsubasaAndroidIdleTimeout
++	}
++	return 0
++}
++
++type tsubasaSuspendable interface {
++	SetSuspended(bool)
++}
++
++type tsubasaStreamCounter interface {
++	ActiveStreams() int
++}
++
++func tsubasaSetSuspended(client relay.Transport, suspended bool) {
++	if s, ok := client.(tsubasaSuspendable); ok {
++		s.SetSuspended(suspended)
++	}
++}
++
++func tsubasaActiveStreams(client relay.Transport) int {
++	if sc, ok := client.(tsubasaStreamCounter); ok {
++		return sc.ActiveStreams()
++	}
++	return 0
++}
++
++func (t *Tsubasa) ensureWatchLinkLocked() {
++	if t.watchRunning || t.runCtx.Err() != nil {
++		return
++	}
++	t.watchRunning = true
++	go t.watchLink()
++}
++
++func (t *Tsubasa) closeIdleClient(client relay.Transport) bool {
++	t.gateMu.Lock()
++	t.clientMu.Lock()
++	if t.client != client || t.recovery != nil || t.starting || tsubasaActiveStreams(client) > 0 {
++		t.clientMu.Unlock()
++		t.gateMu.Unlock()
++		return false
++	}
++	cancel, gate := t.clearClientLocked()
++	t.clientMu.Unlock()
++	t.gateMu.Unlock()
++	stopTsubasaClient(cancel, gate)
++	return true
++}
++
+ func (t *Tsubasa) ensureL3() error {
+ 	if t.runDevice.Load() {
+ 		return nil
+@@ -665,31 +724,72 @@ func (t *Tsubasa) openL3PacketConn(ctx context.Context) (net.PacketConn, error)
+ // recovery flow as Reset, so domain refreshes and the auto TCP deadline apply
+ // to natural disconnects too.
+ func (t *Tsubasa) watchLink() {
+-	ticker := time.NewTicker(tsubasaLinkWatchInterval)
++	watchInterval := tsubasaLinkWatchInterval
++	ticker := time.NewTicker(watchInterval)
+ 	defer ticker.Stop()
++	unsub := suspend.Subscribe(func(suspended bool) {
++		t.clientMu.Lock()
++		client := t.client
++		t.clientMu.Unlock()
++		if client != nil {
++			tsubasaSetSuspended(client, suspended)
++		}
++	})
++	defer unsub()
+ 	var (
+ 		gen            uint64
+ 		ch             <-chan struct{}
+ 		prevRX, prevTX uint64
+ 		lastRX, lastTX time.Time
++		lastActivity   time.Time
+ 		sending        time.Time
+ 		prevOuterRX    uint64
+ 		prevOuterLink  *link.Link
+ 		lastOuterRX    time.Time
+ 	)
+ 	for {
++		if suspend.Is() {
++			t.clientMu.Lock()
++			client := t.client
++			t.clientMu.Unlock()
++			if client != nil {
++				tsubasaSetSuspended(client, true)
++			}
++			ticker.Stop()
++			if !suspend.Wait(t.runCtx) {
++				t.clientMu.Lock()
++				t.watchRunning = false
++				t.clientMu.Unlock()
++				return
++			}
++			now := time.Now()
++			lastRX, lastTX, lastActivity, sending = now, now, now, time.Time{}
++			t.clientMu.Lock()
++			client = t.client
++			t.clientMu.Unlock()
++			if client != nil {
++				tsubasaSetSuspended(client, false)
++			}
++			ticker.Reset(watchInterval)
++		}
++
+ 		t.clientMu.Lock()
+ 		client := t.client
+ 		transport := t.clientTransport
+ 		clientGen := t.clientGen
+ 		nextCh := t.clientGenCh
+ 		recovery := t.recovery
++		if client == nil && recovery == nil {
++			t.watchRunning = false
++			t.clientMu.Unlock()
++			return
++		}
+ 		t.clientMu.Unlock()
+ 
+ 		if clientGen != gen {
+ 			gen, ch = clientGen, nextCh
+ 			now := time.Now()
+-			lastRX, lastTX, sending = now, now, time.Time{}
++			lastRX, lastTX, lastActivity, sending = now, now, now, time.Time{}
+ 			prevOuterRX, prevOuterLink, lastOuterRX = 0, nil, now
+ 			if client != nil {
+ 				prevRX, prevTX = tsubasaLinkCounters(client)
+@@ -703,76 +803,86 @@ func (t *Tsubasa) watchLink() {
+ 			ch = nextCh
+ 		}
+ 
+-		if client != nil && transport != "tcp" {
++		if client != nil {
+ 			now := time.Now()
+ 			rx, tx := tsubasaLinkCounters(client)
+-			window := t.failoverWindow()
+-			probe := t.probeKeepalive()
+-			if recovery != nil {
+-				recovery.noteLinkRX(tsubasaRecoveryProgress(client), now)
++			if rx != prevRX || tx != prevTX {
++				lastActivity = now
+ 			}
+-			if rx < prevRX {
+-				// In-place SwitchTo installs a fresh link whose counters restart.
+-				lastRX, lastTX, sending = now, now, time.Time{}
+-			} else if rx != prevRX {
+-				lastRX = now
+-				sending = time.Time{}
+-			}
+-			if !sending.IsZero() && now.Sub(lastTX) > window {
+-				// A send gap longer than the failover window ends the previous episode.
+-				sending = time.Time{}
+-			}
+-			if tx > prevTX {
+-				lastTX = now
+-				if sending.IsZero() {
+-					sending = now
++			if transport != "tcp" {
++				window := t.failoverWindow()
++				probe := t.probeKeepalive()
++				if recovery != nil {
++					recovery.noteLinkRX(tsubasaRecoveryProgress(client), now)
+ 				}
+-			}
+-			prevRX, prevTX = rx, tx
+-			if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
+-				// The carried session keeps the configured keepalive so idle loss
+-				// still waits max(failover, keepalive); while the first hop is
+-				// healthy and the app is actively sending, probe it at the
+-				// first-hop interval so relay's active failover does not treat
+-				// one-way traffic as a dead path.
+-				outerRX, _ := tsubasaPathRecv(via.outer)
+-				if outerRX > prevOuterRX {
+-					lastOuterRX = now
++				if rx < prevRX {
++					lastRX, lastTX, sending = now, now, time.Time{}
++				} else if rx != prevRX {
++					lastRX = now
++					sending = time.Time{}
+ 				}
+-				prevOuterRX = outerRX
+-				if mirror, ok := tsubasaRelayMirrorOf(via.outer); ok {
+-					if mirror.link != prevOuterLink {
+-						lastOuterRX = now
+-						prevOuterLink = mirror.link
++				if !sending.IsZero() && now.Sub(lastTX) > window {
++					sending = time.Time{}
++				}
++				if tx > prevTX {
++					lastTX = now
++					if sending.IsZero() {
++						sending = now
+ 					}
+-					if recovery == nil && !sending.IsZero() && now.Sub(lastTX) < window &&
+-						outerRX > 0 && now.Sub(lastOuterRX) >= probe && mirror.sendKeepalive() {
++				}
++				prevRX, prevTX = rx, tx
++				if via, ok := client.(*tsubasaViaClient); ok && via.outer != nil {
++					outerRX, _ := tsubasaPathRecv(via.outer)
++					if outerRX > prevOuterRX {
+ 						lastOuterRX = now
+ 					}
++					prevOuterRX = outerRX
++					if mirror, ok := tsubasaRelayMirrorOf(via.outer); ok {
++						if mirror.link != prevOuterLink {
++							lastOuterRX = now
++							prevOuterLink = mirror.link
++						}
++						if recovery == nil && !sending.IsZero() && now.Sub(lastTX) < window &&
++							outerRX > 0 && now.Sub(lastOuterRX) >= probe && mirror.sendKeepalive() {
++							lastOuterRX = now
++						}
++					}
+ 				}
+-			}
+-			recover := false
+-			var deadline time.Time
+-			// Idle loss needs a keepalive answered on this session and waits one
+-			// probe past max(window, keepalive) for unanswered keepalives.
+-			switch {
+-			case recovery != nil:
+-			case !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window:
+-				recover = true
+-				if t.transport == "auto" {
+-					deadline = lastRX.Add(tsubasaAutoUDPTimeout)
++				recover := false
++				var deadline time.Time
++				switch {
++				case recovery != nil:
++				case !sending.IsZero() && now.Sub(sending) > window+tsubasaLinkWatchInterval && now.Sub(lastTX) < window:
++					recover = true
++					if t.transport == "auto" {
++						deadline = lastRX.Add(tsubasaAutoUDPTimeout)
++					}
++				case !t.powerSave && tsubasaKeepaliveHeard(client) && sending.IsZero() && now.Sub(lastRX) > probe+max(window, t.keepalive):
++					recover = true
++					if t.transport == "auto" {
++						deadline = now.Add(tsubasaAutoUDPTimeout)
++					}
++				}
++				if recover {
++					t.startRecovery(client, deadline)
++					lastRX, lastTX, sending = now, now, time.Time{}
+ 				}
+-			case tsubasaKeepaliveHeard(client) && sending.IsZero() && now.Sub(lastRX) > probe+max(window, t.keepalive):
+-				recover = true
+-				if t.transport == "auto" {
+-					// Idle detection can run past the 8-second active budget; give
+-					// in-place UDP recovery its full budget from here.
+-					deadline = now.Add(tsubasaAutoUDPTimeout)
++			} else {
++				prevRX, prevTX = rx, tx
++			}
++			if t.idleTimeout > 0 && recovery == nil && sending.IsZero() &&
++				tsubasaActiveStreams(client) == 0 && now.Sub(lastActivity) >= t.idleTimeout {
++				if t.closeIdleClient(client) {
++					continue
+ 				}
+ 			}
+-			if recover {
+-				t.startRecovery(client, deadline)
+-				lastRX, lastTX, sending = now, now, time.Time{}
++			nextInterval := tsubasaLinkWatchInterval
++			if t.powerSave && recovery == nil && sending.IsZero() {
++				nextInterval = tsubasaIdleWatchInterval
++			}
++			if nextInterval != watchInterval {
++				watchInterval = nextInterval
++				ticker.Reset(watchInterval)
+ 			}
+ 		}
+ 
+@@ -780,6 +890,9 @@ func (t *Tsubasa) watchLink() {
+ 		case <-ticker.C:
+ 		case <-ch:
+ 		case <-t.runCtx.Done():
++			t.clientMu.Lock()
++			t.watchRunning = false
++			t.clientMu.Unlock()
+ 			return
+ 		}
+ 	}
+@@ -1654,6 +1767,10 @@ func (t *Tsubasa) startAttempt(waitCtx context.Context, cancel context.CancelFun
+ 			t.bumpClientGenLocked()
+ 			t.everStarted = true
+ 			t.running.Store(true)
++			if suspend.Is() {
++				tsubasaSetSuspended(started.client, true)
++			}
++			t.ensureWatchLinkLocked()
+ 			t.clientMu.Unlock()
+ 		}
+ 	}
+@@ -1681,6 +1798,13 @@ type tsubasaStarted struct {
+ func (t *Tsubasa) startTransport(waitCtx context.Context, token uint64, forceTCP bool) (*tsubasaStarted, error) {
+ 	cfg := t.baseCfg
+ 	cfg.PSK = tsubasaPSKFor(t.option.Password)
++	if t.powerSave {
++		cfg.DisableWayOutPoll = true
++		cfg.IdlePowerSave = true
++		cfg.TrafficGatedKeepalive = true
++		cfg.IdleKeepalive = 0
++		cfg.Calib.Once = true
++	}
+ 
+ 	var (
+ 		started *tsubasaStarted
+@@ -1880,7 +2004,7 @@ func (t *Tsubasa) streamDialer() func(context.Context) (net.Conn, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		if tc, ok := c.(*net.TCPConn); ok {
++		if tc, ok := c.(*net.TCPConn); ok && !t.powerSave {
+ 			_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3})
+ 		}
+ 		if tlsConf == nil {
+@@ -2014,6 +2138,11 @@ func (c *tsubasaViaClient) Hops() []link.HopStatus { return c.hop.Hops() }
+ func (c *tsubasaViaClient) ActiveServer() int      { return c.hop.ActiveServer() }
+ func (c *tsubasaViaClient) ServerCount() int       { return c.hop.ServerCount() }
+ func (c *tsubasaViaClient) SwitchTo(i int) error   { return c.hop.SwitchTo(i) }
++func (c *tsubasaViaClient) SetSuspended(s bool) {
++	c.hop.SetSuspended(s)
++	c.outer.SetSuspended(s)
++}
++func (c *tsubasaViaClient) ActiveStreams() int     { return c.outer.ActiveStreams() }
+ func (c *tsubasaViaClient) StreamsAvailable() bool { return c.outer.StreamsAvailable() }
+ func (c *tsubasaViaClient) OpenStream(addr string) (net.Conn, error) {
+ 	return c.outer.OpenStream(addr)
+@@ -2345,6 +2474,17 @@ func (p *tsubasaPacketIO) ReadPacket() ([]byte, error) {
+ 	}
+ }
+ 
++func (p *tsubasaPacketIO) ReadPacketUntil(stopCh <-chan struct{}) ([]byte, error) {
++	select {
++	case pkt := <-p.q:
++		return pkt, nil
++	case <-stopCh:
++		return nil, net.ErrClosed
++	case <-p.done:
++		return nil, relay.ErrNoPacket
++	}
++}
++
+ func (p *tsubasaPacketIO) WritePacket(pkt []byte) error {
+ 	if !p.ready.Load() {
+ 		return nil
+@@ -2396,13 +2536,14 @@ type tsubasaPacketGate struct {
+ 	parent  *tsubasaPacketIO
+ 	mu      sync.Mutex
+ 	cond    *sync.Cond
++	stopCh  chan struct{}
+ 	stale   bool
+ 	readers int
+ 	last    []byte
+ }
+ 
+ func newTsubasaPacketGate(parent *tsubasaPacketIO) *tsubasaPacketGate {
+-	gate := &tsubasaPacketGate{parent: parent}
++	gate := &tsubasaPacketGate{parent: parent, stopCh: make(chan struct{})}
+ 	gate.cond = sync.NewCond(&gate.mu)
+ 	return gate
+ }
+@@ -2422,8 +2563,9 @@ func (g *tsubasaPacketGate) ReadPacket() ([]byte, error) {
+ 		return nil, net.ErrClosed
+ 	}
+ 	g.readers++
++	stopCh := g.stopCh
+ 	g.mu.Unlock()
+-	pkt, err := g.parent.ReadPacket()
++	pkt, err := g.parent.ReadPacketUntil(stopCh)
+ 	g.mu.Lock()
+ 	g.readers--
+ 	g.cond.Broadcast()
+@@ -2456,7 +2598,10 @@ func (g *tsubasaPacketGate) WritePacket(pkt []byte) error {
+ 
+ func (g *tsubasaPacketGate) stopReading() {
+ 	g.mu.Lock()
+-	g.stale = true
++	if !g.stale {
++		g.stale = true
++		close(g.stopCh)
++	}
+ 	for g.readers > 0 {
+ 		g.cond.Wait()
+ 	}
+diff --git a/adapter/outbound/tsubasa_power_test.go b/adapter/outbound/tsubasa_power_test.go
+new file mode 100644
+index 0000000..216c2da
+--- /dev/null
++++ b/adapter/outbound/tsubasa_power_test.go
+@@ -0,0 +1,60 @@
++package outbound
++
++import (
++	"testing"
++	"time"
++)
++
++func TestTsubasaLazyWatchLinkNotStartedOnParse(t *testing.T) {
++	outbound, err := NewTsubasa(TsubasaOption{
++		Name:     "lazy-test",
++		Server:   "127.0.0.1",
++		Port:     15300,
++		Password: "test-password",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer outbound.Close()
++
++	outbound.clientMu.Lock()
++	running := outbound.watchRunning
++	outbound.clientMu.Unlock()
++	if running {
++		t.Fatal("watchLink should not start before first connection")
++	}
++}
++
++func TestTsubasaPacketGateStopsImmediatelyOnClose(t *testing.T) {
++	outbound, err := NewTsubasa(TsubasaOption{
++		Name:     "gate-stop-test",
++		Server:   "127.0.0.1",
++		Port:     15301,
++		Password: "test-password",
++	})
++	if err != nil {
++		t.Fatalf("NewTsubasa: %v", err)
++	}
++	defer outbound.Close()
++
++	gate := newTsubasaPacketGate(outbound.packetIO)
++	done := make(chan error, 1)
++	go func() {
++		_, err := gate.ReadPacket()
++		done <- err
++	}()
++	time.Sleep(15 * time.Millisecond)
++	start := time.Now()
++	gate.stopReading()
++	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
++		t.Fatalf("stopReading took %v, expected immediate unblock", elapsed)
++	}
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected error after stopReading")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("ReadPacket did not unblock")
++	}
++}
+diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
+index e868df9..a0eba12 100644
+--- a/adapter/outbound/tsubasa_test.go
++++ b/adapter/outbound/tsubasa_test.go
+@@ -3570,10 +3570,17 @@ func TestTsubasaPacketGateActivationWaitsOldReaders(t *testing.T) {
+ 		pio.activateGate(next)
+ 		activated <- next
+ 	}()
++	var next *tsubasaPacketGate
+ 	select {
+-	case <-activated:
+-		t.Fatal("new gate activated before old reader exited")
+-	case <-time.After(50 * time.Millisecond):
++	case next = <-activated:
++		oldGate.mu.Lock()
++		readers := oldGate.readers
++		oldGate.mu.Unlock()
++		if readers != 0 {
++			t.Fatalf("new gate activated while %d old reader(s) still active", readers)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("new gate did not activate")
+ 	}
+ 	select {
+ 	case err := <-readerDone:
+@@ -3583,12 +3590,6 @@ func TestTsubasaPacketGateActivationWaitsOldReaders(t *testing.T) {
+ 	case <-time.After(2 * time.Second):
+ 		t.Fatal("old reader did not exit")
+ 	}
+-	var next *tsubasaPacketGate
+-	select {
+-	case next = <-activated:
+-	case <-time.After(2 * time.Second):
+-		t.Fatal("new gate did not activate")
+-	}
+ 
+ 	pio.enqueue([]byte("fresh"))
+ 	pkt, err := next.ReadPacket()
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 822a00d..d291553 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	"github.com/metacubex/mihomo/common/singledo"
++	"github.com/metacubex/mihomo/common/suspend"
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/log"
+@@ -43,10 +44,23 @@ type HealthCheck struct {
+ 
+ func (hc *HealthCheck) process() {
+ 	ticker := time.NewTicker(hc.interval)
+-	go hc.check()
++	defer ticker.Stop()
++	if !suspend.Is() {
++		go hc.check()
++	}
+ 	for {
++		if suspend.Is() {
++			ticker.Stop()
++			if !suspend.Wait(hc.ctx) {
++				return
++			}
++			ticker.Reset(hc.interval)
++		}
+ 		select {
+ 		case <-ticker.C:
++			if suspend.Is() {
++				continue
++			}
+ 			lastTouch := hc.lastTouch.Load()
+ 			since := time.Since(lastTouch)
+ 			if !hc.lazy || since < hc.interval {
+@@ -55,7 +69,6 @@ func (hc *HealthCheck) process() {
+ 				log.Debugln("Skip once health check because we are lazy")
+ 			}
+ 		case <-hc.ctx.Done():
+-			ticker.Stop()
+ 			return
+ 		}
+ 	}
+diff --git a/common/suspend/suspend.go b/common/suspend/suspend.go
+new file mode 100644
+index 0000000..5870392
+--- /dev/null
++++ b/common/suspend/suspend.go
+@@ -0,0 +1,72 @@
++package suspend
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++)
++
++var (
++	flag      atomic.Bool
++	mu        sync.Mutex
++	resumed   chan struct{}
++	nextID    uint64
++	listeners = map[uint64]func(bool){}
++)
++
++func Is() bool {
++	return flag.Load()
++}
++
++func Set(suspended bool) {
++	if flag.Swap(suspended) == suspended {
++		return
++	}
++	mu.Lock()
++	if !suspended && resumed != nil {
++		close(resumed)
++		resumed = nil
++	}
++	fns := make([]func(bool), 0, len(listeners))
++	for _, fn := range listeners {
++		fns = append(fns, fn)
++	}
++	mu.Unlock()
++	for _, fn := range fns {
++		fn(suspended)
++	}
++}
++
++func Wait(ctx context.Context) bool {
++	for flag.Load() {
++		mu.Lock()
++		if !flag.Load() {
++			mu.Unlock()
++			return ctx.Err() == nil
++		}
++		if resumed == nil {
++			resumed = make(chan struct{})
++		}
++		ch := resumed
++		mu.Unlock()
++		select {
++		case <-ctx.Done():
++			return false
++		case <-ch:
++		}
++	}
++	return ctx.Err() == nil
++}
++
++func Subscribe(fn func(bool)) func() {
++	mu.Lock()
++	nextID++
++	id := nextID
++	listeners[id] = fn
++	mu.Unlock()
++	return func() {
++		mu.Lock()
++		delete(listeners, id)
++		mu.Unlock()
++	}
++}
+diff --git a/common/suspend/suspend_test.go b/common/suspend/suspend_test.go
+new file mode 100644
+index 0000000..11a6cc1
+--- /dev/null
++++ b/common/suspend/suspend_test.go
+@@ -0,0 +1,52 @@
++package suspend
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestSuspendWaitAndSubscribe(t *testing.T) {
++	t.Cleanup(func() { Set(false) })
++	var notified atomic.Int32
++	unsub := Subscribe(func(s bool) {
++		if s {
++			notified.Add(1)
++		} else {
++			notified.Add(10)
++		}
++	})
++	defer unsub()
++
++	Set(true)
++	if !Is() {
++		t.Fatal("expected suspended")
++	}
++	if notified.Load() != 1 {
++		t.Fatalf("expected suspend notification, got %d", notified.Load())
++	}
++
++	done := make(chan bool, 1)
++	go func() {
++		done <- Wait(context.Background())
++	}()
++	select {
++	case <-done:
++		t.Fatal("Wait returned while suspended")
++	case <-time.After(30 * time.Millisecond):
++	}
++
++	Set(false)
++	select {
++	case ok := <-done:
++		if !ok {
++			t.Fatal("expected Wait to return true on resume")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("Wait did not wake on resume")
++	}
++	if notified.Load() != 11 {
++		t.Fatalf("expected resume notification, got %d", notified.Load())
++	}
++}
+diff --git a/component/resource/fetcher.go b/component/resource/fetcher.go
+index 464af2e..3aa6b54 100644
+--- a/component/resource/fetcher.go
++++ b/component/resource/fetcher.go
+@@ -8,6 +8,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/metacubex/mihomo/common/suspend"
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	"github.com/metacubex/mihomo/component/slowdown"
+ 	P "github.com/metacubex/mihomo/constant/provider"
+@@ -195,6 +196,9 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
+ 	for {
+ 		select {
+ 		case <-timer.C:
++			if !suspend.Wait(f.ctx) {
++				return
++			}
+ 			f.updateWithLog()
+ 			interval := f.interval
+ 			if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 8556626..3544003 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -387,12 +387,15 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+ 	tick := time.NewTicker(time.Second)
+ 	defer tick.Stop()
+ 	t := statistic.DefaultManager
++	prevUp, prevDown := t.Total()
+ 	buf := &bytes.Buffer{}
+ 	var err error
+ 	for range tick.C {
+ 		buf.Reset()
+-		up, down := t.Now()
+ 		upTotal, downTotal := t.Total()
++		up := max(0, upTotal-prevUp)
++		down := max(0, downTotal-prevDown)
++		prevUp, prevDown = upTotal, downTotal
+ 		if err := json.NewEncoder(buf).Encode(Traffic{
+ 			Up:        up,
+ 			Down:      down,
+diff --git a/tunnel/statistic/manager.go b/tunnel/statistic/manager.go
+index c69746d..cfe8ad5 100644
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -2,6 +2,7 @@ package statistic
+ 
+ import (
+ 	"os"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+@@ -21,20 +22,41 @@ func init() {
+ 		downloadTotal: atomic.NewInt64(0),
+ 		pid:           int32(os.Getpid()),
+ 	}
+-
+-	go DefaultManager.handle()
+ }
+ 
+ type Manager struct {
+-	connections   xsync.Map[string, Tracker]
+-	uploadTemp    atomic.Int64
+-	downloadTemp  atomic.Int64
+-	uploadBlip    atomic.Int64
+-	downloadBlip  atomic.Int64
+-	uploadTotal   atomic.Int64
+-	downloadTotal atomic.Int64
+-	pid           int32
+-	memory        uint64
++	connections    xsync.Map[string, Tracker]
++	uploadTemp     atomic.Int64
++	downloadTemp   atomic.Int64
++	uploadBlip     atomic.Int64
++	downloadBlip   atomic.Int64
++	uploadTotal    atomic.Int64
++	downloadTotal  atomic.Int64
++	pid            int32
++	memory         uint64
++	activityHookMu sync.RWMutex
++	activityHook   func()
++	activityLastNS atomic.Int64
++}
++
++func (m *Manager) SetActivityHook(fn func()) {
++	m.activityHookMu.Lock()
++	m.activityHook = fn
++	m.activityHookMu.Unlock()
++}
++
++func (m *Manager) noteActivity() {
++	now := time.Now().UnixNano()
++	last := m.activityLastNS.Load()
++	if now-last < int64(5*time.Second) || !m.activityLastNS.CompareAndSwap(last, now) {
++		return
++	}
++	m.activityHookMu.RLock()
++	fn := m.activityHook
++	m.activityHookMu.RUnlock()
++	if fn != nil {
++		fn()
++	}
+ }
+ 
+ func (m *Manager) Join(c Tracker) {
+@@ -61,15 +83,25 @@ func (m *Manager) Range(f func(c Tracker) bool) {
+ func (m *Manager) PushUploaded(size int64) {
+ 	m.uploadTemp.Add(size)
+ 	m.uploadTotal.Add(size)
++	if size > 0 {
++		m.noteActivity()
++	}
+ }
+ 
+ func (m *Manager) PushDownloaded(size int64) {
+ 	m.downloadTemp.Add(size)
+ 	m.downloadTotal.Add(size)
++	if size > 0 {
++		m.noteActivity()
++	}
+ }
+ 
+ func (m *Manager) Now() (up int64, down int64) {
+-	return m.uploadBlip.Load(), m.downloadBlip.Load()
++	up = m.uploadTemp.Swap(0)
++	down = m.downloadTemp.Swap(0)
++	m.uploadBlip.Store(up)
++	m.downloadBlip.Store(down)
++	return up, down
+ }
+ 
+ func (m *Manager) Total() (up, down int64) {
+diff --git a/tunnel/statistic/manager_test.go b/tunnel/statistic/manager_test.go
+new file mode 100644
+index 0000000..6834c35
+--- /dev/null
++++ b/tunnel/statistic/manager_test.go
+@@ -0,0 +1,34 @@
++package statistic
++
++import (
++	"sync/atomic"
++	"testing"
++)
++
++func TestManagerTracksTotalsAndActivityHookWithoutTicker(t *testing.T) {
++	m := &Manager{}
++	var hits atomic.Int32
++	m.SetActivityHook(func() {
++		hits.Add(1)
++	})
++
++	m.PushUploaded(128)
++	m.PushDownloaded(256)
++	m.PushDownloaded(64)
++
++	upTotal, downTotal := m.Total()
++	if upTotal != 128 || downTotal != 320 {
++		t.Fatalf("unexpected totals: up=%d down=%d", upTotal, downTotal)
++	}
++	upNow, downNow := m.Now()
++	if upNow != 128 || downNow != 320 {
++		t.Fatalf("unexpected Now(): up=%d down=%d", upNow, downNow)
++	}
++	upNext, downNext := m.Now()
++	if upNext != 0 || downNext != 0 {
++		t.Fatalf("expected zero delta after Now(), got up=%d down=%d", upNext, downNext)
++	}
++	if hits.Load() != 1 {
++		t.Fatalf("expected debounced single activity callback, got %d", hits.Load())
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 79c27bd..159f74f 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -14,6 +14,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/common/suspend"
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	"github.com/metacubex/mihomo/component/loopback"
+ 	"github.com/metacubex/mihomo/component/nat"
+@@ -68,6 +69,10 @@ var (
+ 	sniffingEnable    = false
+ 
+ 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
++
++	proxyFailHookMu sync.RWMutex
++	proxyFailHook   func()
++	proxyFailLastNS atomic.Int64
+ )
+ 
+ type tunnel struct{}
+@@ -134,6 +139,7 @@ func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
+ 
+ func OnSuspend() {
+ 	status.Store(Suspend)
++	suspend.Set(true)
+ }
+ 
+ func OnInnerLoading() {
+@@ -142,6 +148,34 @@ func OnInnerLoading() {
+ 
+ func OnRunning() {
+ 	status.Store(Running)
++	suspend.Set(false)
++}
++
++func SetProxyFailureHook(fn func()) {
++	proxyFailHookMu.Lock()
++	proxyFailHook = fn
++	proxyFailHookMu.Unlock()
++}
++
++func notifyProxyFailure(proxy C.ProxyAdapter) {
++	if proxy == nil {
++		return
++	}
++	switch proxy.Type() {
++	case C.Direct, C.Reject, C.RejectDrop, C.Pass, C.Compatible:
++		return
++	}
++	now := time.Now().UnixNano()
++	last := proxyFailLastNS.Load()
++	if now-last < int64(2*time.Second) || !proxyFailLastNS.CompareAndSwap(last, now) {
++		return
++	}
++	proxyFailHookMu.RLock()
++	fn := proxyFailHook
++	proxyFailHookMu.RUnlock()
++	if fn != nil {
++		fn()
++	}
+ }
+ 
+ func Status() TunnelStatus {
+@@ -641,6 +675,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ }
+ 
+ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
++	notifyProxyFailure(proxy)
+ 	if rule == nil {
+ 		log.Warnln("[%s] dial %s %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
+ 	} else {

@@ -63,7 +63,10 @@ fun OnDemandScreen(vm: AppViewModel, onBack: () -> Unit) {
     val settings by vm.appSettings.collectAsStateWithLifecycle()
     val ssid by vm.engine.ssid.collectAsStateWithLifecycle()
     var resumed by remember { mutableIntStateOf(0) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumed++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumed++
+        vm.engine.refreshSsid()
+    }
     val location = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         resumed++
         vm.engine.refreshSsid()

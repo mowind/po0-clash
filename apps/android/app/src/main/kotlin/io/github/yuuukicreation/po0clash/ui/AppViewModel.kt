@@ -92,14 +92,9 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                 engine.status.map { it.engine == EngineState.Running }.distinctUntilChanged(),
                 appSettings.map { it.autoCheckUpdate }.distinctUntilChanged(),
                 engine.networkRevision,
-            ) { _, enabled, _ -> enabled }.collect { enabled ->
-                if (enabled) updateRequests.trySend(Unit)
-            }
-        }
-        viewModelScope.launch {
-            while (true) {
-                delay(5 * 60 * 1000L)
-                if (appSettings.value.autoCheckUpdate) updateRequests.trySend(Unit)
+                engine.inForeground,
+            ) { _, enabled, _, foreground -> enabled && foreground }.collect { shouldCheck ->
+                if (shouldCheck) updateRequests.trySend(Unit)
             }
         }
         viewModelScope.launch {
@@ -107,7 +102,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                 delay(1200)
                 while (BUSY_UPDATE in _busy.value) delay(200)
                 val recent = updateSucceededAt?.let { SystemClock.elapsedRealtime() - it < 6 * 60 * 60 * 1000L } == true
-                if (appSettings.value.autoCheckUpdate && !recent) checkUpdate(userInitiated = false)
+                if (appSettings.value.autoCheckUpdate && engine.inForeground.value && !recent) checkUpdate(userInitiated = false)
             }
         }
     }

@@ -15,10 +15,10 @@ class RestoreReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        private const val INTERVAL = 60_000L
+        private const val INTERVAL = AlarmManager.INTERVAL_FIFTEEN_MINUTES
 
         fun arm(context: Context) {
-            context.getSystemService(AlarmManager::class.java).setRepeating(
+            context.getSystemService(AlarmManager::class.java).setInexactRepeating(
                 AlarmManager.ELAPSED_REALTIME,
                 SystemClock.elapsedRealtime() + INTERVAL,
                 INTERVAL,

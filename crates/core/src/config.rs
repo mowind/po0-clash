@@ -105,7 +105,7 @@ pub fn links_base(provider_path: &str, delay_url: &str) -> String {
   links:
     type: file
     path: '{provider_path}'
-    health-check: {{enable: true, url: '{delay_url}', interval: 600}}
+    health-check: {{enable: false, url: '{delay_url}', interval: 600}}
 proxy-groups:
   - {{name: PROXY, type: select, use: [links]}}
 rules:
@@ -248,7 +248,11 @@ pub fn render(base: &str, params: &Params) -> Result<String> {
     set(
         &mut root,
         "profile",
-        yaml("{store-selected: false, store-fake-ip: true}"),
+        yaml(if params.platform == Platform::Android {
+            "{store-selected: false, store-fake-ip: false}"
+        } else {
+            "{store-selected: false, store-fake-ip: true}"
+        }),
     );
     let mut geox = Mapping::new();
     geox.insert(key("geoip"), key(&options.geox_url.geoip));
@@ -602,7 +606,7 @@ fn tun(params: &Params) -> Mapping {
     match (params.platform, params.tun_fd, params.route_mode) {
         (Platform::Android, fd, _) => {
             set("enable", Value::Bool(fd.is_some()));
-            set("stack", stack(TunStack::Gvisor));
+            set("stack", stack(TunStack::System));
             set("file-descriptor", Value::from(fd.unwrap_or(0)));
             set("auto-route", Value::Bool(false));
             set("auto-detect-interface", Value::Bool(false));
@@ -883,8 +887,10 @@ rules:
             params(Platform::Android, RouteMode::SystemProxy, Some(42)),
         );
         assert_eq!(config["tun"]["enable"], Value::Bool(true));
+        assert_eq!(config["tun"]["stack"], key("system"));
         assert_eq!(config["tun"]["file-descriptor"], Value::from(42));
         assert_eq!(config["tun"]["auto-route"], Value::Bool(false));
+        assert_eq!(config["profile"]["store-fake-ip"], Value::Bool(false));
         assert_eq!(config["find-process-mode"], key("off"));
         assert_eq!(config["dns"]["enhanced-mode"], key("fake-ip"));
         assert_eq!(

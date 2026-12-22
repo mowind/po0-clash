@@ -1,6 +1,6 @@
 mod controller;
 #[cfg(target_os = "android")]
-mod inproc;
+pub mod inproc;
 mod monitor;
 #[cfg(not(target_os = "android"))]
 mod process;
@@ -356,6 +356,7 @@ impl Engine {
 
     pub fn take(&self) -> Option<Arc<Session>> {
         self.monitor.reset();
+        self.monitor.notify_wake();
         lock(&self.session).take()
     }
 

@@ -14,7 +14,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
-import android.text.format.Formatter
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -26,7 +25,6 @@ import io.github.yuuukicreation.po0clash.MainActivity
 import io.github.yuuukicreation.po0clash.R
 import io.github.yuuukicreation.po0clash.core.EngineState
 import io.github.yuuukicreation.po0clash.core.Status
-import io.github.yuuukicreation.po0clash.core.Traffic
 import io.github.yuuukicreation.po0clash.engine
 import io.github.yuuukicreation.po0clash.selected
 import io.github.yuuukicreation.po0clash.userMessage
@@ -34,11 +32,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.net.InetAddress
 
 class Po0VpnService : VpnService() {
@@ -55,20 +53,29 @@ class Po0VpnService : VpnService() {
     @Volatile
     private var shownNotificationKey: String? = null
 
+    private lateinit var notifications: NotificationManager
+
     override fun onCreate() {
         super.onCreate()
+        notifications = getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannels(
+            listOf(
+                NotificationChannel(CHANNEL_ID, getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    getString(R.string.notification_channel_alerts),
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ),
+            ),
+        )
         val engine = engine ?: return
         scope.launch {
-            combine(engine.status, engine.appSettings, engine.screenOn) { status, _, on -> status to on }.collectLatest { (status, on) ->
-                if (status.engine != EngineState.Running || !on) {
-                    if (foreground) notifyIfChanged(status)
-                    return@collectLatest
-                }
-                while (true) {
-                    val speed = withContext(Dispatchers.IO) { engine.core.traffic() }
-                    if (foreground) notifyIfChanged(status, speed)
-                    delay(1000)
-                }
+            combine(
+                engine.status,
+                engine.appSettings.map { it.notificationStopButton }.distinctUntilChanged(),
+                engine.vpnActive,
+            ) { status, _, _ -> status }.collectLatest { status ->
+                if (foreground) notifyIfChanged(status)
             }
         }
     }
@@ -271,31 +278,15 @@ class Po0VpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun notificationManager(): NotificationManager {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannels(
-            listOf(
-                NotificationChannel(CHANNEL_ID, getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW),
-                NotificationChannel(
-                    ALERT_CHANNEL_ID,
-                    getString(R.string.notification_channel_alerts),
-                    NotificationManager.IMPORTANCE_DEFAULT,
-                ),
-            ),
-        )
-        return manager
-    }
+    private fun notificationManager(): NotificationManager = notifications
 
     private data class NotificationContent(val text: String, val stopButton: Boolean)
 
-    private fun notificationContent(status: Status, speed: Traffic? = null): NotificationContent {
+    private fun notificationContent(status: Status): NotificationContent {
         val text = if (engine?.onExcludedWifi == true && engine?.vpnActive?.value == true) {
             getString(R.string.vpn_paused_wifi)
         } else when (val state = status.engine) {
-            EngineState.Running -> listOfNotNull(
-                status.currentNode?.let { getString(R.string.notification_running, it) } ?: getString(R.string.state_running),
-                speed?.let { "↑ ${rate(it.up)} ↓ ${rate(it.down)}" },
-            ).joinToString("  ")
+            EngineState.Running -> status.currentNode?.let { getString(R.string.notification_running, it) } ?: getString(R.string.state_running)
             EngineState.Starting, EngineState.Stopped -> getString(R.string.state_starting)
             is EngineState.Failed -> state.message
         }
@@ -303,7 +294,6 @@ class Po0VpnService : VpnService() {
     }
 
     private fun notification(content: NotificationContent): Notification {
-        notificationManager()
         val stop = PendingIntent.getService(
             this, 1, Intent(this, Po0VpnService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
         )
@@ -320,8 +310,8 @@ class Po0VpnService : VpnService() {
             .build()
     }
 
-    private fun notifyIfChanged(status: Status, speed: Traffic? = null) {
-        val content = notificationContent(status, speed)
+    private fun notifyIfChanged(status: Status) {
+        val content = notificationContent(status)
         val key = notificationKey(content)
         if (key == shownNotificationKey) return
         shownNotificationKey = key
@@ -329,8 +319,6 @@ class Po0VpnService : VpnService() {
     }
 
     private fun notificationKey(content: NotificationContent): String = "${content.text}|${content.stopButton}"
-
-    private fun rate(bytes: ULong) = Formatter.formatShortFileSize(this, bytes.toLong()) + "/s"
 
     private fun failureNotification(message: String): Notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_stat_po0)

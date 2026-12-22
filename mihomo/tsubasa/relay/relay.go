@@ -154,6 +154,10 @@ type Config struct {
 	// each stream that is written faster than the path carries. 0 is the
 	// stream layer's own (8 MB).
 	StreamSendBuffer int
+	DisableWayOutPoll     bool
+	IdlePowerSave         bool
+	TrafficGatedKeepalive bool
+	IdleKeepalive         time.Duration
 }
 
 func (c Config) reorderDepth() int {
@@ -1868,7 +1872,132 @@ type Client struct {
 
 	chain *Client // the client of the chain that carries this one's session, when this one runs it (NewCarriedClientVia)
 
+	activity activitySignal
+	suspend  suspendSignal
+
 	traffic // the application's bytes in and out
+}
+
+type activitySignal struct {
+	mu      sync.Mutex
+	ch      chan struct{}
+	waiting atomic.Bool
+	lastNS  atomic.Int64
+}
+
+func (a *activitySignal) init() {
+	a.mu.Lock()
+	if a.ch == nil {
+		a.ch = make(chan struct{})
+	}
+	a.mu.Unlock()
+	a.lastNS.Store(time.Now().UnixNano())
+}
+
+func (a *activitySignal) note() {
+	a.lastNS.Store(time.Now().UnixNano())
+	if !a.waiting.Load() {
+		return
+	}
+	a.mu.Lock()
+	if a.waiting.Swap(false) && a.ch != nil {
+		close(a.ch)
+		a.ch = make(chan struct{})
+	}
+	a.mu.Unlock()
+}
+
+func (a *activitySignal) waitChan() <-chan struct{} {
+	a.mu.Lock()
+	if a.ch == nil {
+		a.ch = make(chan struct{})
+	}
+	ch := a.ch
+	a.waiting.Store(true)
+	a.mu.Unlock()
+	return ch
+}
+
+func (a *activitySignal) idleFor() time.Duration {
+	last := a.lastNS.Load()
+	if last == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
+}
+
+type suspendSignal struct {
+	suspended atomic.Bool
+	mu        sync.Mutex
+	resumed   chan struct{}
+}
+
+func (s *suspendSignal) set(suspended bool) bool {
+	prev := s.suspended.Swap(suspended)
+	if prev == suspended {
+		return false
+	}
+	s.mu.Lock()
+	if !suspended && s.resumed != nil {
+		close(s.resumed)
+		s.resumed = nil
+	}
+	s.mu.Unlock()
+	return true
+}
+
+func (s *suspendSignal) is() bool {
+	return s.suspended.Load()
+}
+
+func (s *suspendSignal) wait(ctx context.Context) bool {
+	for s.suspended.Load() {
+		s.mu.Lock()
+		if !s.suspended.Load() {
+			s.mu.Unlock()
+			return ctx.Err() == nil
+		}
+		if s.resumed == nil {
+			s.resumed = make(chan struct{})
+		}
+		ch := s.resumed
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ch:
+		}
+	}
+	return ctx.Err() == nil
+}
+
+func (c *Client) noteActivity() {
+	c.activity.note()
+}
+
+func (c *Client) SetSuspended(suspended bool) {
+	changed := c.suspend.set(suspended)
+	if c.chain != nil {
+		c.chain.SetSuspended(suspended)
+	}
+	if changed && !suspended {
+		now := time.Now()
+		c.mu.Lock()
+		c.kaSent = time.Time{}
+		c.lastRX = now
+		c.mu.Unlock()
+		c.noteActivity()
+	}
+}
+
+func (c *Client) ActiveStreams() int {
+	c.streamMu.Lock()
+	cs := c.streams
+	c.streamMu.Unlock()
+	if cs == nil || cs.conn == nil {
+		return 0
+	}
+	return cs.conn.Stats().Streams
 }
 
 // traffic counts the application's bytes through a client.
@@ -2027,8 +2156,10 @@ func (c *Client) Start(ctx context.Context) error {
 		if cs.Logger == nil {
 			cs.Logger = c.cfg.Logger
 		}
+		cs.WaitActive = c.suspend.wait
 		c.cal = calib.New(cs, c.sendProbeReq, c.applyCalibration)
 	}
+	c.activity.init()
 	c.exp.paths = make(chan struct{})
 	var workers sync.WaitGroup
 	run := func(fn func()) {
@@ -2050,7 +2181,9 @@ func (c *Client) Start(ctx context.Context) error {
 	if c.cfg.Hop > 0 {
 		run(func() { c.hopLoop(ctx) })
 	}
-	run(func() { c.watchWayOut(ctx) })
+	if !c.cfg.DisableWayOutPoll {
+		run(func() { c.watchWayOut(ctx) })
+	}
 	run(func() { c.exploreLoop(ctx) })
 	if c.cal != nil {
 		run(func() { c.cal.Run(ctx) })
@@ -2375,6 +2508,13 @@ func (c *Client) ackLoop(ctx context.Context) {
 	every := c.cfg.ackTicks()
 	var lastPaths string
 	for n := 0; ; n++ {
+		if c.suspend.is() {
+			t.Stop()
+			if !c.suspend.wait(ctx) {
+				return
+			}
+			t.Reset(pathTick)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -2383,6 +2523,19 @@ func (c *Client) ackLoop(ctx context.Context) {
 			tun, l := c.tun, c.link
 			c.mu.Unlock()
 			if tun == nil || l == nil {
+				continue
+			}
+			if c.cfg.IdlePowerSave && !l.Busy() && !l.Received() && c.activity.idleFor() > 2*time.Second {
+				t.Stop()
+				ch := c.activity.waitChan()
+				if !l.Busy() && !l.Received() {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
+				}
+				t.Reset(pathTick)
 				continue
 			}
 			for _, w := range l.PathProbes() {
@@ -2540,6 +2693,15 @@ func (c *Client) fecLoops(ctx context.Context) {
 	defer flush.Stop()
 	defer adapt.Stop()
 	for {
+		if c.suspend.is() {
+			flush.Stop()
+			adapt.Stop()
+			if !c.suspend.wait(ctx) {
+				return
+			}
+			flush.Reset(c.cfg.FEC.flushInterval())
+			adapt.Reset(jittered(c.cfg.FEC.adaptInterval()))
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -2548,6 +2710,21 @@ func (c *Client) fecLoops(ctx context.Context) {
 			l, tun := c.link, c.tun
 			c.mu.Unlock()
 			if l == nil || tun == nil {
+				continue
+			}
+			if c.cfg.IdlePowerSave && !l.Busy() && c.activity.idleFor() > time.Second {
+				flush.Stop()
+				adapt.Stop()
+				ch := c.activity.waitChan()
+				if !l.Busy() {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
+				}
+				flush.Reset(c.cfg.FEC.flushInterval())
+				adapt.Reset(jittered(c.cfg.FEC.adaptInterval()))
 				continue
 			}
 			for _, w := range l.Flush() {
@@ -3038,6 +3215,7 @@ func (c *Client) drainOld(w wireConn, l *link.Link) {
 					_, _ = w.Write(r)
 				}
 			case link.EventStream:
+				c.noteActivity()
 				c.onStream(ev)
 			}
 		}
@@ -3083,33 +3261,41 @@ func (c *Client) failoverLoop(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
+		if c.suspend.is() {
+			t.Stop()
+			if !c.suspend.wait(ctx) {
+				return
+			}
+			t.Reset(time.Second)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			c.mu.Lock()
 			rx, tx, idx := c.lastRX, c.lastTX, c.serverIdx
-			// A client with nothing to send: the keepalive it sent, to a
-			// server that answers them, and nothing heard since. It asks
-			// again each second, since a line that loses much loses these
-			// too. Unanswered for as long as it takes to give a path up,
-			// and for no less than keepalives are apart -- an idle client
-			// is in no hurry, and each second is one more chance -- the
-			// session is gone at one end: the server was started again, or
-			// let the session go, and nothing but a new one brings back
-			// what others send this client. A new one with the same
-			// server: an idle client leaves the server it was set to to no
-			// other. Once for each keepalive.
 			waits := time.Duration(0)
 			if c.kaHeard == c.link && !c.kaSent.IsZero() && c.heard == c.kaAt {
 				waits = time.Since(c.kaSent)
 			}
+			kaPending := !c.kaSent.IsZero() && c.heard == c.kaAt
 			gone := waits > max(c.cfg.failover(), c.keepalive)
 			if gone {
 				c.kaSent = time.Time{}
 			}
 			c.mu.Unlock()
 			fo := c.cfg.failover()
+			if c.cfg.IdlePowerSave && !kaPending && (tx.IsZero() || time.Since(tx) >= 2*fo) {
+				t.Stop()
+				ch := c.activity.waitChan()
+				select {
+				case <-ctx.Done():
+					return
+				case <-ch:
+				}
+				t.Reset(time.Second)
+				continue
+			}
 			if gone {
 				c.cfg.logf("path %v: a keepalive unanswered for %v, reconnecting", c.servers[idx], waits.Round(time.Millisecond))
 				c.reconnect(false)
@@ -3263,6 +3449,7 @@ func (c *Client) pumpLocal(ctx context.Context) {
 		c.lastTX = time.Now()
 		l, tun := c.link, c.tun
 		c.mu.Unlock()
+		c.noteActivity()
 		var wires [][]byte
 		if cl.bare {
 			if w, ok := encodeBare(l, cl); ok {
@@ -3332,11 +3519,13 @@ func (c *Client) pumpWire(ctx context.Context) {
 			rb.Reset() // session changed: the peer's sequence space restarts at 0
 			rbLink = l.ID()
 		}
-		readWait := time.Second
 		if rb != nil && rb.Pending() > 0 {
-			readWait = c.cfg.reorderHold() // wake soon to release a timed-out gap
+			_ = tun.SetReadDeadline(time.Now().Add(c.cfg.reorderHold()))
+		} else if c.cfg.IdlePowerSave {
+			_ = tun.SetReadDeadline(time.Time{})
+		} else {
+			_ = tun.SetReadDeadline(time.Now().Add(time.Second))
 		}
-		_ = tun.SetReadDeadline(time.Now().Add(readWait))
 		c.mu.Lock()
 		replaced := c.tun != tun
 		c.mu.Unlock()
@@ -3383,6 +3572,7 @@ func (c *Client) pumpWire(ctx context.Context) {
 		for _, ev := range evs {
 			switch ev.Type {
 			case link.EventData:
+				c.noteActivity()
 				if rb != nil && ev.Ordered {
 					deliver(rb.Push(ev.Seq, ev.Data, now))
 					deliver(rb.Flush(now)) // release a timed-out gap even under steady traffic (parity with deliverUp)
@@ -3420,6 +3610,7 @@ func (c *Client) pumpWire(ctx context.Context) {
 				// segment is one hop past our own (Hop 0), so it is absolute hop 1+.
 				c.recordHop(1+ev.Status.Hop, ev.Status)
 			case link.EventStream:
+				c.noteActivity()
 				c.onStream(ev)
 			}
 		}
@@ -3488,24 +3679,73 @@ func (c *Client) respondProbeReq(tun wireConn, l *link.Link, gen uint32, specs [
 }
 
 func (c *Client) keepaliveLoop(ctx context.Context) {
-	t := time.NewTimer(jittered(c.keepalive)) // a drawn beat, not a fixed one
+	t := time.NewTimer(jittered(c.keepalive))
 	defer t.Stop()
 	for {
+		if c.suspend.is() {
+			t.Stop()
+			if !c.suspend.wait(ctx) {
+				return
+			}
+			t.Reset(jittered(c.keepalive))
+		}
+		if c.cfg.TrafficGatedKeepalive {
+			c.mu.Lock()
+			tx := c.lastTX
+			c.mu.Unlock()
+			activeWindow := 2 * c.cfg.failover()
+			if tx.IsZero() || time.Since(tx) >= activeWindow {
+				t.Stop()
+				ch := c.activity.waitChan()
+				if c.cfg.IdleKeepalive <= 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
+					t.Reset(jittered(c.keepalive))
+					continue
+				}
+				idleTimer := time.NewTimer(jittered(c.cfg.IdleKeepalive))
+				select {
+				case <-ctx.Done():
+					idleTimer.Stop()
+					return
+				case <-ch:
+					idleTimer.Stop()
+					t.Reset(jittered(c.keepalive))
+					continue
+				case <-idleTimer.C:
+				}
+				if c.suspend.is() {
+					continue
+				}
+				c.sendKeepalive()
+				continue
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			t.Reset(jittered(c.keepalive))
-			c.mu.Lock()
-			tun, l := c.tun, c.link
-			if c.kaSent.IsZero() || c.heard != c.kaAt { // else the one before it still waits (failoverLoop)
-				c.kaSent, c.kaAt = time.Now(), c.heard
+			if c.suspend.is() {
+				continue
 			}
-			c.mu.Unlock()
-			if tun != nil && l != nil {
-				_, _ = tun.Write(l.Keepalive())
-			}
+			c.sendKeepalive()
 		}
+	}
+}
+
+func (c *Client) sendKeepalive() {
+	c.mu.Lock()
+	tun, l := c.tun, c.link
+	if c.kaSent.IsZero() || c.heard != c.kaAt {
+		c.kaSent, c.kaAt = time.Now(), c.heard
+	}
+	c.mu.Unlock()
+	if tun != nil && l != nil {
+		_, _ = tun.Write(l.Keepalive())
 	}
 }
 

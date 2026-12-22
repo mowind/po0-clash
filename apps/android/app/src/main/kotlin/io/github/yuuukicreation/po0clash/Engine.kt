@@ -1,5 +1,6 @@
 package io.github.yuuukicreation.po0clash
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.Application
@@ -16,6 +17,7 @@ import android.net.VpnService
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
@@ -79,6 +81,17 @@ class Engine(private val app: Application) {
     private val launchDone = AtomicBoolean(false)
     private val _screenOn = MutableStateFlow(true)
     val screenOn = _screenOn.asStateFlow()
+    private val _inForeground = MutableStateFlow(false)
+    val inForeground = _inForeground.asStateFlow()
+    private val _suspended = MutableStateFlow(false)
+    val suspended = _suspended.asStateFlow()
+    private val powerLock = Any()
+    private var lastMonitorActive: Boolean? = null
+    private var lastCoreActive: Boolean? = null
+    private var lastCoreSuspended: Boolean? = null
+    @Volatile
+    private var exitIpStale = false
+    private var wifiCallback: WifiCallback? = null
 
     @Volatile
     private var restoring = false
@@ -146,12 +159,13 @@ class Engine(private val app: Application) {
                 scope.launch(serial) { refresh(change) }
             }
         })
-        scheduleExitIp(0)
+        watchForeground()
         watchNetwork()
         watchWifi()
         watchScreen()
         watchLaunch()
         restoreConnection()
+        scheduleExitIp(0)
     }
 
     fun restoreConnection() {
@@ -248,6 +262,11 @@ class Engine(private val app: Application) {
 
     private fun scheduleExitIp(delayMillis: Long = 1000) {
         exitJob?.cancel()
+        if (!_inForeground.value || !_screenOn.value || _suspended.value) {
+            exitIpStale = true
+            return
+        }
+        exitIpStale = false
         _exitIp.value = null
         exitJob = scope.launch {
             delay(delayMillis)
@@ -352,25 +371,39 @@ class Engine(private val app: Application) {
 
     private fun watchWifi() {
         val connectivity = app.getSystemService(ConnectivityManager::class.java)
-        @Suppress("DEPRECATION")
-        val current = connectivity.allNetworks.firstOrNull { network ->
-            connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        scope.launch {
+            appSettings.collect { settings ->
+                val needed = settings.excludedSsids.isNotEmpty()
+                if (needed && wifiCallback == null) {
+                    @Suppress("DEPRECATION")
+                    val current = connectivity.allNetworks.firstOrNull { network ->
+                        connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    }
+                    wifi = current
+                    _wifiPresent.value = current != null
+                    val info = if (Build.VERSION.SDK_INT >= 31 && current != null) {
+                        connectivity.getNetworkCapabilities(current)?.transportInfo as? WifiInfo
+                    } else {
+                        null
+                    }
+                    wifiChanged(info?.ssid ?: legacySsid())
+                    val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+                    val callback = if (Build.VERSION.SDK_INT >= 31) {
+                        WifiCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO)
+                    } else {
+                        WifiCallback()
+                    }
+                    wifiCallback = callback
+                    runCatching { connectivity.registerNetworkCallback(request, callback) }
+                } else if (!needed && wifiCallback != null) {
+                    wifiCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+                    wifiCallback = null
+                    wifi = null
+                    _wifiPresent.value = false
+                    wifiChanged(null)
+                }
+            }
         }
-        wifi = current
-        _wifiPresent.value = current != null
-        val info = if (Build.VERSION.SDK_INT >= 31 && current != null) {
-            connectivity.getNetworkCapabilities(current)?.transportInfo as? WifiInfo
-        } else {
-            null
-        }
-        wifiChanged(info?.ssid ?: legacySsid())
-        val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-        val callback = if (Build.VERSION.SDK_INT >= 31) {
-            WifiCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO)
-        } else {
-            WifiCallback()
-        }
-        connectivity.registerNetworkCallback(request, callback)
         scope.launch {
             combine(_ssid, _wifiPresent, appSettings, vpnActive) { ssid, present, settings, active ->
                 active to shouldPauseForWifi(present, ssid, settings.excludedSsids)
@@ -381,7 +414,17 @@ class Engine(private val app: Application) {
     }
 
     fun refreshSsid() {
-        if (wifi != null && Build.VERSION.SDK_INT < 31) wifiChanged(legacySsid())
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        val current = wifi ?: connectivity.allNetworks.firstOrNull { network ->
+            connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+        val info = if (Build.VERSION.SDK_INT >= 31 && current != null) {
+            connectivity.getNetworkCapabilities(current)?.transportInfo as? WifiInfo
+        } else {
+            null
+        }
+        wifiChanged(info?.ssid ?: if (current != null) legacySsid() else null)
     }
 
     @Suppress("DEPRECATION")
@@ -423,22 +466,82 @@ class Engine(private val app: Application) {
         scheduleExitIp()
     }
 
+    private fun watchForeground() {
+        app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            private var started = 0
+
+            override fun onActivityStarted(activity: Activity) {
+                started++
+                if (!_inForeground.value) {
+                    _inForeground.value = true
+                    syncPowerState()
+                    if (exitIpStale) scheduleExitIp(0)
+                }
+            }
+
+            override fun onActivityStopped(activity: Activity) {
+                started = (started - 1).coerceAtLeast(0)
+                if (started == 0 && _inForeground.value) {
+                    _inForeground.value = false
+                    syncPowerState()
+                }
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityResumed(activity: Activity) {}
+            override fun onActivityPaused(activity: Activity) {}
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(activity: Activity) {}
+        })
+    }
+
     private fun watchScreen() {
+        val power = app.getSystemService(PowerManager::class.java)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                val on = intent.action == Intent.ACTION_SCREEN_ON
-                _screenOn.value = on
-                scope.launch { core.setActive(on) }
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_ON -> _screenOn.value = true
+                    Intent.ACTION_SCREEN_OFF -> _screenOn.value = false
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> _suspended.value = power.isDeviceIdleMode
+                }
+                syncPowerState()
+                if (_screenOn.value && _inForeground.value && !_suspended.value && exitIpStale) {
+                    scheduleExitIp(0)
+                }
             }
         }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         }
         ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        val interactive = app.getSystemService(PowerManager::class.java).isInteractive
-        _screenOn.value = interactive
-        scope.launch { core.setActive(interactive) }
+        _screenOn.value = power.isInteractive
+        _suspended.value = power.isDeviceIdleMode
+        syncPowerState()
+    }
+
+    private fun syncPowerState() {
+        scope.launch(serial) {
+            val screen = _screenOn.value
+            val suspended = _suspended.value
+            val monitor = _inForeground.value && screen && !suspended
+            synchronized(powerLock) {
+                if (lastCoreSuspended != suspended) {
+                    lastCoreSuspended = suspended
+                    core.setSuspended(suspended)
+                }
+                val activeChanged = lastCoreActive != screen
+                if (activeChanged) {
+                    lastCoreActive = screen
+                    core.setActive(screen)
+                }
+                if (activeChanged || lastMonitorActive != monitor) {
+                    lastMonitorActive = monitor
+                    core.setMonitorActive(monitor)
+                }
+            }
+        }
     }
 }
 

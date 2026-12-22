@@ -44,6 +44,8 @@ type Settings struct {
 	MinWire      int           // smallest size the bisection will probe
 	MaxWire      int           // largest legal wire size (PMTU cap / ceiling)
 	DiscoverMTU  bool          // also probe for the largest non-fragmenting wire size
+	Once         bool          // stop after the first successful calibration
+	WaitActive   func(context.Context) bool
 	Logger       *log.Logger
 }
 
@@ -200,8 +202,14 @@ func (c *Calibrator) OnProbe(gen uint32, size int) {
 func (c *Calibrator) Run(ctx context.Context) {
 	retry := retryAfter
 	for {
+		if c.s.WaitActive != nil && !c.s.WaitActive(ctx) {
+			return
+		}
 		wait := c.nextInterval()
 		if c.runOnce(ctx) {
+			if c.s.Once {
+				return
+			}
 			retry = retryAfter
 		} else {
 			if retry < wait {
@@ -209,10 +217,12 @@ func (c *Calibrator) Run(ctx context.Context) {
 			}
 			retry *= 2
 		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 	}
 }

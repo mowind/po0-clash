@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,11 @@ const KEPT: usize = 500;
 #[derive(Default)]
 pub struct Monitor {
     inactive: AtomicBool,
+    suspended: AtomicBool,
     traffic_wanted: AtomicBool,
     only_proxy: AtomicBool,
+    wake_mu: Mutex<u64>,
+    wake_cv: Condvar,
     log_level: Mutex<LogLevel>,
     traffic: Mutex<VecDeque<Traffic>>,
     memory: AtomicU64,
@@ -70,29 +73,71 @@ impl Monitor {
         let (monitor, controller, stop) = (self.clone(), controller.clone(), stop.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
+                if !monitor.should_poll_connections() {
+                    monitor.wait_until_change(stop.as_ref(), |m| m.should_poll_connections());
+                    continue;
+                }
                 let _ = monitor.poll(&controller, &stop);
-                let pause = if monitor.inactive.load(Ordering::Relaxed)
-                    && !monitor.only_proxy.load(Ordering::Relaxed)
-                {
-                    5
-                } else {
-                    1
-                };
-                thread::sleep(Duration::from_secs(pause));
+                monitor.wait_timeout(Duration::from_secs(1), stop.as_ref());
             }
         });
     }
 
+    pub fn notify_wake(&self) {
+        let mut seq = lock(&self.wake_mu);
+        *seq = seq.wrapping_add(1);
+        self.wake_cv.notify_all();
+    }
+
+    fn wait_until_change(&self, stop: &AtomicBool, ready: impl Fn(&Self) -> bool) {
+        let mut guard = lock(&self.wake_mu);
+        while !stop.load(Ordering::SeqCst) && !ready(self) {
+            guard = self
+                .wake_cv
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn wait_timeout(&self, duration: Duration, stop: &AtomicBool) {
+        let guard = lock(&self.wake_mu);
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let seq = *guard;
+        let _ = self
+            .wake_cv
+            .wait_timeout_while(guard, duration, |cur| {
+                *cur == seq && !stop.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    fn should_poll_connections(&self) -> bool {
+        if self.suspended.load(Ordering::Relaxed) {
+            return false;
+        }
+        !self.inactive.load(Ordering::Relaxed)
+            || (self.traffic_wanted.load(Ordering::Relaxed)
+                && self.only_proxy.load(Ordering::Relaxed))
+    }
+
     fn active_path(&self, path: &str) -> Option<String> {
-        (!self.inactive.load(Ordering::Relaxed)).then(|| path.to_owned())
+        (!self.suspended.load(Ordering::Relaxed) && !self.inactive.load(Ordering::Relaxed))
+            .then(|| path.to_owned())
     }
 
     fn traffic_path(&self) -> Option<String> {
-        (!self.inactive.load(Ordering::Relaxed) || self.traffic_wanted.load(Ordering::Relaxed))
-            .then(|| "/traffic".to_owned())
+        (!self.suspended.load(Ordering::Relaxed)
+            && (!self.inactive.load(Ordering::Relaxed)
+                || self.traffic_wanted.load(Ordering::Relaxed)))
+        .then(|| "/traffic".to_owned())
     }
 
     fn logs_path(&self) -> Option<String> {
+        if self.suspended.load(Ordering::Relaxed) {
+            return None;
+        }
         let level = *lock(&self.log_level);
         (level != LogLevel::Silent).then(|| format!("/logs?level={}", level.as_str()))
     }
@@ -108,18 +153,21 @@ impl Monitor {
         let (monitor, controller, stop) = (self.clone(), controller.clone(), stop.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
-                if let Some(current) = path(&monitor) {
-                    let done = AtomicBool::new(false);
-                    let _ = controller.stream(&current, &done, |line| {
-                        if stop.load(Ordering::SeqCst) || path(&monitor).as_ref() != Some(&current)
-                        {
-                            done.store(true, Ordering::SeqCst);
-                        } else if let Ok(value) = serde_json::from_str::<Value>(line) {
-                            on_value(&monitor, &value);
-                        }
-                    });
+                let Some(current) = path(&monitor) else {
+                    monitor.wait_until_change(stop.as_ref(), |m| path(m).is_some());
+                    continue;
+                };
+                let done = AtomicBool::new(false);
+                let _ = controller.stream(&current, &done, |line| {
+                    if stop.load(Ordering::SeqCst) || path(&monitor).as_ref() != Some(&current) {
+                        done.store(true, Ordering::SeqCst);
+                    } else if let Ok(value) = serde_json::from_str::<Value>(line) {
+                        on_value(&monitor, &value);
+                    }
+                });
+                if !stop.load(Ordering::SeqCst) && path(&monitor).is_some() {
+                    monitor.wait_timeout(Duration::from_secs(1), stop.as_ref());
                 }
-                thread::sleep(Duration::from_secs(1));
             }
         });
     }
@@ -180,11 +228,17 @@ impl Monitor {
     pub fn set_only_proxy(&self, only_proxy: bool) {
         if self.only_proxy.swap(only_proxy, Ordering::Relaxed) != only_proxy {
             lock(&self.traffic).clear();
+            self.notify_wake();
         }
     }
 
     pub fn set_log_level(&self, level: LogLevel) {
-        *lock(&self.log_level) = level;
+        let mut current = lock(&self.log_level);
+        if *current != level {
+            *current = level;
+            drop(current);
+            self.notify_wake();
+        }
     }
 
     #[cfg(test)]
@@ -198,11 +252,21 @@ impl Monitor {
     }
 
     pub fn set_active(&self, active: bool) {
-        self.inactive.store(!active, Ordering::Relaxed);
+        if self.inactive.swap(!active, Ordering::Relaxed) == active {
+            self.notify_wake();
+        }
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        if self.suspended.swap(suspended, Ordering::Relaxed) != suspended {
+            self.notify_wake();
+        }
     }
 
     pub fn set_traffic_active(&self, active: bool) {
-        self.traffic_wanted.store(active, Ordering::Relaxed);
+        if self.traffic_wanted.swap(active, Ordering::Relaxed) != active {
+            self.notify_wake();
+        }
     }
 
     pub fn traffic(&self) -> Traffic {
@@ -455,6 +519,15 @@ mod tests {
         assert_eq!(monitor.active_path("/memory"), None);
         monitor.set_traffic_active(false);
         assert_eq!(monitor.traffic_path(), None);
+        assert!(!monitor.should_poll_connections());
+        monitor.set_only_proxy(true);
+        assert!(!monitor.should_poll_connections());
+        monitor.set_traffic_active(true);
+        assert!(monitor.should_poll_connections());
+        monitor.set_suspended(true);
+        assert!(!monitor.should_poll_connections());
+        assert_eq!(monitor.traffic_path(), None);
+        assert_eq!(monitor.active_path("/memory"), None);
     }
 
     #[test]

@@ -1497,6 +1497,10 @@ impl Po0Core {
         self.inner.set_traffic_active(active);
     }
 
+    pub fn set_suspended(&self, suspended: bool) {
+        self.inner.set_suspended(suspended);
+    }
+
     pub fn export_diagnostics(&self, path: String) -> Result<()> {
         Ok(self.inner.export_diagnostics(PathBuf::from(path))?)
     }

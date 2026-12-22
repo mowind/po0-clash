@@ -223,13 +223,16 @@ private const val HISTORY = 60
 private fun SpeedChart(history: List<Traffic>, upload: Boolean, modifier: Modifier = Modifier) {
     val color = if (upload) palette.accent.copy(alpha = 0.45f) else palette.accent
     val reduce = LocalReduceMotion.current
-    val progress = remember(history, reduce) { Animatable(if (reduce || history.size < 2) 1f else 0f) }
-    LaunchedEffect(progress) { progress.animateTo(1f, tween(1000, easing = LinearEasing)) }
+    fun rate(traffic: Traffic) = if (upload) traffic.up else traffic.down
+    val active = history.size >= 2 && history.takeLast(2).any { rate(it) > 0uL }
+    val progress = remember(history, reduce, active) { Animatable(if (reduce || !active) 1f else 0f) }
+    LaunchedEffect(progress, active) {
+        if (!reduce && active) progress.animateTo(1f, tween(1000, easing = LinearEasing))
+    }
     Canvas(modifier) {
         val stroke = 2.dp.toPx()
         val bottom = size.height + stroke
         if (history.size < 2) return@Canvas
-        fun rate(traffic: Traffic) = if (upload) traffic.up else traffic.down
         val top = maxOf(history.maxOf { rate(it) }.toFloat() * 1.1f, 8192f)
         val step = size.width / (HISTORY - 2)
         val start = size.width - step * (history.size - 1) + step * (1f - progress.value)

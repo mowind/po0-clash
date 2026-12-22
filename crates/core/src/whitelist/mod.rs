@@ -2,7 +2,7 @@ mod client;
 mod route;
 mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,11 @@ const GGY_REQUEST: &str = "https://www.guguyun.com/f/whitelist";
 const PO0_INTERVAL: Duration = Duration::from_secs(5);
 const GGY_INTERVAL: Duration = Duration::from_secs(11);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const PIGGYBACK_WINDOW: Duration = Duration::from_secs(30);
+const COALESCE_WINDOW: Duration = Duration::from_secs(1);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const FAILURE_TRIGGER_COOLDOWN: Duration = Duration::from_secs(2);
 pub const DEFAULT_INTERVAL_SECS: u32 = 5;
 const BAD_SLOT: &str = "slot must be 0, 1, 2, 3, or 4";
 
@@ -348,8 +353,14 @@ struct Shared {
     settings: Mutex<WhitelistSettings>,
     results: Mutex<HashMap<String, WhitelistResult>>,
     results_path: PathBuf,
+    smart_power: bool,
     active: AtomicBool,
+    suspended: AtomicBool,
+    engine_running: AtomicBool,
     stopped: AtomicBool,
+    traffic_until: Mutex<Option<Instant>>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    last_failure_trigger: Mutex<Option<Instant>>,
     transport: Transport,
     requests: RwLock<()>,
     route: RouteFn,
@@ -360,6 +371,16 @@ impl Shared {
     fn with_route<T>(&self, request: impl FnOnce(RequestRoute) -> T) -> T {
         let _requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
         request((self.route)())
+    }
+
+    fn can_piggyback_poll(&self, now: Instant) -> bool {
+        if !self.smart_power {
+            return true;
+        }
+        if !self.engine_running.load(Ordering::Relaxed) {
+            return false;
+        }
+        lock(&self.traffic_until).is_some_and(|until| now < until)
     }
 }
 
@@ -374,6 +395,7 @@ struct Lane {
 struct Wake {
     pending: bool,
     reset_failures: bool,
+    traffic_hint: bool,
 }
 
 /// Keeps the current exit whitelisted for as long as the app runs, whether or not the proxy
@@ -389,10 +411,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Whitelist {
-    /// Last results are kept in `results_path` so a restarted app shows them before its first round.
+    #[cfg(test)]
     pub fn start(
         settings: WhitelistSettings,
         results_path: PathBuf,
+        route: RouteFn,
+        notify: NotifyFn,
+    ) -> Self {
+        Self::start_with_power(settings, results_path, false, route, notify)
+    }
+
+    pub fn start_with_power(
+        settings: WhitelistSettings,
+        results_path: PathBuf,
+        smart_power: bool,
         route: RouteFn,
         notify: NotifyFn,
     ) -> Self {
@@ -404,8 +436,13 @@ impl Whitelist {
             settings: Mutex::new(settings),
             results: Mutex::new(results),
             results_path,
+            smart_power,
             active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
             transport: Transport::default(),
             requests: RwLock::new(()),
             route,
@@ -491,8 +528,54 @@ impl Whitelist {
 
     pub fn set_active(&self, active: bool) {
         if self.shared.active.swap(active, Ordering::SeqCst) != active && active {
-            self.kick(false);
+            if self.shared.smart_power {
+                self.notify_traffic();
+            } else {
+                self.kick(false);
+            }
         }
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        if self.shared.suspended.swap(suspended, Ordering::SeqCst) != suspended && !suspended {
+            self.notify_traffic();
+        }
+    }
+
+    pub fn set_engine_running(&self, running: bool) {
+        if self.shared.engine_running.swap(running, Ordering::SeqCst) != running {
+            if running {
+                self.kick(false);
+            } else {
+                *lock(&self.shared.traffic_until) = None;
+                self.notify_traffic();
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn on_traffic_activity(&self) {
+        if !self.shared.smart_power || self.shared.suspended.load(Ordering::Relaxed) {
+            return;
+        }
+        *lock(&self.shared.traffic_until) = Some(Instant::now() + PIGGYBACK_WINDOW);
+        self.notify_traffic();
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn on_proxy_failure(&self) {
+        if self.shared.suspended.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = lock(&self.shared.last_failure_trigger);
+            if last.is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TRIGGER_COOLDOWN) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.kick(false);
     }
 
     pub fn stop(&self) {
@@ -505,6 +588,14 @@ impl Whitelist {
             .requests
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify_traffic(&self) {
+        for lane in &self.lanes {
+            let mut wake = lock(&lane.wake);
+            wake.traffic_hint = true;
+            lane.signal.notify_all();
+        }
     }
 
     fn kick(&self, reset_failures: bool) {
@@ -528,7 +619,7 @@ fn describe(entry: &EntryRecord) -> Option<Secret> {
 }
 
 fn entries_of(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, Secret)>> {
-    if !shared.active.load(Ordering::SeqCst) {
+    if !shared.active.load(Ordering::SeqCst) || shared.suspended.load(Ordering::SeqCst) {
         return None;
     }
     let settings = lock(&shared.settings);
@@ -555,6 +646,9 @@ fn poll_all(shared: &Shared, entries: &[(EntryRecord, Secret)]) -> Vec<client::P
             transport: &shared.transport,
             route,
         };
+        if entries.len() == 1 {
+            return vec![client.poll(&entries[0].1)];
+        }
         thread::scope(|scope| {
             let handles: Vec<_> = entries
                 .iter()
@@ -596,6 +690,8 @@ fn store_round(
 fn run(shared: &Shared, lane: &Lane) {
     let mut failures = 0u32;
     let mut due = Instant::now();
+    let mut initial = true;
+    let mut forced = false;
     let mut signatures: HashMap<String, String> = HashMap::new();
     loop {
         {
@@ -604,21 +700,26 @@ fn run(shared: &Shared, lane: &Lane) {
                 if shared.stopped.load(Ordering::SeqCst) {
                     return;
                 }
+                wake.traffic_hint = false;
                 if wake.pending {
                     wake.pending = false;
                     if std::mem::take(&mut wake.reset_failures) {
                         failures = 0;
                     }
                     due = Instant::now();
+                    forced = true;
                 }
                 let runnable = entries_of(shared, lane.kind).is_some();
                 let now = Instant::now();
-                if runnable && now >= due {
+                let allowed = initial || forced || failures > 0 || shared.can_piggyback_poll(now);
+                if runnable && allowed && now >= due {
+                    initial = false;
+                    forced = false;
                     break;
                 }
-                wake = if runnable {
+                wake = if runnable && allowed {
                     lane.signal
-                        .wait_timeout(wake, due - now)
+                        .wait_timeout(wake, due.saturating_duration_since(now))
                         .unwrap_or_else(PoisonError::into_inner)
                         .0
                 } else {
@@ -641,10 +742,13 @@ fn run(shared: &Shared, lane: &Lane) {
     }
 }
 
-/// Each po0 entry has its own due time and failure count. The lane wakes for the soonest one.
+/// Each po0 entry has its own due time and failure count. In smart-power mode pinned slots
+/// skip periodic polling after succeeding and unpinned slots piggyback on active traffic.
 fn run_po0(shared: &Shared, lane: &Lane) {
     let mut failures: HashMap<String, u32> = HashMap::new();
     let mut due: HashMap<String, Instant> = HashMap::new();
+    let mut forced: HashSet<String> = HashSet::new();
+    let mut settled_pinned: HashSet<String> = HashSet::new();
     let mut signatures: HashMap<String, String> = HashMap::new();
     loop {
         let ready = {
@@ -653,6 +757,7 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                 if shared.stopped.load(Ordering::SeqCst) {
                     return;
                 }
+                wake.traffic_hint = false;
                 if wake.pending {
                     wake.pending = false;
                     let reset = std::mem::take(&mut wake.reset_failures);
@@ -662,6 +767,8 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                             if reset {
                                 failures.insert(entry.id.clone(), 0);
                             }
+                            settled_pinned.remove(&entry.id);
+                            forced.insert(entry.id.clone());
                             due.insert(entry.id.clone(), now);
                         }
                     }
@@ -675,16 +782,69 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                 };
                 failures.retain(|id, _| entries.iter().any(|(entry, _)| entry.id == *id));
                 due.retain(|id, _| entries.iter().any(|(entry, _)| entry.id == *id));
+                forced.retain(|id| entries.iter().any(|(entry, _)| entry.id == *id));
+                settled_pinned.retain(|id| {
+                    entries
+                        .iter()
+                        .any(|(entry, secret)| entry.id == *id && secret.slot.is_some())
+                });
                 let now = Instant::now();
-                for (entry, _) in &entries {
-                    due.entry(entry.id.clone()).or_insert(now);
+                let piggyback = shared.can_piggyback_poll(now);
+                for (entry, secret) in &entries {
+                    if shared.smart_power
+                        && secret.slot.is_some()
+                        && settled_pinned.contains(&entry.id)
+                    {
+                        continue;
+                    }
+                    if !due.contains_key(&entry.id) {
+                        forced.insert(entry.id.clone());
+                        due.insert(entry.id.clone(), now);
+                    }
                 }
-                let next = due.values().copied().min().unwrap_or(now);
+                let eligible = |entry: &EntryRecord, secret: &Secret| -> bool {
+                    if !shared.smart_power {
+                        return true;
+                    }
+                    if forced.contains(&entry.id)
+                        || failures.get(&entry.id).copied().unwrap_or(0) > 0
+                    {
+                        return true;
+                    }
+                    if secret.slot.is_some() {
+                        return !settled_pinned.contains(&entry.id);
+                    }
+                    piggyback
+                };
+                let next = entries
+                    .iter()
+                    .filter(|(entry, secret)| eligible(entry, secret))
+                    .filter_map(|(entry, _)| due.get(&entry.id).copied())
+                    .min();
+                let Some(next) = next else {
+                    wake = lane
+                        .signal
+                        .wait(wake)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
                 if now >= next {
-                    break entries
+                    let cutoff = if shared.smart_power {
+                        now + COALESCE_WINDOW
+                    } else {
+                        now
+                    };
+                    let batch: Vec<_> = entries
                         .into_iter()
-                        .filter(|(entry, _)| due.get(&entry.id).is_some_and(|at| *at <= now))
-                        .collect::<Vec<_>>();
+                        .filter(|(entry, secret)| {
+                            eligible(entry, secret)
+                                && due.get(&entry.id).is_some_and(|at| *at <= cutoff)
+                        })
+                        .collect();
+                    for (entry, _) in &batch {
+                        forced.remove(&entry.id);
+                    }
+                    break batch;
                 }
                 wake = lane
                     .signal
@@ -698,7 +858,7 @@ fn run_po0(shared: &Shared, lane: &Lane) {
         }
         let polled = poll_all(shared, &ready);
         let now = Instant::now();
-        for ((entry, _), polled) in ready.iter().zip(&polled) {
+        for ((entry, secret), polled) in ready.iter().zip(&polled) {
             let count = failures.get(&entry.id).copied().unwrap_or(0);
             let next_failures = if polled.result.outcome == WhitelistOutcome::Error {
                 count + 1
@@ -706,10 +866,16 @@ fn run_po0(shared: &Shared, lane: &Lane) {
                 0
             };
             failures.insert(entry.id.clone(), next_failures);
-            due.insert(
-                entry.id.clone(),
-                now + next_delay(next_failures, entry_interval(entry)),
-            );
+            if shared.smart_power && secret.slot.is_some() && next_failures == 0 {
+                settled_pinned.insert(entry.id.clone());
+                due.remove(&entry.id);
+            } else {
+                settled_pinned.remove(&entry.id);
+                due.insert(
+                    entry.id.clone(),
+                    now + next_delay(next_failures, entry_interval(entry)),
+                );
+            }
         }
         store_round(shared, lane, &ready, &polled, &mut signatures);
     }
@@ -904,8 +1070,13 @@ mod tests {
             settings: Mutex::default(),
             results: Mutex::default(),
             results_path: PathBuf::new(),
+            smart_power: false,
             active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
             transport: Transport::default(),
             requests: RwLock::new(()),
             route: Box::new(|| RequestRoute::Direct),
@@ -972,6 +1143,58 @@ mod tests {
                 "po0-direct"
             );
         });
+        whitelist.stop();
+    }
+
+    #[test]
+    fn smart_power_gates_piggyback_and_suspends_cleanly() {
+        let shared = Shared {
+            settings: Mutex::default(),
+            results: Mutex::default(),
+            results_path: PathBuf::new(),
+            smart_power: true,
+            active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
+            transport: Transport::default(),
+            requests: RwLock::new(()),
+            route: Box::new(|| RequestRoute::Direct),
+            notify: Box::new(|| {}),
+        };
+        let now = Instant::now();
+        assert!(!shared.can_piggyback_poll(now));
+        shared.engine_running.store(true, Ordering::SeqCst);
+        assert!(!shared.can_piggyback_poll(now));
+        *lock(&shared.traffic_until) = Some(now + Duration::from_secs(10));
+        assert!(shared.can_piggyback_poll(now));
+        assert!(!shared.can_piggyback_poll(now + Duration::from_secs(11)));
+        shared.suspended.store(true, Ordering::SeqCst);
+        assert!(entries_of(&shared, WhitelistKind::Po0).is_none());
+    }
+
+    #[test]
+    fn smart_power_activity_and_failure_triggers_update_state() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-smart-{}", util::random_id()));
+        let whitelist = Whitelist::start_with_power(
+            WhitelistSettings::default(),
+            dir.join("results.json"),
+            true,
+            Box::new(|| RequestRoute::Direct),
+            Box::new(|| {}),
+        );
+        whitelist.set_engine_running(true);
+        assert!(!whitelist.shared.can_piggyback_poll(Instant::now()));
+        whitelist.on_traffic_activity();
+        assert!(whitelist.shared.can_piggyback_poll(Instant::now()));
+        whitelist.on_proxy_failure();
+        assert!(lock(&whitelist.shared.last_failure_trigger).is_some());
+        whitelist.set_suspended(true);
+        assert!(whitelist.shared.suspended.load(Ordering::SeqCst));
+        whitelist.set_suspended(false);
+        assert!(!whitelist.shared.suspended.load(Ordering::SeqCst));
         whitelist.stop();
     }
 }

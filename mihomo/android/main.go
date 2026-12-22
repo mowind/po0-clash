@@ -1,6 +1,16 @@
 package main
 
-// #include <stdlib.h>
+/*
+#include <stdlib.h>
+
+typedef void (*po0_activity_cb)(int kind);
+
+static void po0_invoke_activity_cb(po0_activity_cb cb, int kind) {
+	if (cb != NULL) {
+		cb(kind);
+	}
+}
+*/
 import "C"
 
 import (
@@ -8,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -20,13 +31,22 @@ import (
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
+const (
+	activityTraffic      = 1
+	activityProxyFailure = 2
+	defaultMemoryLimit   = 48 << 20
+)
+
 var (
-	mu         sync.Mutex
-	running    bool
-	controller string
+	mu           sync.Mutex
+	running      bool
+	controller   string
+	activityMu   sync.RWMutex
+	activityCB   C.po0_activity_cb
 )
 
 //export po0_mihomo_start
@@ -47,11 +67,46 @@ func po0_mihomo_free(p *C.char) {
 	C.free(unsafe.Pointer(p))
 }
 
+//export po0_mihomo_set_suspended
+func po0_mihomo_set_suspended(suspended C.int) {
+	if suspended != 0 {
+		tunnel.OnSuspend()
+		debug.FreeOSMemory()
+	} else {
+		tunnel.OnRunning()
+	}
+}
+
+//export po0_mihomo_set_activity_callback
+func po0_mihomo_set_activity_callback(cb C.po0_activity_cb) {
+	activityMu.Lock()
+	activityCB = cb
+	activityMu.Unlock()
+}
+
+func emitActivity(kind C.int) {
+	activityMu.RLock()
+	cb := activityCB
+	activityMu.RUnlock()
+	if cb != nil {
+		C.po0_invoke_activity_cb(cb, kind)
+	}
+}
+
 func main() {}
 
 // The cmfa tag (needed: plain Android builds read the root-only package list) also hides the /configs API the core uses.
 func init() {
 	route.SetEmbedMode(false)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(defaultMemoryLimit)
+	}
+	statistic.DefaultManager.SetActivityHook(func() {
+		emitActivity(activityTraffic)
+	})
+	tunnel.SetProxyFailureHook(func() {
+		emitActivity(activityProxyFailure)
+	})
 }
 
 func start(homeDir, configPath, logPath string) (err error) {

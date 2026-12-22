@@ -106,6 +106,13 @@ func (c *Client) exploreLoop(ctx context.Context) {
 	t := time.NewTicker(tryEvery)
 	defer t.Stop()
 	for {
+		if c.suspend.is() {
+			t.Stop()
+			if !c.suspend.wait(ctx) {
+				return
+			}
+			t.Reset(tryEvery)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -121,6 +128,21 @@ func (c *Client) exploreLoop(ctx context.Context) {
 			c.explore(l, mw)
 		} else {
 			c.askPorts(l, tun)
+		}
+		if c.cfg.IdlePowerSave && c.exp.trial == 0 && !l.Busy() {
+			said := c.exp.said.Load()
+			if (said != nil && said.l == l) || c.exp.asked >= askTimes {
+				t.Stop()
+				ch := c.activity.waitChan()
+				if !l.Busy() {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
+				}
+				t.Reset(tryEvery)
+			}
 		}
 	}
 }

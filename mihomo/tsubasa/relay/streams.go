@@ -557,6 +557,7 @@ func (c *Client) sendStream(token uint32, p []byte) error {
 	l, tun := c.link, c.tun
 	c.lastTX = time.Now()
 	c.mu.Unlock()
+	c.noteActivity()
 	if l == nil {
 		return ErrNoStreams
 	}
