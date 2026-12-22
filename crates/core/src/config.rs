@@ -79,6 +79,7 @@ pub struct Params<'a> {
     pub mode: Mode,
     pub route_mode: RouteMode,
     pub tun_fd: Option<i32>,
+    pub android_vpn_ipv6: bool,
     pub mixed_port: u16,
     pub controller: (&'static str, String),
     pub secret: &'a str,
@@ -606,12 +607,14 @@ fn tun(params: &Params) -> Mapping {
     match (params.platform, params.tun_fd, params.route_mode) {
         (Platform::Android, fd, _) => {
             set("enable", Value::Bool(fd.is_some()));
-            set("stack", stack(TunStack::System));
+            set("stack", stack(TunStack::Gvisor));
             set("file-descriptor", Value::from(fd.unwrap_or(0)));
             set("auto-route", Value::Bool(false));
             set("auto-detect-interface", Value::Bool(false));
             set("inet4-address", strings([ANDROID_TUN_V4]));
-            set("inet6-address", strings([ANDROID_TUN_V6]));
+            if params.android_vpn_ipv6 {
+                set("inet6-address", strings([ANDROID_TUN_V6]));
+            }
             set("mtu", Value::from(ANDROID_TUN_MTU));
             set("dns-hijack", hijack);
         }
@@ -694,6 +697,7 @@ mod tests {
                 mode: Mode::Global,
                 route_mode,
                 tun_fd,
+                android_vpn_ipv6: false,
                 mixed_port: 7894,
                 controller: ("external-controller-unix", "/run/ctl.sock".into()),
                 secret: "s",
@@ -763,6 +767,7 @@ rules:
                 mode: Mode::Rule,
                 route_mode: RouteMode::Tun,
                 tun_fd: None,
+                android_vpn_ipv6: false,
                 mixed_port: 7894,
                 controller: ("external-controller-pipe", r"\\.\pipe\po0".into()),
                 secret: "s",
@@ -887,9 +892,10 @@ rules:
             params(Platform::Android, RouteMode::SystemProxy, Some(42)),
         );
         assert_eq!(config["tun"]["enable"], Value::Bool(true));
-        assert_eq!(config["tun"]["stack"], key("system"));
+        assert_eq!(config["tun"]["stack"], key("gvisor"));
         assert_eq!(config["tun"]["file-descriptor"], Value::from(42));
         assert_eq!(config["tun"]["auto-route"], Value::Bool(false));
+        assert!(config["tun"].get("inet6-address").is_none());
         assert_eq!(config["profile"]["store-fake-ip"], Value::Bool(false));
         assert_eq!(config["find-process-mode"], key("off"));
         assert_eq!(config["dns"]["enhanced-mode"], key("fake-ip"));
@@ -901,6 +907,30 @@ rules:
             config["rules"][1],
             key("IP-CIDR,124.221.69.228/32,DIRECT,no-resolve")
         );
+
+        let direct = direct();
+        let with_v6: Value = serde_yaml::from_str(
+            &render(
+                "proxies: []\n",
+                &Params {
+                    profile_id: "test",
+                    platform: Platform::Android,
+                    mode: Mode::Rule,
+                    route_mode: RouteMode::SystemProxy,
+                    tun_fd: Some(42),
+                    android_vpn_ipv6: true,
+                    mixed_port: 7894,
+                    controller: ("external-controller-unix", "/run/ctl.sock".into()),
+                    secret: "s",
+                    direct: &direct,
+                    options: &EngineOptions::default(),
+                    overrides: &ProfileOverride::default(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(with_v6["tun"]["inet6-address"][0], key(ANDROID_TUN_V6));
     }
 
     #[test]
@@ -931,6 +961,7 @@ rules:
                 mode: Mode::Rule,
                 route_mode: RouteMode::SystemProxy,
                 tun_fd: None,
+                android_vpn_ipv6: false,
                 mixed_port: 1,
                 controller: ("external-controller-unix", String::new()),
                 secret: "",
@@ -1051,6 +1082,7 @@ rules:
                 mode: Mode::Rule,
                 route_mode: RouteMode::SystemProxy,
                 tun_fd: None,
+                android_vpn_ipv6: false,
                 mixed_port: 1,
                 controller: ("external-controller-unix", String::new()),
                 secret: "",

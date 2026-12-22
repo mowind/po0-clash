@@ -148,6 +148,10 @@ func start(homeDir, configPath, logPath string) (err error) {
 	if err != nil {
 		return fmt.Errorf("parse config: %w", err)
 	}
+	logLevel := cfg.General.LogLevel
+	if logLevel == log.SILENT {
+		cfg.General.LogLevel = log.ERROR
+	}
 	hub.ApplyConfig(cfg)
 	running = true
 	controller = cfg.Controller.ExternalControllerUnix
@@ -162,6 +166,9 @@ func start(homeDir, configPath, logPath string) (err error) {
 	if controller != "" && !waitController(true) {
 		shutdown()
 		return errors.New("external controller did not come up")
+	}
+	if logLevel == log.SILENT {
+		log.SetLevel(logLevel)
 	}
 	return nil
 }
