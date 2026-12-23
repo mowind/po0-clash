@@ -1,7 +1,7 @@
 # tsubasa 出站
 
 tsubasa 是 tsubasa 协议（wire v2）的 mihomo 出站。内核使用本地 fork 的 Go 库
-`mihomo/tsubasa`（基于 `github.com/AFK-in-RL/tsubasa` v1.310.29 / 310.29，wire protocol v2，与 generation 300/rc.3 不兼容，两端须同步升级，
+`mihomo/tsubasa`（基于 `github.com/AFK-in-RL/tsubasa` v1.310.34 / 310.34，wire protocol v2，与 generation 300/rc.3 不兼容，两端须同步升级，
 补充客户端 QUIC/DTLS 混淆前缀与 Android 省电调度），代码在
 `mihomo/upstream/adapter/outbound/tsubasa.go`，通过 `mihomo/patches/0002-tsubasa-outbound.patch` 和 `0003-android-power-optimization.patch` 打到上游 mihomo。
 原生版和 Flutter 版共用这个内核出站。
@@ -82,7 +82,7 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 | `tail-repair` | true | 尾部丢包修复（`tail-repair: false` 对应库的 NoTailRepair）。 |
 | `streams-tcp` / `streams-udp` | true / false | 能否用协议内 stream / datagram；需要服务端支持。 |
 | `udp` | true | 是否接受 UDP 流量。 |
-| `ip` / `ipv6` | `10.9.0.2/24` / 空 | 本地 IP 栈地址（不带掩码时分别按 /32、/128）。显式配置时会通过协议层向服务端宣告内网 `/32`/`/128` 地址；未显式配置时不宣告，以兼容仅开流的 `ips = "none"` 服务端。 |
+| `ip` / `ipv6` | `10.9.0.2/24` / 空 | 本地 IP 栈地址（不带掩码时分别按 /32、/128；传入 IPv4 网段前缀如 `10.9.0.0/24` 时按 `tsubasa-tun -multi -link` 约定自动在网段内随机选取高位主机地址）。显式配置时会通过协议层向服务端宣告内网 `/32`/`/128` 地址；未显式配置时不宣告，以兼容仅开流的 `ips = "none"` 服务端。 |
 | `ip-stack.mode` | `auto` | `auto`、`mips` 或 `gvisor`（gvisor 需要 `with_gvisor` build tag）。 |
 | `remote-dns-resolve` / `dns` | false / 空 | 用指定 DNS 服务器在隧道内解析。 |
 | `report` / `autotune` | 0 | 上报间隔 / 自动调参周期（秒，0 = 关）。 |
@@ -124,17 +124,17 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 （如 `?stream-window=`、`?conn-window=%20`、`?fec=`，以及重复参数中的任意一个空值或纯空白值，如
 `?dns=1.1.1.1&dns=`）也会跳过整条链接，不会静默回退到默认值；`dns` 逗号分隔出的空段（如
 `dns=1.1.1.1,,8.8.8.8`）同样跳过整条链接；`dns` 的重复非空值全部保留，`via` 只拒绝真正
-空串，纯空白仍是密码。
+空串，纯空白仍是密码。`ip` 兼容 `tsubasa-tun -link` 生成的格式：支持单个 IPv4/IPv6、逗号分隔的双栈 `ip=10.9.0.5/24,fd00:9::5/64`（自动拆分到 `ip`/`ipv6`）及 `-multi` 网段前缀 `ip=10.9.0.0/24`；含空段、非法地址、重复族或与 `ipv6` 冲突时跳过整条链接。
 
 ## 限制
 
-- streams 需要服务端允许（如 tsubasa-tun 的 `-streams` 或 yamabiko 的 streams 开关）且两端都是 310.29（wire v2）；旧版（300.x/rc.3，wire v1）握手时会直接返回版本不匹配错误（`*crypto.VersionError`）而不会建立会话。
+- streams 需要服务端允许（如 tsubasa-tun 的 `-streams` 或 yamabiko 的 streams 开关）且两端都是 310.x（wire v2）；旧版（300.x/rc.3，wire v1）握手时会直接返回版本不匹配错误（`*crypto.VersionError`）而不会建立会话。
 - `faketcp` 服务端仅 Linux，客户端 Linux 需要 root；`faketcp` / `faketcp-auto` 不能配 `dialer-proxy`、`interface-name`、`routing-mark`。
   库的 fake-TCP 直接开裸套接字，不经过 mihomo 的 socket control；检测到 TUN/接口路由生效时会拒绝启动，
   否则可能绕过物理网卡形成自环。TUN 场景请用 `udp` 或 `tcp`。
 - Windows 上 `faketcp` 需要管理员权限，且 `WinDivert.dll`、`WinDivert64.sys` 放在可执行文件同目录。
 - QUIC look 需要路径能承载 1250 字节的数据报；它只模仿连接开局的握手，不模仿浏览器后续行为。
-- 版本要求：wire protocol v2（310.29 / `v1.310.29`）要求客户端与服务端同步升级到 310 及以上；`failover` 和 `cc-compete` 仅为兼容旧配置/分享链接保留，不再生效。
+- 版本要求：wire protocol v2（310.34 / `v1.310.34`，与任意 310.x 互通）要求客户端与服务端同步升级到 310 及以上；`failover` 和 `cc-compete` 仅为兼容旧配置/分享链接保留，不再生效。
 - 构建需 Go 1.27.3 及以上：本地 tsubasa 库声明 `go 1.27.3`，补丁相应把 `mihomo/upstream/go.mod` 的 `go` 指令从 1.20 升到 1.27.3，并修正了 Go 1.27 `vet` 报出的非恒定格式串调用。
 - 协议库使用 PolyForm-Noncommercial-1.0.0 许可；商用需要单独授权。分发时须保留 `mihomo/tsubasa/LICENSE` 与
   `mihomo/tsubasa/NOTICE` 中的 Required Notice。
@@ -143,7 +143,7 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 
 | 位置 | 内容 |
 |---|---|
-| `mihomo/tsubasa` | 本地 tsubasa 库 fork（310.29 / wire v2）：`internal/obfs` 增加 QUIC/DTLS 前缀，`relay`/`internal/calib` 补充前缀映射与 Android 省电调度 |
+| `mihomo/tsubasa` | 本地 tsubasa 库 fork（310.34 / wire v2）：`internal/obfs` 增加 QUIC/DTLS 前缀，`relay`/`internal/calib` 补充前缀映射与 Android 省电调度 |
 | `mihomo/upstream/adapter/outbound/tsubasa.go` | 出站实现：选项、传输选择、IP 栈、packet gate、streams/datagram、后台恢复与 via 客户端 |
 | `mihomo/upstream/adapter/outbound/tsubasa_udp_proxy.go` | UDP dialer 代理桥：主 listener 与按服务端公告端口按需绑定的 listener、域名地址刷新 |
 | `mihomo/upstream/adapter/outbound/tsubasa_test.go` | 回环隧道、streams/datagram、重连、多端口代理恢复、packet gate 与边界测试 |

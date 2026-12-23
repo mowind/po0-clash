@@ -1,8 +1,8 @@
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
-index f7c0c83..9c252a9 100644
+index 24265cc..35dacfa 100644
 --- a/adapter/outbound/tsubasa.go
 +++ b/adapter/outbound/tsubasa.go
-@@ -10,6 +10,7 @@ import (
+@@ -12,6 +12,7 @@ import (
  	"net"
  	"net/netip"
  	"os"
@@ -10,7 +10,7 @@ index f7c0c83..9c252a9 100644
  	"runtime/debug"
  	"strconv"
  	"strings"
-@@ -23,6 +24,7 @@ import (
+@@ -25,6 +26,7 @@ import (
  	"github.com/AFK-in-RL/tsubasa/streamconn"
  	"github.com/metacubex/mihomo/common/convert"
  	"github.com/metacubex/mihomo/common/pool"
@@ -18,7 +18,7 @@ index f7c0c83..9c252a9 100644
  	"github.com/metacubex/mihomo/component/dialer"
  	"github.com/metacubex/mihomo/component/resolver"
  	C "github.com/metacubex/mihomo/constant"
-@@ -39,6 +41,9 @@ const (
+@@ -41,6 +43,9 @@ const (
  	tsubasaDefaultHandshakeTimeout = 15
  	tsubasaAutoUDPTimeout          = 8 * time.Second
  	tsubasaLinkWatchInterval       = 250 * time.Millisecond
@@ -28,7 +28,7 @@ index f7c0c83..9c252a9 100644
  	tsubasaRecoveryBackoffMin      = 500 * time.Millisecond
  	tsubasaRecoveryBackoffMax      = 5 * time.Second
  	tsubasaDatagramMaxFlows        = 256
-@@ -98,12 +103,14 @@ type Tsubasa struct {
+@@ -100,12 +105,14 @@ type Tsubasa struct {
  	option     TsubasaOption
  	baseCfg    relay.Config
  	transport  string
@@ -49,7 +49,7 @@ index f7c0c83..9c252a9 100644
  
  	tunDevice ipStack
  	packetIO  *tsubasaPacketIO
-@@ -136,6 +143,7 @@ type Tsubasa struct {
+@@ -138,6 +145,7 @@ type Tsubasa struct {
  	everStarted     bool
  	lastErr         error
  	recovery        *tsubasaRecovery
@@ -57,7 +57,7 @@ index f7c0c83..9c252a9 100644
  }
  
  type TsubasaOption struct {
-@@ -624,6 +632,8 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
+@@ -640,6 +648,8 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
  		streamsTCP:  streamsTCP,
  		streamsUDP:  streamsUDP,
  		has6:        has6,
@@ -66,7 +66,7 @@ index f7c0c83..9c252a9 100644
  		tunDevice:   tunDevice,
  		clientGenCh: make(chan struct{}),
  	}
-@@ -648,14 +658,41 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
+@@ -664,14 +674,41 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
  		})
  	}
  
@@ -109,7 +109,7 @@ index f7c0c83..9c252a9 100644
  func tsubasaIsSilent(client relay.Transport) bool {
  	if sc, ok := client.(tsubasaSilenceChecker); ok {
  		return sc.Silent()
-@@ -663,6 +700,30 @@ func tsubasaIsSilent(client relay.Transport) bool {
+@@ -679,6 +716,30 @@ func tsubasaIsSilent(client relay.Transport) bool {
  	return false
  }
  
@@ -140,7 +140,7 @@ index f7c0c83..9c252a9 100644
  func (t *Tsubasa) ensureL3() error {
  	if t.runDevice.Load() {
  		return nil
-@@ -703,79 +764,147 @@ func (t *Tsubasa) openL3PacketConn(ctx context.Context) (net.PacketConn, error)
+@@ -719,79 +780,147 @@ func (t *Tsubasa) openL3PacketConn(ctx context.Context) (net.PacketConn, error)
  // recovery flow as Reset, so domain refreshes and the auto TCP deadline apply
  // to natural disconnects too.
  func (t *Tsubasa) watchLink() {
@@ -324,7 +324,7 @@ index f7c0c83..9c252a9 100644
  			return
  		}
  	}
-@@ -805,6 +934,11 @@ func tsubasaLinkCounters(client relay.Transport) (rx, tx uint64) {
+@@ -821,6 +950,11 @@ func tsubasaLinkCounters(client relay.Transport) (rx, tx uint64) {
  	return st.BytesDown, st.BytesUp
  }
  
@@ -336,7 +336,7 @@ index f7c0c83..9c252a9 100644
  // tsubasaRecoveryProgress counts application bytes received; PathStat.Recv also counts relay ACKs.
  func tsubasaRecoveryProgress(client relay.Transport) uint64 {
  	return client.Stats().BytesDown
-@@ -1241,6 +1375,17 @@ func (r *tsubasaRecovery) switchLoop(client relay.Transport) {
+@@ -1257,6 +1391,17 @@ func (r *tsubasaRecovery) switchLoop(client relay.Transport) {
  		if r.ctx.Err() != nil || t.runCtx.Err() != nil {
  			return
  		}
@@ -354,7 +354,7 @@ index f7c0c83..9c252a9 100644
  		t.clientMu.Lock()
  		current := t.client == client
  		t.clientMu.Unlock()
-@@ -1379,6 +1524,9 @@ func (r *tsubasaRecovery) reconnectLoop(forceTCP bool) {
+@@ -1395,6 +1540,9 @@ func (r *tsubasaRecovery) reconnectLoop(forceTCP bool) {
  		if r.ctx.Err() != nil || t.runCtx.Err() != nil {
  			return
  		}
@@ -364,7 +364,7 @@ index f7c0c83..9c252a9 100644
  		if consumeRecoveryWake(r.wake) {
  			backoff = tsubasaRecoveryBackoffMin
  		}
-@@ -1475,6 +1623,10 @@ func (t *Tsubasa) startAttempt(waitCtx context.Context, cancel context.CancelFun
+@@ -1491,6 +1639,10 @@ func (t *Tsubasa) startAttempt(waitCtx context.Context, cancel context.CancelFun
  			t.bumpClientGenLocked()
  			t.everStarted = true
  			t.running.Store(true)
@@ -375,7 +375,7 @@ index f7c0c83..9c252a9 100644
  			t.clientMu.Unlock()
  		}
  	}
-@@ -1502,6 +1654,13 @@ type tsubasaStarted struct {
+@@ -1518,6 +1670,13 @@ type tsubasaStarted struct {
  func (t *Tsubasa) startTransport(waitCtx context.Context, token uint64, forceTCP bool) (*tsubasaStarted, error) {
  	cfg := t.baseCfg
  	cfg.PSK = tsubasaPSKFor(t.option.Password)
@@ -389,7 +389,7 @@ index f7c0c83..9c252a9 100644
  
  	var (
  		started *tsubasaStarted
-@@ -1696,7 +1855,7 @@ func (t *Tsubasa) streamDialer() func(context.Context) (net.Conn, error) {
+@@ -1716,7 +1875,7 @@ func (t *Tsubasa) streamDialer() func(context.Context) (net.Conn, error) {
  		if err != nil {
  			return nil, err
  		}
@@ -398,7 +398,7 @@ index f7c0c83..9c252a9 100644
  			_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3})
  		}
  		if tlsConf == nil {
-@@ -1831,6 +1990,11 @@ func (c *tsubasaViaClient) Hops() []link.HopStatus { return c.hop.Hops() }
+@@ -1851,6 +2010,11 @@ func (c *tsubasaViaClient) Hops() []link.HopStatus { return c.hop.Hops() }
  func (c *tsubasaViaClient) ActiveServer() int      { return c.hop.ActiveServer() }
  func (c *tsubasaViaClient) ServerCount() int       { return c.hop.ServerCount() }
  func (c *tsubasaViaClient) SwitchTo(i int) error   { return c.hop.SwitchTo(i) }

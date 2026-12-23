@@ -224,19 +224,21 @@ index 0000000..01af9ea
 +}
 diff --git a/adapter/outbound/tsubasa.go b/adapter/outbound/tsubasa.go
 new file mode 100644
-index 0000000..f7c0c83
+index 0000000..24265cc
 --- /dev/null
 +++ b/adapter/outbound/tsubasa.go
-@@ -0,0 +1,2907 @@
+@@ -0,0 +1,2927 @@
 +package outbound
 +
 +import (
 +	"bytes"
 +	"context"
 +	"crypto/tls"
++	"encoding/binary"
 +	"errors"
 +	"fmt"
 +	stdlog "log"
++	mrand "math/rand/v2"
 +	"net"
 +	"net/netip"
 +	"os"
@@ -436,6 +438,7 @@ index 0000000..f7c0c83
 +		if err != nil {
 +			return nil, fmt.Errorf("tsubasa ip address parse error: %w", err)
 +		}
++		prefix = pickTsubasaSubnetHost(prefix)
 +		localPrefixes = append(localPrefixes, prefix)
 +	}
 +	if ipv6Str != "" {
@@ -456,6 +459,19 @@ index 0000000..f7c0c83
 +		return def
 +	}
 +	return *v
++}
++
++// pickTsubasaSubnetHost expands a masked IPv4 network prefix from tsubasa-tun
++// -multi -link (e.g. 10.9.0.0/24) to a random host address clear of low IPs.
++func pickTsubasaSubnetHost(p netip.Prefix) netip.Prefix {
++	if p != p.Masked() || !p.Addr().Is4() || p.Bits() < 8 || p.Bits() > 29 {
++		return p
++	}
++	size := 1 << (32 - p.Bits())
++	from := min(64, size/2)
++	a := p.Addr().As4()
++	binary.BigEndian.PutUint32(a[:], binary.BigEndian.Uint32(a[:])+uint32(from+mrand.IntN(size-1-from)))
++	return netip.PrefixFrom(netip.AddrFrom4(a), p.Bits())
 +}
 +
 +func relayTransportFor(tp string) string {
@@ -1762,6 +1778,10 @@ index 0000000..f7c0c83
 +	}
 +	log.Infoln("[Tsubasa](%s) connected via %s -> %s (streams=%v datagrams=%v obfs=%v fec=%v paths=%d)",
 +		t.name, started.transport, started.endpoint, streamsOK, datagramsOK, cfg.Obfs, cfg.FEC.Enabled, cfg.Paths)
++	if t.streamsTCP && started.transport != "tcp" && !streamsOK {
++		log.Warnln("[Tsubasa](%s) server %s did not advertise streams; TCP falls back to L3 packet mode (enable -streams on the server for full speed)",
++			t.name, started.endpoint)
++	}
 +	return started, nil
 +}
 +
@@ -3137,10 +3157,10 @@ index 0000000..f7c0c83
 +}
 diff --git a/adapter/outbound/tsubasa_test.go b/adapter/outbound/tsubasa_test.go
 new file mode 100644
-index 0000000..7d73aab
+index 0000000..bd90da5
 --- /dev/null
 +++ b/adapter/outbound/tsubasa_test.go
-@@ -0,0 +1,5710 @@
+@@ -0,0 +1,5749 @@
 +package outbound
 +
 +import (
@@ -6352,7 +6372,7 @@ index 0000000..7d73aab
 +	if !waitTsubasaPacketEcho(t, pc, dst, buf, []byte("after-domain-refresh"), 15*time.Second) {
 +		t.Fatalf("echo did not recover on the new address: successes=%v raw=%v", dialer.Successes(), dialer.RawTargets())
 +	}
-+	waitTsubasaActiveServer(t, beforeClient, 1, 15*time.Second)
++	waitTsubasaActiveServer(t, out, beforeClient, 1, 15*time.Second)
 +	afterAttempts := dialer.Attempts()
 +	for _, target := range afterAttempts[len(beforeAttempts):] {
 +		host, _, err := net.SplitHostPort(target)
@@ -8498,12 +8518,18 @@ index 0000000..7d73aab
 +	return false
 +}
 +
-+func waitTsubasaActiveServer(t *testing.T, client relay.Transport, want int, timeout time.Duration) {
++func waitTsubasaActiveServer(t *testing.T, out *Tsubasa, client relay.Transport, want int, timeout time.Duration) {
 +	t.Helper()
 +	deadline := time.Now().Add(timeout)
-+	for client.ActiveServer() != want {
++	for {
++		out.clientMu.Lock()
++		recovering := out.recovery != nil
++		out.clientMu.Unlock()
++		if !recovering && client.ActiveServer() == want {
++			return
++		}
 +		if !time.Now().Before(deadline) {
-+			t.Fatalf("expected background re-handshake to rotate the duplicate server slot: active=%d", client.ActiveServer())
++			t.Fatalf("expected background re-handshake to rotate the duplicate server slot: active=%d recovering=%v", client.ActiveServer(), recovering)
 +		}
 +		time.Sleep(10 * time.Millisecond)
 +	}
@@ -8564,7 +8590,7 @@ index 0000000..7d73aab
 +	})
 +
 +	client, _ := resetTsubasaProxyRecovery(t, f)
-+	waitTsubasaActiveServer(t, client, 1, 30*time.Second)
++	waitTsubasaActiveServer(t, f.out, client, 1, 30*time.Second)
 +	backupTarget := assertTsubasaBackupPortUsed(t, f.gate, f.mainTarget, f.beforeState)
 +	if !waitTsubasaPacketEcho(t, f.pc, f.dst, f.buf, []byte("recover-tsubasa"), 10*time.Second) {
 +		finalState := f.gate.Snapshot()
@@ -8617,7 +8643,7 @@ index 0000000..7d73aab
 +		finalState := f.gate.Snapshot()
 +		t.Fatalf("echo did not recover after the dead ports: active=%d successes=%v attempts=%v", client.ActiveServer(), finalState.successes, finalState.attempts)
 +	}
-+	waitTsubasaActiveServer(t, client, 1, 30*time.Second)
++	waitTsubasaActiveServer(t, f.out, client, 1, 30*time.Second)
 +	assertTsubasaBackupPortUsed(t, f.gate, f.mainTarget, f.beforeState)
 +}
 +
@@ -8653,7 +8679,7 @@ index 0000000..7d73aab
 +		finalState := f.gate.Snapshot()
 +		t.Fatalf("echo did not recover through the backup first-hop port: successes=%v attempts=%v", finalState.successes, finalState.attempts)
 +	}
-+	waitTsubasaActiveServer(t, client, 1, 30*time.Second)
++	waitTsubasaActiveServer(t, f.out, client, 1, 30*time.Second)
 +	assertTsubasaBackupPortUsed(t, f.gate, f.mainTarget, f.beforeState)
 +}
 +
@@ -8849,6 +8875,39 @@ index 0000000..7d73aab
 +		if err := pio.WritePacket(pkt); err != nil {
 +			b.Fatal(err)
 +		}
++	}
++}
++
++func TestTsubasaPrefixesMultiSubnet(t *testing.T) {
++	subnet := netip.MustParsePrefix("10.9.0.0/24")
++	for range 32 {
++		prefixes, err := (TsubasaOption{Ip: "10.9.0.0/24"}).Prefixes()
++		if err != nil {
++			t.Fatalf("Prefixes(10.9.0.0/24): %v", err)
++		}
++		if len(prefixes) != 1 {
++			t.Fatalf("got %d prefixes, want 1", len(prefixes))
++		}
++		p := prefixes[0]
++		if p.Bits() != 24 || !subnet.Contains(p.Addr()) || p == subnet {
++			t.Fatalf("unexpected picked prefix %v", p)
++		}
++		last := p.Addr().As4()[3]
++		if last < 64 || last == 255 {
++			t.Fatalf("picked host octet %d outside [64,254]", last)
++		}
++	}
++	fixed, err := (TsubasaOption{Ip: "10.9.0.2/24"}).Prefixes()
++	if err != nil || len(fixed) != 1 || fixed[0].String() != "10.9.0.2/24" {
++		t.Fatalf("explicit host prefix changed: %v, %v", fixed, err)
++	}
++	single, err := (TsubasaOption{Ip: "10.9.0.0/32"}).Prefixes()
++	if err != nil || len(single) != 1 || single[0].String() != "10.9.0.0/32" {
++		t.Fatalf("/32 prefix changed: %v, %v", single, err)
++	}
++	v6Only, err := (TsubasaOption{Ipv6: "fd00:9::5/64"}).Prefixes()
++	if err != nil || len(v6Only) != 1 || v6Only[0].String() != "fd00:9::5/64" {
++		t.Fatalf("ipv6-only prefix: %v, %v", v6Only, err)
 +	}
 +}
 diff --git a/adapter/outbound/tsubasa_udp_proxy.go b/adapter/outbound/tsubasa_udp_proxy.go
@@ -9409,7 +9468,7 @@ index 0000000..5e33fe5
 +	}
 +}
 diff --git a/common/convert/converter.go b/common/convert/converter.go
-index 2db43ca..8170c47 100644
+index 2db43ca..7f77eb1 100644
 --- a/common/convert/converter.go
 +++ b/common/convert/converter.go
 @@ -5,6 +5,7 @@ import (
@@ -9420,7 +9479,7 @@ index 2db43ca..8170c47 100644
  	"net/url"
  	"strconv"
  	"strings"
-@@ -706,6 +707,438 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -706,6 +707,443 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  
  				proxies = append(proxies, mieru)
  			}
@@ -9687,8 +9746,13 @@ index 2db43ca..8170c47 100644
 +			} else if ok {
 +				remoteDnsResolve = v
 +			}
-+			ip := strings.TrimSpace(query.Get("ip"))
-+			ipv6 := strings.TrimSpace(query.Get("ipv6"))
++			ip, ipv6, ipValid := ParseTsubasaShareIPs(
++				strings.TrimSpace(query.Get("ip")),
++				strings.TrimSpace(query.Get("ipv6")),
++			)
++			if !ipValid {
++				continue
++			}
 +			var dns []string
 +			dnsValid := true
 +			for _, raw := range query["dns"] {
@@ -9859,7 +9923,7 @@ index 2db43ca..8170c47 100644
  		}
  	}
  
-@@ -716,6 +1149,56 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+@@ -716,6 +1154,56 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
  	return proxies, nil
  }
  
@@ -9917,7 +9981,7 @@ index 2db43ca..8170c47 100644
  	if index, ok := names[name]; ok {
  		index++
 diff --git a/common/convert/converter_test.go b/common/convert/converter_test.go
-index c33fb91..c7d911c 100644
+index c33fb91..f90f7da 100644
 --- a/common/convert/converter_test.go
 +++ b/common/convert/converter_test.go
 @@ -2,6 +2,7 @@ package convert_test
@@ -9928,7 +9992,7 @@ index c33fb91..c7d911c 100644
  	"testing"
  
  	"github.com/metacubex/mihomo/adapter"
-@@ -329,3 +330,454 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
+@@ -329,3 +330,483 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
  	_, err = adapter.ParseProxy(proxies[0])
  	assert.NoError(t, err)
  }
@@ -10370,6 +10434,35 @@ index c33fb91..c7d911c 100644
 +	assert.Equal(t, "a", proxies[0]["name"])
 +}
 +
++func TestConvertsV2RayTsubasaServerLinks(t *testing.T) {
++	dual := "tsubasa://pw@host.example:15300?ip=10.9.0.5%2F24%2Cfd00%3A9%3A%3A5%2F64&obfs=tls#Dual"
++	v6Only := "tsubasa://pw@host.example:15300?ip=fd00%3A9%3A%3A5%2F64#V6Only"
++	multi := "tsubasa://pw@host.example:15300?ip=10.9.0.0%2F24#Multi"
++	bad := []string{
++		"tsubasa://pw@host.example:15300?ip=10.9.0.5/24,#BadTrailingComma",
++		"tsubasa://pw@host.example:15300?ip=,fd00:9::5/64#BadLeadingComma",
++		"tsubasa://pw@host.example:15300?ip=10.9.0.5/24,10.9.0.6/24#BadDupV4",
++		"tsubasa://pw@host.example:15300?ip=fd00:9::5/64&ipv6=fd00:9::6/64#BadDupV6",
++		"tsubasa://pw@host.example:15300?ip=not-an-ip#BadIP",
++		"tsubasa://pw@host.example:15300?ipv6=10.9.0.5/24#BadV4InV6",
++	}
++	lines := append([]string{dual, v6Only, multi}, bad...)
++	proxies, err := ConvertsV2Ray([]byte(strings.Join(lines, "\n")))
++	assert.NoError(t, err)
++	if !assert.Len(t, proxies, 3) {
++		return
++	}
++	assert.Equal(t, "10.9.0.5/24", proxies[0]["ip"])
++	assert.Equal(t, "fd00:9::5/64", proxies[0]["ipv6"])
++	assert.NotContains(t, proxies[1], "ip")
++	assert.Equal(t, "fd00:9::5/64", proxies[1]["ipv6"])
++	assert.Equal(t, "10.9.0.0/24", proxies[2]["ip"])
++	for _, proxy := range proxies {
++		_, err := adapter.ParseProxy(proxy)
++		assert.NoError(t, err)
++	}
++}
++
 +func TestConvertsV2RayAnyTLSQueryLenient(t *testing.T) {
 +	semicolon := "anytls://pw@anytls.example:443?sni=test.invalid&tag=a;b#Lenient"
 +	badEscape := "anytls://pw@anytls.example:443?tag=%ZZ#BadEscape"
@@ -10385,14 +10478,15 @@ index c33fb91..c7d911c 100644
 +}
 diff --git a/common/convert/tsubasa.go b/common/convert/tsubasa.go
 new file mode 100644
-index 0000000..1832ece
+index 0000000..0524569
 --- /dev/null
 +++ b/common/convert/tsubasa.go
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,173 @@
 +package convert
 +
 +import (
 +	"fmt"
++	"net/netip"
 +	"strconv"
 +	"strings"
 +)
@@ -10508,6 +10602,58 @@ index 0000000..1832ece
 +		return 0, err
 +	}
 +	return v, nil
++}
++
++func parseTsubasaIPAddr(raw string) (netip.Addr, bool) {
++	if strings.Contains(raw, "/") {
++		p, err := netip.ParsePrefix(raw)
++		if err != nil {
++			return netip.Addr{}, false
++		}
++		return p.Addr().Unmap(), true
++	}
++	a, err := netip.ParseAddr(raw)
++	if err != nil {
++		return netip.Addr{}, false
++	}
++	return a.Unmap(), true
++}
++
++func ParseTsubasaShareIPs(rawIP, rawIPv6 string) (ip4, ip6 string, ok bool) {
++	if rawIP != "" {
++		for _, part := range strings.Split(rawIP, ",") {
++			part = strings.TrimSpace(part)
++			if part == "" {
++				return "", "", false
++			}
++			addr, valid := parseTsubasaIPAddr(part)
++			if !valid {
++				return "", "", false
++			}
++			if addr.Is4() {
++				if ip4 != "" {
++					return "", "", false
++				}
++				ip4 = part
++			} else {
++				if ip6 != "" {
++					return "", "", false
++				}
++				ip6 = part
++			}
++		}
++	}
++	if rawIPv6 != "" {
++		if ip6 != "" {
++			return "", "", false
++		}
++		addr, valid := parseTsubasaIPAddr(rawIPv6)
++		if !valid || !addr.Is6() {
++			return "", "", false
++		}
++		ip6 = rawIPv6
++	}
++	return ip4, ip6, true
 +}
 diff --git a/common/structure/structure.go b/common/structure/structure.go
 index 1bce151..0322164 100644
@@ -10625,7 +10771,7 @@ index 9b0b70c..c684aa1 100644
  		return "Relay"
  	case Selector:
 diff --git a/go.mod b/go.mod
-index 661c0bd..8fc62ac 100644
+index 661c0bd..2a4cc8f 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,8 +1,9 @@
@@ -10635,7 +10781,7 @@ index 661c0bd..8fc62ac 100644
 +go 1.27.3
  
  require (
-+	github.com/AFK-in-RL/tsubasa v1.310.29
++	github.com/AFK-in-RL/tsubasa v1.310.34
  	github.com/bahlo/generic-list-go v0.2.0
  	github.com/coreos/go-iptables v0.8.0
  	github.com/dlclark/regexp2 v1.12.0

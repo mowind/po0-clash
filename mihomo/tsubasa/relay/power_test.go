@@ -414,3 +414,43 @@ func TestExploreLoopSleepsWhenPortsUnanswered(t *testing.T) {
 	}
 	t.Fatal("expected exploreLoop to sleep when EventPorts is unanswered")
 }
+
+func TestWatchLoopSleepsWhenIdlePowerSave(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:                   crypto.DerivePSK("watch-loop-idle-key"),
+		MaxWire:               1452,
+		Idle:                  30 * time.Second,
+		IdlePowerSave:         true,
+		TrafficGatedKeepalive: true,
+		DisableWayOutPoll:     true,
+		ExternalFailover:      true,
+	}
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	go NewServer(srvConn, startEcho(ctx, t), cfg).Run(ctx)
+	srvAddr := srvConn.LocalAddr().(*net.UDPAddr)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, srvAddr, cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("client start: %v", err)
+	}
+	defer func() {
+		cancel()
+		cli.Wait()
+	}()
+
+	cli.activity.lastNS.Store(time.Now().Add(-idleActiveWindow - time.Second).UnixNano())
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cli.watchIdle.Load() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("expected watchLoop to sleep when IdlePowerSave is idle")
+}
