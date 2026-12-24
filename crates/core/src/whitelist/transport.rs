@@ -327,6 +327,8 @@ mod tests {
             while !accept_stop.load(SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // BSD/macOS accepted sockets inherit the listener's non-blocking flag.
+                        stream.set_nonblocking(false).unwrap();
                         accepted.fetch_add(1, SeqCst);
                         let (handle, sender, finished) =
                             (handle.clone(), sender.clone(), finished.clone());
