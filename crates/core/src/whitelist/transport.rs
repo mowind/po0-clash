@@ -358,10 +358,13 @@ mod tests {
     fn read_head(reader: &mut BufReader<TcpStream>, stop: &AtomicBool) -> Option<String> {
         let mut head = String::new();
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
+            match reader.read_line(&mut head) {
                 Ok(0) => return None,
-                Ok(_) => {}
+                Ok(_) => {
+                    if head.ends_with("\r\n\r\n") {
+                        return Some(head);
+                    }
+                }
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
                         || error.kind() == std::io::ErrorKind::TimedOut =>
@@ -369,15 +372,32 @@ mod tests {
                     if stop.load(SeqCst) {
                         return None;
                     }
-                    continue;
                 }
                 Err(_) => return None,
             }
-            head.push_str(&line);
-            if line == "\r\n" {
-                return Some(head);
-            }
         }
+    }
+
+    #[test]
+    fn a_head_split_across_a_read_timeout_is_kept_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut writer = TcpStream::connect(address).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let writing = thread::spawn(move || {
+            writer
+                .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .unwrap();
+            thread::sleep(Duration::from_millis(100));
+            writer.write_all(b"\r\n").unwrap();
+        });
+        let head = read_head(&mut reader, &AtomicBool::new(false)).expect("a complete head");
+        assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+        writing.join().unwrap();
     }
 
     fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
