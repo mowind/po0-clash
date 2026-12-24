@@ -1,15 +1,15 @@
-8.9.9-tsu 将 Tsubasa 协议库与客户端同步升级至 `tsubasa` / `yamabiko` 310.34（wire protocol v2，与任意 310.x 服务端互通）：合入 VAES 宽指令加解密、SSSE3 与 4 路并行 FEC、Linux UDP GRO 聚合接收、stream 层无界 `inbox` 与缓冲区复用、`DerivePSKs` 派生后立即归还内存及按出向丢包调优的 `autotune`；兼容 `tsubasa-tun -link` 双栈与 `-multi` 网段 `ip=` 分享链接，并将 Android 省电休眠与 Doze 挂起扩展至 `310.34` 新增的 `watchLoop` 与 `autotuneLoop`。
+8.9.10-tsu 是控制面性能优化版本，重点减少重复计算、无效请求、后台轮询与 UI 全量刷新：白名单轮询在路由切换前取消在途请求并安全等待退出；批量测速改为每批只查询一次 Provider 映射，按约 150 ms 合并推送增量结果；日志流解析改为线性扫描，连接历史改为有界索引；三端合并同一次操作中的重复查询与状态通知，隐藏窗口时停止非必要的刷新与 IPC，并修复配置、Provider 更新和恢复备份时的旧结果污染。
 
 ## 安装
 
-每条命令请整行复制。命令安装 8.9.9-tsu，当前发布的安装包也可以直接下载。
+每条命令请整行复制。命令安装 8.9.10-tsu，当前发布的安装包也可以直接下载。
 
 ### macOS（13 及以上，Apple 芯片与 Intel 通用）
 
 在终端运行：
 
 ```bash
-(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.9-tsu/install.sh && /bin/bash "$p" 8.9.9-tsu)
+(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.10-tsu/install.sh && /bin/bash "$p" 8.9.10-tsu)
 ```
 
 脚本会退出并替换已安装的 po0-clash（包括 Flutter 版），装到「应用程序」后启动。应用没有经过苹果公证，脚本会去掉下载带来的隔离标记。
@@ -20,12 +20,12 @@
 在 PowerShell 里运行：
 
 ```powershell
-$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.9-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.9-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.10-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.10-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 ```
 
 脚本会下载安装程序、校验 SHA-256、请求一次管理员权限，装好后打开应用。这样下载的文件没有网络来源标记，不会触发 SmartScreen 提示。
 
-也可以下载 `po0-clash-8.9.9-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
+也可以下载 `po0-clash-8.9.10-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
 
 **智能应用控制：** 这个功能开着时，未受信任签名的应用可能仍被拦截，命令安装也不一定能绕开，微软也不提供单个应用的例外。被拦时要在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」里关闭它。
 
