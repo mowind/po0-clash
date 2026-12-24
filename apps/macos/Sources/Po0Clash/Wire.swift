@@ -36,6 +36,9 @@ enum Wire {
             "routeMode": name(status.routeMode),
             "profileId": optional(status.profileId),
             "currentNode": optional(status.currentNode),
+            "sessionGeneration": status.sessionGeneration,
+            "configGeneration": status.configGeneration,
+            "networkGeneration": status.networkGeneration,
         ]
     }
 
@@ -116,6 +119,23 @@ enum Wire {
                 ["name": node.name, "kind": node.kind, "delay": optional(node.delay)]
             },
             "icon": optional(group.icon),
+        ]
+    }
+
+    static func delayTestBatch(_ batch: DelayTestBatch) -> [String: Any] {
+        ["id": batch.id, "total": batch.total]
+    }
+
+    static func delayTestSnapshot(_ snapshot: DelayTestSnapshot) -> [String: Any] {
+        [
+            "id": snapshot.id,
+            "state": name(snapshot.state),
+            "total": snapshot.total,
+            "done": snapshot.done,
+            "results": snapshot.results.map { result -> [String: Any] in
+                ["name": result.name, "delay": result.delay, "error": optional(result.error)]
+            },
+            "nextCursor": snapshot.nextCursor,
         ]
     }
 

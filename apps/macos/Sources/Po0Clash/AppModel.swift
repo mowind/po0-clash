@@ -52,8 +52,11 @@ final class AppModel: ObservableObject {
     private var traffic: Traffic?
     private var trafficPollInFlight = false
     private var trafficGeneration = 0
-    private var exitIpTask: Task<Void, Never>?
+    private var exitIpTask: Task<Result<ExitIp, Error>, Never>?
+    private var exitIpEpoch: UInt64 = 0
+    private var exitIpFetchedEpoch: UInt64 = 0
     private var exitIpFetchedAt: Date?
+    private var exitIpDirty = false
     private var menuVisible = false
     private var windowVisible = false
     private var monitorActiveState: Bool?
@@ -64,7 +67,38 @@ final class AppModel: ObservableObject {
     private var settingsSaveTask: Task<Void, Never>?
     private var pendingSettings: AppSettings?
     private var settingsRevision: UInt64 = 0
+    private var lastPortRevision: UInt64 = 0
+    private var lastPortGroupsEpoch: UInt64 = 0
     private var measuredDelays: [String: UInt32] = [:]
+    private var pendingDelayNodes: Set<String> = []
+    private var delayIndex: [String: [(Int, Int)]] = [:]
+    private var delayIndexValid = false
+    private var delayQueue: [String] = []
+    private var delayActiveGroup: String?
+    private var delayToken: UUID?
+    private var delayBatch: DelayTestBatch?
+    private var delayStartTask: Task<Void, Never>?
+    private var delayCursor: UInt32 = 0
+    private var delayPollTask: Task<Void, Never>?
+    private var delayPollToken: UUID?
+    private var delayPollPending = false
+    private var delayPageBatchID: UInt32?
+    private var delayOwnership: UInt64 = 0
+    private var statusEpoch: UInt64 = 0
+    private var groupsEpoch: UInt64 = 0
+    private var profilesEpoch: UInt64 = 0
+    private var whitelistEpoch: UInt64 = 0
+    private var routeEpoch: UInt64 = 0
+    private var statusDirty = false
+    private var groupsDirty = false
+    private var profilesDirty = false
+    private var whitelistDirty = false
+    private var forceFullRefresh = false
+    private var statusFetchedEpoch: UInt64?
+    private var groupsFetchedEpoch: UInt64?
+    private var profilesFetchedEpoch: UInt64?
+    private var whitelistFetchedEpoch: UInt64?
+    private var refreshTask: Task<Void, Never>?
     private var acceptsLinks = false
     private var pendingLinks: [URL] = []
 
@@ -116,7 +150,7 @@ final class AppModel: ObservableObject {
                 openLinks(links)
                 await adoptInstalledTunEngine()
                 network.start {
-                    Task { try? await client.networkChanged() }
+                    Task { @MainActor in AppModel.shared.handleNetworkChange(client) }
                 }
                 let resume = atLogin ? (try? await client.wasConnected()) == true : false
                 if launchCheck.recovery == .normal, resume || appSettings?.autoConnect == true {
@@ -137,6 +171,12 @@ final class AppModel: ObservableObject {
         network.stop()
         trafficTimer?.invalidate()
         trafficTimer = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        delayPollTask?.cancel()
+        delayPollTask = nil
+        exitIpTask?.cancel()
+        exitIpTask = nil
         guard let client else { return done() }
         var finished = false
         let finish = {
@@ -290,45 +330,238 @@ final class AppModel: ObservableObject {
     func selectNode(group: String, node: String) {
         attempt { client in
             try await client.selectNode(group: group, node: node)
-            await self.refreshGroups()
         }
     }
 
     func testDelay(_ group: String) {
-        guard let client, !testingGroups.contains(group) else { return }
-        let nodes = groups.first(where: { $0.name == group })?.nodes.map(\.name) ?? []
-        guard !nodes.isEmpty else { return }
-        let profile = status?.profileId
+        guard client != nil, !testingGroups.contains(group) else { return }
+        guard let target = groups.first(where: { $0.name == group }), !target.nodes.isEmpty else { return }
         testingGroups.insert(group)
+        delayQueue.append(group)
+        startNextDelayBatch()
+    }
+
+    func testNodeDelay(_ node: String) async throws -> UInt32 {
+        let client = try await coreClient()
+        let before = try await client.status()
+        let epoch = routeEpoch
+        let delay = try await client.testNodeDelay(node)
+        let after = try await client.status()
+        guard before.sessionGeneration == after.sessionGeneration,
+              before.configGeneration == after.configGeneration,
+              epoch == routeEpoch
+        else { throw MessageError("the active configuration changed during the delay test") }
+        return delay
+    }
+
+    func pageStartDelayTest(nodes: [String]) async throws -> DelayTestBatch {
+        let client = try await coreClient()
+        invalidateDelayTests()
+        let ownership = delayOwnership
+        let batch = try await client.startDelayTest(nodes: nodes)
+        guard ownership == delayOwnership else {
+            try? await client.cancelDelayTest(id: batch.id)
+            return batch
+        }
+        delayPageBatchID = batch.id
+        return batch
+    }
+
+    func pageCancelDelayTest(id: UInt32) async throws {
+        let client = try await coreClient()
+        try await client.cancelDelayTest(id: id)
+        if delayPageBatchID == id { delayPageBatchID = nil }
+        if delayBatch?.id == id { scheduleDelayPoll() }
+    }
+
+    func pageDelayTestStatus(id: UInt32, cursor: UInt32) async throws -> DelayTestSnapshot {
+        let client = try await coreClient()
+        let snapshot = try await client.delayTestStatus(id: id, cursor: cursor)
+        if snapshot.state != .running, delayBatch?.id == id, let token = delayToken {
+            finishDelayBatch(token: token)
+        }
+        return snapshot
+    }
+
+    func cancelDelayTest(_ group: String) {
+        if let index = delayQueue.firstIndex(of: group) {
+            delayQueue.remove(at: index)
+            if testingGroups.contains(group) { testingGroups.remove(group) }
+            return
+        }
+        guard delayActiveGroup == group else { return }
+        guard let batch = delayBatch else {
+            delayToken = nil
+            delayActiveGroup = nil
+            delayCursor = 0
+            delayPollPending = false
+            delayPollToken = nil
+            delayPollTask?.cancel()
+            delayPollTask = nil
+            if testingGroups.contains(group) { testingGroups.remove(group) }
+            flushDelayUpdates()
+            startNextDelayBatch()
+            return
+        }
+        let token = delayToken
         Task {
-            defer { testingGroups.remove(group) }
-            let concurrency = min(6, nodes.count)
-            var nextIndex = concurrency
-            await withTaskGroup(of: (String, UInt32).self) { taskGroup in
-                for name in nodes.prefix(concurrency) {
-                    taskGroup.addTask {
-                        let delay = (try? await client.testNodeDelay(name)) ?? 0
-                        return (name, delay)
+            try? await client?.cancelDelayTest(id: batch.id)
+            if delayToken == token, delayBatch?.id == batch.id { scheduleDelayPoll() }
+        }
+    }
+
+    private func startNextDelayBatch() {
+        guard delayActiveGroup == nil, delayStartTask == nil, !delayQueue.isEmpty else { return }
+        let group = delayQueue.removeFirst()
+        guard let client, let target = groups.first(where: { $0.name == group }), !target.nodes.isEmpty else {
+            if testingGroups.contains(group) { testingGroups.remove(group) }
+            startNextDelayBatch()
+            return
+        }
+        delayPageBatchID = nil
+        delayOwnership &+= 1
+        let nodes = target.nodes.map(\.name)
+        let profile = status?.profileId
+        let token = UUID()
+        delayActiveGroup = group
+        delayToken = token
+        delayBatch = nil
+        delayCursor = 0
+        delayStartTask = Task {
+            do {
+                let batch = try await client.startDelayTest(nodes: nodes)
+                delayStartTask = nil
+                guard delayToken == token, profile == status?.profileId else {
+                    try? await client.cancelDelayTest(id: batch.id)
+                    if delayToken == token {
+                        finishDelayBatch(token: token)
+                    } else {
+                        startNextDelayBatch()
                     }
+                    return
                 }
-                for await (name, delay) in taskGroup {
-                    guard profile == status?.profileId else {
-                        taskGroup.cancelAll()
-                        return
-                    }
-                    measuredDelays[name] = delay
-                    groups = groups.map { withMeasuredDelays($0) }
-                    if nextIndex < nodes.count {
-                        let nextName = nodes[nextIndex]
-                        nextIndex += 1
-                        taskGroup.addTask {
-                            let d = (try? await client.testNodeDelay(nextName)) ?? 0
-                            return (nextName, d)
-                        }
-                    }
+                delayBatch = batch
+                scheduleDelayPoll()
+            } catch {
+                delayStartTask = nil
+                guard delayToken == token else {
+                    startNextDelayBatch()
+                    return
                 }
+                notice = describe(error)
+                finishDelayBatch(token: token)
             }
         }
+    }
+
+    private func scheduleDelayPoll() {
+        guard delayActiveGroup != nil, delayBatch != nil else { return }
+        guard let token = delayToken else { return }
+        if let task = delayPollTask {
+            if delayPollToken == token {
+                delayPollPending = true
+                return
+            }
+            task.cancel()
+            delayPollTask = nil
+            delayPollToken = nil
+            delayPollPending = false
+        }
+        delayPollToken = token
+        delayPollTask = Task {
+            defer {
+                if delayPollToken == token {
+                    delayPollTask = nil
+                    delayPollToken = nil
+                }
+            }
+            await pollDelayBatch(token: token)
+        }
+    }
+
+    private func pollDelayBatch(token: UUID) async {
+        while true {
+            guard delayToken == token, let batch = delayBatch, let client else { return }
+            guard let snapshot = try? await client.delayTestStatus(id: batch.id, cursor: delayCursor) else {
+                finishDelayBatch(token: token)
+                return
+            }
+            guard delayToken == token else { return }
+            delayCursor = snapshot.nextCursor
+            if snapshot.state != .superseded {
+                for result in snapshot.results { recordDelay(name: result.name, delay: result.delay) }
+                flushDelayUpdates()
+            }
+            if snapshot.state != .running {
+                finishDelayBatch(token: token)
+                return
+            }
+            if !delayPollPending { return }
+            delayPollPending = false
+        }
+    }
+
+    private func finishDelayBatch(token: UUID) {
+        guard delayToken == token else { return }
+        let group = delayActiveGroup
+        delayToken = nil
+        delayActiveGroup = nil
+        delayBatch = nil
+        delayCursor = 0
+        delayPollPending = false
+        if let group, testingGroups.contains(group) { testingGroups.remove(group) }
+        flushDelayUpdates()
+        startNextDelayBatch()
+    }
+
+    private func recordDelay(name: String, delay: UInt32) {
+        measuredDelays[name] = delay
+        pendingDelayNodes.insert(name)
+    }
+
+    private func flushDelayUpdates() {
+        guard !pendingDelayNodes.isEmpty else { return }
+        let names = pendingDelayNodes
+        pendingDelayNodes.removeAll()
+        if !delayIndexValid {
+            var index: [String: [(Int, Int)]] = [:]
+            for (groupIndex, group) in groups.enumerated() {
+                for (nodeIndex, node) in group.nodes.enumerated() {
+                    index[node.name, default: []].append((groupIndex, nodeIndex))
+                }
+            }
+            delayIndex = index
+            delayIndexValid = true
+        }
+        var next = groups
+        var changed = false
+        for name in names {
+            guard let delay = measuredDelays[name], let spots = delayIndex[name] else { continue }
+            for (groupIndex, nodeIndex) in spots where next[groupIndex].nodes[nodeIndex].delay != delay {
+                next[groupIndex].nodes[nodeIndex].delay = delay
+                changed = true
+            }
+        }
+        if changed {
+            groups = next
+            MainWindow.shared.emit("core-change", "groups")
+        }
+    }
+
+    private func invalidateDelayTests() {
+        delayToken = nil
+        delayActiveGroup = nil
+        delayBatch = nil
+        delayPageBatchID = nil
+        delayOwnership &+= 1
+        delayCursor = 0
+        delayPollPending = false
+        delayPollToken = nil
+        delayPollTask?.cancel()
+        delayPollTask = nil
+        delayQueue.removeAll()
+        pendingDelayNodes.removeAll()
+        if !testingGroups.isEmpty { testingGroups.removeAll() }
     }
 
     private func confirmDisclaimer() -> Bool {
@@ -358,6 +591,7 @@ final class AppModel: ObservableObject {
     func updateAppSettings(_ change: (inout AppSettings) -> Void) {
         guard client != nil, var next = appSettings else { return }
         change(&next)
+        guard next != appSettings else { return }
         appSettings = next
         settingsRevision += 1
         pendingSettings = next
@@ -377,7 +611,7 @@ final class AppModel: ObservableObject {
                 notice = describe(error)
             }
             if pendingSettings == nil, let actual = try? await client.appSettings(), revision == settingsRevision {
-                appSettings = actual
+                if appSettings != actual { appSettings = actual }
             }
         }
     }
@@ -389,7 +623,8 @@ final class AppModel: ObservableObject {
         try await client.setAppSettings(settings)
         settingsRevision += 1
         if settings.language != appSettings?.language { AppLanguage.store(settings.language) }
-        appSettings = (try? await client.appSettings()) ?? settings
+        let next = (try? await client.appSettings()) ?? settings
+        if appSettings != next { appSettings = next }
     }
 
     private func refreshAppSettings() async {
@@ -398,8 +633,8 @@ final class AppModel: ObservableObject {
         guard let client, let next = try? await client.appSettings() else { return }
         let port = try? await client.mixedProxyPort()
         guard revision == settingsRevision else { return }
-        appSettings = next
-        proxyPort = port
+        if appSettings != next { appSettings = next }
+        if let port, proxyPort != port { proxyPort = port }
     }
 
     // MARK: Whitelist
@@ -416,8 +651,14 @@ final class AppModel: ObservableObject {
         updateTrafficActiveState()
         if visible {
             logger.notice("menu panel shown")
-            Task { await refreshGroups() }
-            if exitIpFetchedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true { refreshExitIp() }
+            groupsDirty = true
+            if exitIpDirty {
+                exitIpDirty = false
+                refreshExitIp()
+            } else if exitIpFetchedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true {
+                refreshExitIp(force: true)
+            }
+            scheduleRefresh()
         }
         updateTrafficTimer()
     }
@@ -426,6 +667,19 @@ final class AppModel: ObservableObject {
         guard windowVisible != visible else { return }
         windowVisible = visible
         updateMonitorActiveState()
+        guard visible else { return }
+        exitIpDirty = false
+        scheduleRefresh()
+    }
+
+    private func handleNetworkChange(_ client: CoreClient) {
+        invalidateExitIp()
+        if menuVisible {
+            refreshExitIp()
+        } else if !windowVisible {
+            exitIpDirty = true
+        }
+        Task { try? await client.networkChanged() }
     }
 
     private func updateMonitorActiveState() {
@@ -456,38 +710,161 @@ final class AppModel: ObservableObject {
 
     // MARK: Refresh
 
+    private enum RefreshKind {
+        case status, groups, profiles, whitelist
+    }
+
+    private var hasUIConsumer: Bool { windowVisible || menuVisible }
+
     private func handle(_ change: Change) {
         MainWindow.shared.emit("core-change", String(describing: change))
         switch change {
-        case .status: Task { await refreshStatus() }
-        case .profiles: Task { await refreshProfiles() }
-        case .groups: Task { await refreshGroups() }
-        case .whitelist: Task { await refreshWhitelist() }
+        case .status:
+            statusEpoch &+= 1
+            statusDirty = true
+        case .profiles:
+            profilesEpoch &+= 1
+            profilesDirty = true
+            groupsEpoch &+= 1
+            groupsDirty = true
+            statusEpoch &+= 1
+            statusDirty = true
+        case .providers:
+            statusEpoch &+= 1
+            statusDirty = true
+            groupsEpoch &+= 1
+            groupsDirty = true
+        case .groups:
+            groupsEpoch &+= 1
+            groupsDirty = true
+        case .whitelist:
+            whitelistEpoch &+= 1
+            whitelistDirty = true
+        case .delayTest:
+            scheduleDelayPoll()
+            return
         }
+        scheduleRefresh()
     }
 
     func refreshAll() async {
         await refreshAppSettings()
-        await refreshStatus()
-        await refreshProfiles()
-        await refreshWhitelist()
-        await refreshGroups()
+        guard client != nil else { return }
+        forceFullRefresh = true
+        statusEpoch &+= 1
+        groupsEpoch &+= 1
+        profilesEpoch &+= 1
+        whitelistEpoch &+= 1
+        statusDirty = true
+        groupsDirty = true
+        profilesDirty = true
+        whitelistDirty = true
+        scheduleRefresh()
+        await refreshTask?.value
     }
 
-    private func refreshStatus() async {
-        guard let client, let next = try? await client.status() else { return }
-        if status?.profileId != next.profileId { measuredDelays.removeAll() }
+    private func refreshStatusNow() async {
+        if !statusDirty {
+            statusEpoch &+= 1
+            statusDirty = true
+        }
+        scheduleRefresh()
+        await refreshTask?.value
+    }
+
+    private func scheduleRefresh() {
+        guard refreshTask == nil else { return }
+        refreshTask = Task {
+            await Task.yield()
+            while true {
+                let kinds = takeDirty()
+                if kinds.isEmpty { break }
+                await performRefresh(kinds)
+            }
+            refreshTask = nil
+        }
+    }
+
+    private func takeDirty() -> [RefreshKind] {
+        var kinds: [RefreshKind] = []
+        if statusDirty {
+            statusDirty = false
+            kinds.append(.status)
+        }
+        if hasUIConsumer || forceFullRefresh {
+            if groupsDirty { groupsDirty = false; kinds.append(.groups) }
+            if profilesDirty { profilesDirty = false; kinds.append(.profiles) }
+            if whitelistDirty { whitelistDirty = false; kinds.append(.whitelist) }
+            forceFullRefresh = false
+        }
+        return kinds
+    }
+
+    private func performRefresh(_ kinds: [RefreshKind]) async {
+        for kind in kinds {
+            switch kind {
+            case .status: await fetchStatus()
+            case .groups: await fetchGroups()
+            case .profiles: await fetchProfiles()
+            case .whitelist: await fetchWhitelist()
+            }
+        }
+    }
+
+    private func fetchStatus() async {
+        guard let client else { return }
+        let epoch = statusEpoch
+        guard let next = try? await client.status() else { return }
+        guard epoch == statusEpoch else {
+            statusDirty = true
+            return
+        }
+        statusFetchedEpoch = epoch
+        statusDirty = false
+        let profileChanged = status?.profileId != next.profileId
+        let engineChanged = status.map { Self.engineKey($0.engine) != Self.engineKey(next.engine) } ?? true
+        let sessionChanged = status.map { $0.sessionGeneration != next.sessionGeneration } ?? true
+        let configChanged = status.map { $0.configGeneration != next.configGeneration } ?? true
         let changed = status.map { old in
             Self.engineKey(old.engine) != Self.engineKey(next.engine) || old.mode != next.mode
                 || old.currentNode != next.currentNode || old.profileId != next.profileId
+                || old.routeMode != next.routeMode
+                || old.sessionGeneration != next.sessionGeneration
+                || old.configGeneration != next.configGeneration
+                || old.networkGeneration != next.networkGeneration
         } ?? true
-        status = next
+        if profileChanged {
+            groupsEpoch &+= 1
+            groupsDirty = true
+        }
+        if profileChanged || engineChanged || sessionChanged || configChanged {
+            measuredDelays.removeAll()
+            invalidateDelayTests()
+        }
+        if status != next { status = next }
         updateTrafficActiveState()
         updateTrafficTimer()
-        proxyPort = try? await client.mixedProxyPort()
+        if changed || proxyPort == nil || lastPortRevision != settingsRevision || lastPortGroupsEpoch != groupsEpoch {
+            let revision = settingsRevision
+            let groupsAtStart = groupsEpoch
+            if let port = try? await client.mixedProxyPort(), epoch == statusEpoch {
+                lastPortRevision = revision
+                lastPortGroupsEpoch = groupsAtStart
+                if proxyPort != port { proxyPort = port }
+            }
+        }
         if changed {
-            refreshExitIp()
-            await refreshGroups()
+            invalidateExitIp()
+            if hasUIConsumer {
+                if !windowVisible { refreshExitIp() }
+                if groupsDirty || groupsFetchedEpoch != groupsEpoch {
+                    groupsDirty = true
+                    scheduleRefresh()
+                }
+            } else {
+                exitIpDirty = true
+                groupsDirty = true
+            }
         }
     }
 
@@ -501,31 +878,158 @@ final class AppModel: ObservableObject {
         return group
     }
 
-    private func refreshWhitelist() async {
-        guard let client, let next = try? await client.whitelist() else { return }
-        whitelist = next
-    }
-
-    private func refreshProfiles() async {
-        guard let client, let next = try? await client.profiles() else { return }
-        profiles = next
-    }
-
-    private func refreshGroups() async {
+    private func fetchWhitelist() async {
         guard let client else { return }
-        groups = ((try? await client.groups()) ?? []).map(withMeasuredDelays)
-    }
-
-    private func refreshExitIp() {
-        guard let client else { return }
-        exitIpTask?.cancel()
-        exitIp = nil
-        exitIpTask = Task {
-            let ip = try? await client.exitIp()
-            guard !Task.isCancelled else { return }
-            exitIp = ip
-            exitIpFetchedAt = Date()
+        let epoch = whitelistEpoch
+        guard let next = try? await client.whitelist() else { return }
+        guard epoch == whitelistEpoch else {
+            whitelistDirty = true
+            return
         }
+        whitelistFetchedEpoch = epoch
+        whitelistDirty = false
+        if whitelist != next { whitelist = next }
+    }
+
+    private func fetchProfiles() async {
+        guard let client else { return }
+        let epoch = profilesEpoch
+        guard let next = try? await client.profiles() else { return }
+        guard epoch == profilesEpoch else {
+            profilesDirty = true
+            return
+        }
+        profilesFetchedEpoch = epoch
+        profilesDirty = false
+        if profiles != next { profiles = next }
+    }
+
+    private func fetchGroups() async {
+        guard let client else { return }
+        let epoch = groupsEpoch
+        guard let fetched = try? await client.groups() else {
+            if epoch == groupsEpoch {
+                groupsDirty = false
+                if !groups.isEmpty {
+                    delayIndexValid = false
+                    groups = []
+                }
+            } else {
+                groupsDirty = true
+            }
+            return
+        }
+        guard epoch == groupsEpoch else {
+            groupsDirty = true
+            return
+        }
+        groupsFetchedEpoch = epoch
+        groupsDirty = false
+        delayIndexValid = false
+        let next = fetched.map(withMeasuredDelays)
+        if groups != next { groups = next }
+    }
+
+    private func refreshExitIp(force: Bool = false) {
+        guard let client else { return }
+        let epoch = routeEpoch
+        if exitIpTask != nil, exitIpEpoch == epoch { return }
+        if !force, exitIpFetchedEpoch == epoch, exitIpFetchedAt != nil, exitIp != nil { return }
+        _ = startExitIpFetch(client: client, epoch: epoch)
+    }
+
+    private func invalidateExitIp() {
+        routeEpoch &+= 1
+        exitIpTask?.cancel()
+        exitIpTask = nil
+        exitIpFetchedAt = nil
+        if exitIp != nil { exitIp = nil }
+    }
+
+    private func startExitIpFetch(client: CoreClient, epoch: UInt64) -> Task<Result<ExitIp, Error>, Never> {
+        if let exitIpTask, exitIpEpoch == epoch { return exitIpTask }
+        exitIpTask?.cancel()
+        if exitIp != nil { exitIp = nil }
+        let task: Task<Result<ExitIp, Error>, Never> = Task {
+            do {
+                let ip = try await client.exitIp()
+                guard !Task.isCancelled, epoch == routeEpoch else {
+                    if exitIpEpoch == epoch { exitIpTask = nil }
+                    return .failure(CancellationError())
+                }
+                exitIp = ip
+                exitIpFetchedAt = Date()
+                exitIpFetchedEpoch = epoch
+                if exitIpEpoch == epoch { exitIpTask = nil }
+                return .success(ip)
+            } catch {
+                if exitIpEpoch == epoch { exitIpTask = nil }
+                return .failure(error)
+            }
+        }
+        exitIpTask = task
+        exitIpEpoch = epoch
+        return task
+    }
+
+    func pageStatus() async throws -> Status {
+        let client = try await coreClient()
+        if !statusDirty, let status, statusFetchedEpoch == statusEpoch { return status }
+        statusDirty = true
+        scheduleRefresh()
+        await refreshTask?.value
+        if !statusDirty, let status, statusFetchedEpoch == statusEpoch { return status }
+        return try await client.status()
+    }
+
+    func pageGroups() async throws -> [ProxyGroup] {
+        let client = try await coreClient()
+        if !groupsDirty, groupsFetchedEpoch == groupsEpoch { return groups }
+        groupsDirty = true
+        scheduleRefresh()
+        await refreshTask?.value
+        if !groupsDirty, groupsFetchedEpoch == groupsEpoch { return groups }
+        return try await client.groups().map(withMeasuredDelays)
+    }
+
+    func pageProfiles() async throws -> [Profile] {
+        let client = try await coreClient()
+        if !profilesDirty, profilesFetchedEpoch == profilesEpoch { return profiles }
+        profilesDirty = true
+        scheduleRefresh()
+        await refreshTask?.value
+        if !profilesDirty, profilesFetchedEpoch == profilesEpoch { return profiles }
+        return try await client.profiles()
+    }
+
+    func pageWhitelist() async throws -> WhitelistState {
+        let client = try await coreClient()
+        if !whitelistDirty, whitelistFetchedEpoch == whitelistEpoch, let whitelist { return whitelist }
+        whitelistDirty = true
+        scheduleRefresh()
+        await refreshTask?.value
+        if !whitelistDirty, whitelistFetchedEpoch == whitelistEpoch, let whitelist { return whitelist }
+        return try await client.whitelist()
+    }
+
+    func pageExitIp() async throws -> ExitIp {
+        let client = try await coreClient()
+        var lastError: Error?
+        for _ in 0..<2 {
+            let epoch = routeEpoch
+            let task = startExitIpFetch(client: client, epoch: epoch)
+            let result = await task.value
+            switch result {
+            case .success(let ip):
+                if epoch == routeEpoch { return ip }
+                lastError = CancellationError()
+            case .failure(let error):
+                if epoch == routeEpoch { throw error }
+                lastError = error
+            }
+        }
+        if let lastError { throw lastError }
+        throw CancellationError()
     }
 
     private func updateTrafficTimer() {
@@ -587,12 +1091,13 @@ final class AppModel: ObservableObject {
     private func command(_ body: @escaping @MainActor (CoreClient) async throws -> Void) -> Task<Void, Never>? {
         guard let client else { return nil }
         busyCount += 1
-        busy = true
+        if !busy { busy = true }
         return Task {
             do { try await body(client) } catch { notice = describe(error) }
-            await refreshStatus()
+            await refreshStatusNow()
             busyCount -= 1
-            busy = busyCount > 0
+            let next = busyCount > 0
+            if busy != next { busy = next }
         }
     }
 
@@ -600,12 +1105,13 @@ final class AppModel: ObservableObject {
     func engineCommand(_ body: @MainActor (CoreClient) async throws -> Void) async throws {
         let client = try await coreClient()
         busyCount += 1
-        busy = true
+        if !busy { busy = true }
         var failure: Error?
         do { try await body(client) } catch { failure = error }
-        await refreshStatus()
+        await refreshStatusNow()
         busyCount -= 1
-        busy = busyCount > 0
+        let next = busyCount > 0
+        if busy != next { busy = next }
         if let failure { throw failure }
     }
 

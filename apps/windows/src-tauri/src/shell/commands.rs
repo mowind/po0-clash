@@ -5,10 +5,10 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use super::po0::{
-    AppSettings, Connection, Connections, Core, CoreError, EngineOptions, ExitIp, GeoFile,
-    HotkeyAction, ImportResult, IntranetIp, LogEntry, Mode, Profile, ProfileEdit, ProfileOverride,
-    Provider, ProviderKind, ProxyGroup, RestoreScope, RouteMode, Rule, RuleMatch, Script, Status,
-    Traffic, TrafficOverview, WebDav, WhitelistState,
+    AppSettings, Connection, Connections, Core, CoreError, DelayTestBatch, DelayTestSnapshot,
+    EngineOptions, ExitIp, GeoFile, HotkeyAction, ImportResult, IntranetIp, LogEntry, Mode,
+    Profile, ProfileEdit, ProfileOverride, Provider, ProviderKind, ProxyGroup, RestoreScope,
+    RouteMode, Rule, RuleMatch, Script, Status, Traffic, TrafficOverview, WebDav, WhitelistState,
 };
 use super::{Launch, LaunchNotice, autostart, hotkeys, language, loopback};
 
@@ -236,6 +236,29 @@ pub async fn test_delay(core: CoreState<'_>, group: String) -> Reply<ProxyGroup>
 #[tauri::command]
 pub async fn test_node_delay(core: CoreState<'_>, node: String) -> Reply<u32> {
     blocking(&core, move |c| c.test_node_delay(node)).await
+}
+
+#[tauri::command]
+pub async fn start_delay_test(core: CoreState<'_>, nodes: Vec<String>) -> Reply<DelayTestBatch> {
+    blocking(&core, move |c| c.start_delay_test(nodes)).await
+}
+
+#[tauri::command]
+pub async fn cancel_delay_test(core: CoreState<'_>, id: u32) -> Reply<()> {
+    blocking(&core, move |c| {
+        c.cancel_delay_test(id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delay_test_status(
+    core: CoreState<'_>,
+    id: u32,
+    cursor: u32,
+) -> Reply<DelayTestSnapshot> {
+    blocking(&core, move |c| Ok(c.delay_test_status(id, cursor))).await
 }
 
 #[tauri::command]

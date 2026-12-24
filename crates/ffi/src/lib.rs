@@ -92,7 +92,15 @@ mirror_enum!(Change {
     Status,
     Profiles,
     Groups,
-    Whitelist
+    Providers,
+    Whitelist,
+    DelayTest
+});
+mirror_enum!(DelayTestState {
+    Running,
+    Completed,
+    Cancelled,
+    Superseded
 });
 
 mirror_enum!(LogLevel {
@@ -780,6 +788,9 @@ pub struct Status {
     pub route_mode: RouteMode,
     pub profile_id: Option<String>,
     pub current_node: Option<String>,
+    pub session_generation: u64,
+    pub config_generation: u64,
+    pub network_generation: u64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1005,6 +1016,39 @@ pub struct WhitelistState {
     pub entries: Vec<WhitelistEntry>,
 }
 
+mirror_record!(DelayResult {
+    name: String,
+    delay: u32,
+    error: Option<String>
+});
+mirror_record!(DelayTestBatch {
+    id: u32,
+    total: u32
+});
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DelayTestSnapshot {
+    pub id: u32,
+    pub state: DelayTestState,
+    pub total: u32,
+    pub done: u32,
+    pub results: Vec<DelayResult>,
+    pub next_cursor: u32,
+}
+
+impl From<core::DelayTestSnapshot> for DelayTestSnapshot {
+    fn from(value: core::DelayTestSnapshot) -> Self {
+        Self {
+            id: value.id,
+            state: value.state.into(),
+            total: value.total,
+            done: value.done,
+            results: value.results.into_iter().map(Into::into).collect(),
+            next_cursor: value.next_cursor,
+        }
+    }
+}
+
 impl From<core::Status> for Status {
     fn from(value: core::Status) -> Self {
         Self {
@@ -1013,6 +1057,9 @@ impl From<core::Status> for Status {
             route_mode: value.route_mode.into(),
             profile_id: value.profile_id,
             current_node: value.current_node,
+            session_generation: value.session_generation,
+            config_generation: value.config_generation,
+            network_generation: value.network_generation,
         }
     }
 }
@@ -1431,6 +1478,18 @@ impl Po0Core {
 
     pub fn test_node_delay(&self, node: String) -> Result<u32> {
         Ok(self.inner.test_node_delay(node)?)
+    }
+
+    pub fn start_delay_test(&self, nodes: Vec<String>) -> Result<DelayTestBatch> {
+        Ok(self.inner.start_delay_test(nodes)?.into())
+    }
+
+    pub fn cancel_delay_test(&self, id: u32) {
+        self.inner.cancel_delay_test(id);
+    }
+
+    pub fn delay_test_status(&self, id: u32, cursor: u32) -> DelayTestSnapshot {
+        self.inner.delay_test_status(id, cursor).into()
     }
 
     pub fn whitelist(&self) -> WhitelistState {

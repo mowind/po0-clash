@@ -364,4 +364,5 @@ export default {
   'profiles.more': '更多',
   'color.pine': '松绿',
   'nodes.count': '{count} 个节点',
+  'shell.errorsDropped': '窗口隐藏期间丢弃了 {count} 条较早的错误通知。',
 };

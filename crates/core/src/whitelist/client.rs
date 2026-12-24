@@ -1,12 +1,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::Secret;
 use super::route::RequestRoute;
 use super::transport::{Method, Response, SendError, Transport};
+use super::{InFlight, Secret};
 use crate::model::{WhitelistKind, WhitelistOutcome, WhitelistResult};
 use crate::util::{self, encode_component, snippet};
 
@@ -25,6 +24,7 @@ const DEADLINE_SLACK: Duration = Duration::from_secs(1);
 pub struct Client<'a> {
     pub transport: &'a Transport,
     pub route: RequestRoute,
+    pub request: &'a InFlight<'a>,
 }
 
 pub struct Polled {
@@ -37,7 +37,7 @@ impl Client<'_> {
     /// slot and evicts the oldest entry (ADR 0004). A pinned entry sends `?slot=N` on that
     /// add (ADR 0023). ggy has no read-only form: its link adds the caller's /24 on every
     /// GET (ADR 0012). ggy ignores `slot`.
-    pub fn poll(&self, secret: &Secret) -> Polled {
+    pub fn poll(&self, secret: &Secret) -> Option<Polled> {
         let status = match secret.kind {
             WhitelistKind::Po0 => self.call_po0(
                 secret,
@@ -45,24 +45,24 @@ impl Client<'_> {
                 false,
                 PO0_APIS.len() as u32,
                 POLL_TIMEOUT,
-            ),
+            )?,
             WhitelistKind::Ggy => {
-                self.call_url(secret, Method::Get, &secret.request_url(), 1, POLL_TIMEOUT)
+                self.call_url(secret, Method::Get, &secret.request_url(), 1, POLL_TIMEOUT)?
             }
         };
         if status.outcome != WhitelistOutcome::NotApplied {
-            return Polled {
+            return Some(Polled {
                 result: status,
                 added: false,
-            };
+            });
         }
-        Polled {
-            result: self.whitelist(secret),
+        Some(Polled {
+            result: self.whitelist(secret)?,
             added: true,
-        }
+        })
     }
 
-    pub fn whitelist(&self, secret: &Secret) -> WhitelistResult {
+    pub fn whitelist(&self, secret: &Secret) -> Option<WhitelistResult> {
         match secret.kind {
             WhitelistKind::Po0 => {
                 self.call_po0(secret, Method::Post, true, ATTEMPTS, REQUEST_TIMEOUT)
@@ -84,12 +84,15 @@ impl Client<'_> {
         add: bool,
         attempts: u32,
         timeout: Duration,
-    ) -> WhitelistResult {
+    ) -> Option<WhitelistResult> {
         let start = PO0_ENDPOINT_INDEX.load(Ordering::Relaxed) % PO0_APIS.len();
         let mut last_error = String::new();
         for attempt in 0..attempts {
-            if attempt > 0 {
-                thread::sleep(RETRY_DELAY * attempt);
+            if attempt > 0 && self.request.wait(RETRY_DELAY * attempt) {
+                return None;
+            }
+            if self.request.cancelled() {
+                return None;
             }
             let idx = (start + attempt as usize) % PO0_APIS.len();
             let url = if add {
@@ -98,16 +101,24 @@ impl Client<'_> {
                 po0_url_on(PO0_APIS[idx], &secret.value)
             };
             let route = self.route.for_url(&url);
-            match self
-                .transport
-                .send(method, &url, &route, timeout + DEADLINE_SLACK)
-            {
+            let sent = self.transport.send(
+                method,
+                &url,
+                &route,
+                timeout + DEADLINE_SLACK,
+                self.request.epoch(),
+            );
+            if self.request.cancelled() {
+                return None;
+            }
+            match sent {
+                Err(SendError::Cancelled) => return None,
                 Ok(response) if is_transient(&response) => {
                     last_error = format!("HTTP {}", response.status);
                 }
                 Ok(response) => {
                     PO0_ENDPOINT_INDEX.store(idx, Ordering::Relaxed);
-                    return parse(secret, &response);
+                    return Some(parse(secret, &response));
                 }
                 Err(SendError::Timeout) => {
                     last_error = SendError::Timeout.to_string();
@@ -116,11 +127,14 @@ impl Client<'_> {
                 Err(error) => last_error = error.to_string(),
             }
         }
-        result(
+        if self.request.cancelled() {
+            return None;
+        }
+        Some(result(
             WhitelistOutcome::Error,
             None,
             Some(secret.redact(&last_error)),
-        )
+        ))
     }
 
     fn call_url(
@@ -130,21 +144,32 @@ impl Client<'_> {
         url: &str,
         attempts: u32,
         timeout: Duration,
-    ) -> WhitelistResult {
+    ) -> Option<WhitelistResult> {
         let route = self.route.for_url(url);
         let mut last_error = String::new();
         for attempt in 1..=attempts {
-            if attempt > 1 {
-                thread::sleep(RETRY_DELAY * (attempt - 1));
+            if attempt > 1 && self.request.wait(RETRY_DELAY * (attempt - 1)) {
+                return None;
             }
-            match self
-                .transport
-                .send(method, url, &route, timeout + DEADLINE_SLACK)
-            {
+            if self.request.cancelled() {
+                return None;
+            }
+            let sent = self.transport.send(
+                method,
+                url,
+                &route,
+                timeout + DEADLINE_SLACK,
+                self.request.epoch(),
+            );
+            if self.request.cancelled() {
+                return None;
+            }
+            match sent {
+                Err(SendError::Cancelled) => return None,
                 Ok(response) if is_transient(&response) => {
                     last_error = format!("HTTP {}", response.status);
                 }
-                Ok(response) => return parse(secret, &response),
+                Ok(response) => return Some(parse(secret, &response)),
                 Err(SendError::Timeout) => {
                     last_error = SendError::Timeout.to_string();
                     self.transport.reset();
@@ -152,11 +177,14 @@ impl Client<'_> {
                 Err(error) => last_error = error.to_string(),
             }
         }
-        result(
+        if self.request.cancelled() {
+            return None;
+        }
+        Some(result(
             WhitelistOutcome::Error,
             None,
             Some(secret.redact(&last_error)),
-        )
+        ))
     }
 }
 

@@ -11,7 +11,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.yuuukicreation.po0clash.R
 import io.github.yuuukicreation.po0clash.core.AndroidVpnOptions
 import io.github.yuuukicreation.po0clash.core.AppSettings
-import io.github.yuuukicreation.po0clash.core.Change
+import io.github.yuuukicreation.po0clash.core.DelayTestState
 import io.github.yuuukicreation.po0clash.core.EngineOptions
 import io.github.yuuukicreation.po0clash.core.EngineState
 import io.github.yuuukicreation.po0clash.core.Node
@@ -28,18 +28,21 @@ import io.github.yuuukicreation.po0clash.engine
 import io.github.yuuukicreation.po0clash.userMessage
 import io.github.yuuukicreation.po0clash.vpn.Po0VpnService
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -75,8 +78,11 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     private val optionWriter = Dispatchers.IO.limitedParallelism(1)
+    private val optionWriteId = AtomicLong()
+    private val optionWriteLock = Any()
     private val overrideWriter = Dispatchers.IO.limitedParallelism(1)
-    private val delayTester = Dispatchers.IO.limitedParallelism(6)
+    private val delayStartLock = Any()
+    private val delayBatch = DelayBatchState(_busy)
     private val _scripts = MutableStateFlow(emptyList<Script>())
     val scripts = _scripts.asStateFlow()
     private val _shareNodes = MutableStateFlow(emptyList<ShareNode>())
@@ -124,56 +130,114 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun refresh(vararg changes: Change) = changes.forEach(engine::refresh)
-
     fun disconnect() = Po0VpnService.stop(app)
 
     fun setMode(mode: Mode) = launch(BUSY_MODE) {
         core.setMode(mode)
-        refresh(Change.STATUS, Change.GROUPS)
         null
     }
 
     fun selectNode(group: String, node: String) = launch("node:$group") {
         core.selectNode(group, node)
-        refresh(Change.GROUPS, Change.STATUS)
         null
     }
 
-    fun testDelay(group: String) = launch(busyDelay(group), delayTester) {
-        val nodes = engine.groups.value.firstOrNull { it.name == group }?.nodes.orEmpty().map { it.name }
-        if (nodes.isEmpty()) return@launch null
-        coroutineScope {
-            nodes.map { nodeName ->
-                async(delayTester) {
-                    val key = busyNodeDelay(nodeName)
-                    _busy.update { it + key }
-                    try {
-                        val delay = runCatching { core.testNodeDelay(nodeName) }.getOrDefault(0u)
-                        engine.setNodeDelay(nodeName, delay)
-                    } finally {
-                        _busy.update { it - key }
-                    }
+    fun testDelay(group: String) {
+        val key = busyDelay(group)
+        if (key in _busy.value) return
+        val nodes = engine.groups.value.firstOrNull { it.name == group }?.nodes.orEmpty().map { it.name }.distinct()
+        if (nodes.isEmpty()) return
+        val keys = nodes.map { busyNodeDelay(it) }.toSet() + key
+        if (delayBatch.isBlocked(keys)) return
+        val token = engine.advanceDelayGeneration()
+        val sessionGeneration = engine.status.value.sessionGeneration
+        val configGeneration = engine.status.value.configGeneration
+        lateinit var job: Job
+        job = viewModelScope.launch(Dispatchers.IO, CoroutineStart.LAZY) {
+            var id: UInt? = null
+            var terminal = false
+            try {
+                val batch = synchronized(delayStartLock) {
+                    if (!job.isActive || engine.delayGeneration.value != token ||
+                        engine.status.value.sessionGeneration != sessionGeneration ||
+                        engine.status.value.configGeneration != configGeneration
+                    ) return@launch
+                    core.startDelayTest(nodes)
                 }
-            }.forEach { it.await() }
+                id = batch.id
+                var cursor = 0u
+                var seen = engine.delayTestRevision.value
+                while (job.isActive) {
+                    val snapshot = core.delayTestStatus(batch.id, cursor)
+                    cursor = snapshot.nextCursor
+                    if (snapshot.state == DelayTestState.SUPERSEDED) {
+                        terminal = true
+                        break
+                    }
+                    if (engine.delayGeneration.value != token ||
+                        engine.status.value.sessionGeneration != sessionGeneration ||
+                        engine.status.value.configGeneration != configGeneration
+                    ) break
+                    if (snapshot.results.isNotEmpty()) {
+                        val delays = LinkedHashMap<String, UInt>()
+                        for (result in snapshot.results) delays[result.name] = result.delay
+                        val done = delays.keys.map { busyNodeDelay(it) }.filter { it in keys }.toSet()
+                        if (!delayBatch.apply(job, done) { engine.applyDelayResults(token, delays) }) break
+                    }
+                    if (snapshot.state != DelayTestState.RUNNING) {
+                        terminal = true
+                        break
+                    }
+                    if (engine.delayTestRevision.value == seen && engine.delayGeneration.value == token) {
+                        combine(engine.delayTestRevision, engine.delayGeneration) { revision, generation ->
+                            revision != seen || generation != token
+                        }.first { it }
+                    }
+                    seen = engine.delayTestRevision.value
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _messages.send(e.userMessage())
+            } finally {
+                if (!terminal) id?.let { runCatching { core.cancelDelayTest(it) } }
+                delayBatch.finish(job)
+            }
         }
-        null
+        val previous = delayBatch.begin(job, keys)
+        previous?.cancel()
+        job.start()
     }
 
-    fun testNodeDelay(node: String) = launch(busyNodeDelay(node)) {
-        engine.setNodeDelay(node, core.testNodeDelay(node))
-        null
+    fun testNodeDelay(node: String) {
+        val token = engine.delayGeneration.value
+        val sessionGeneration = engine.status.value.sessionGeneration
+        val configGeneration = engine.status.value.configGeneration
+        launch(busyNodeDelay(node)) {
+            val delay = core.testNodeDelay(node)
+            if (engine.status.value.sessionGeneration == sessionGeneration && engine.status.value.configGeneration == configGeneration) {
+                engine.applyDelayResults(token, mapOf(node to delay))
+            }
+            null
+        }
     }
 
     /** Applies at once on screen; the core gets only the latest options when several changes queue up. */
     fun setOptions(change: (EngineOptions) -> EngineOptions) {
-        val next = _options.updateAndGet(change)
+        val (write, next, invalidateDelays) = synchronized(optionWriteLock) {
+            val before = _options.value
+            val next = _options.updateAndGet(change)
+            Triple(optionWriteId.incrementAndGet(), next, before.testUrl != next.testUrl)
+        }
+        if (invalidateDelays) engine.invalidateDelays()
         viewModelScope.launch(optionWriter) {
-            if (_options.value != next) return@launch
+            if (write != optionWriteId.get()) return@launch
             try {
                 synchronized(engine.vpnOptionsLock) { core.setEngineOptions(next) }
             } catch (e: Exception) {
-                _options.value = core.engineOptions()
+                synchronized(optionWriteLock) {
+                    if (write == optionWriteId.get()) _options.value = core.engineOptions()
+                }
                 _messages.send(e.userMessage())
             }
         }
@@ -227,7 +291,6 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         engine.reloadAppSettings()
         _options.value = core.engineOptions()
         _scripts.value = core.scripts()
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS, Change.WHITELIST)
         return app.getString(R.string.restore_done)
     }
 
@@ -264,13 +327,11 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun addSubscription(url: String, name: String) = launch(BUSY_PROFILES) {
         val profile = core.addSubscription(url.trim())
         if (name.isNotBlank()) core.editProfile(profile.id, ProfileEdit(name.trim(), profile.url, profile.autoUpdate, profile.updateHours))
-        refresh(Change.PROFILES)
         null
     }
 
     fun importLinks(text: String) = launch(BUSY_PROFILES) {
         val result = core.importLinks(text)
-        refresh(Change.PROFILES)
         app.resources.getQuantityString(R.plurals.imported_links, result.added.toInt(), result.added.toInt())
     }
 
@@ -281,13 +342,11 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
             .orEmpty()
         val content = checkNotNull(resolver.openInputStream(uri)).use { it.readBytes().decodeToString() }
         val profile = core.importFile(name, content)
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         app.getString(R.string.imported_file, profile.name)
     }
 
     fun editProfile(id: String, edit: ProfileEdit) = launch(busyProfile(id)) {
         core.editProfile(id, edit)
-        refresh(Change.PROFILES)
         null
     }
 
@@ -304,26 +363,22 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (from >= 0 && to in ids.indices) {
             ids.add(to, ids.removeAt(from))
             core.reorderProfiles(ids)
-            refresh(Change.PROFILES)
         }
         null
     }
 
     fun updateProfile(id: String) = launch(busyProfile(id)) {
         core.updateProfile(id)
-        refresh(Change.PROFILES, Change.GROUPS)
         null
     }
 
     fun removeProfile(id: String) = launch(busyProfile(id)) {
         core.removeProfile(id)
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         null
     }
 
     fun selectProfile(id: String) = launch(BUSY_PROFILES) {
         core.selectProfile(id)
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         null
     }
 
@@ -341,7 +396,6 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(overrideWriter) {
             try {
                 core.setProfileOverride(id, next)
-                refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
             } catch (e: Exception) {
                 _messages.send(e.userMessage())
                 runCatching { core.profileOverride(id) }.getOrNull()?.let { withContext(Dispatchers.Main) { revert(it) } }
@@ -365,7 +419,6 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun saveScript(script: Script, onSaved: (Script) -> Unit = {}) = launch(BUSY_SCRIPT) {
         val saved = core.saveScript(script)
         _scripts.value = core.scripts()
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         viewModelScope.launch(Dispatchers.Main) { onSaved(saved) }
         app.getString(R.string.script_saved)
     }
@@ -373,7 +426,6 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun removeScript(id: String) = launch(BUSY_SCRIPT) {
         core.removeScript(id)
         _scripts.value = core.scripts()
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         null
     }
 
@@ -385,14 +437,12 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     fun renameShareNode(id: String, name: String, newName: String) = launch(busyProfile(id)) {
         core.renameShareNode(id, name, newName)
         _shareNodes.value = core.shareNodes(id)
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         null
     }
 
     fun removeShareNode(id: String, name: String) = launch(busyProfile(id)) {
         core.removeShareNode(id, name)
         _shareNodes.value = core.shareNodes(id)
-        refresh(Change.PROFILES, Change.STATUS, Change.GROUPS)
         null
     }
 
@@ -444,31 +494,26 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun setWhitelistEnabled(enabled: Boolean) = launch(BUSY_WHITELIST) {
         core.setWhitelistEnabled(enabled)
-        refresh(Change.WHITELIST)
         null
     }
 
     fun addWhitelist(text: String, name: String, slot: Int?, intervalSecs: Int) = launch(BUSY_WHITELIST) {
         core.addWhitelistEntries(text, name.trim(), slot?.toUByte(), intervalSecs.toUInt())
-        refresh(Change.WHITELIST)
         null
     }
 
     fun updateWhitelist(id: String, name: String, text: String?, slot: Int?, intervalSecs: Int) = launch(BUSY_WHITELIST) {
         core.updateWhitelistEntry(id, name.trim(), text?.trim()?.ifEmpty { null }, slot?.toUByte(), intervalSecs.toUInt())
-        refresh(Change.WHITELIST)
         null
     }
 
     fun removeWhitelist(id: String) = launch("whitelist:$id") {
         core.removeWhitelistEntry(id)
-        refresh(Change.WHITELIST)
         null
     }
 
     fun whitelistNow() = launch(BUSY_WHITELIST_NOW) {
         core.whitelistNow()
-        refresh(Change.WHITELIST)
         null
     }
 

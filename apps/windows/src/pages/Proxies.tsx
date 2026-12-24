@@ -16,7 +16,7 @@ import { useState } from 'react';
 import { useSnapshot } from 'valtio';
 import { BaseEmpty, BasePage } from '../base';
 import { t } from '../lib/i18n.js';
-import { app, isRunning, setMode, testDelay } from '../state/core';
+import { app, isRunning, setMode, testAllDelays } from '../state/core';
 import { settings, updateSettings } from '../state/settings';
 import { ProxyGroups } from './proxies/ProxyGroups';
 import { focusGroup, view } from './proxies/state';
@@ -30,17 +30,11 @@ function locateCurrent() {
   if (group) focusGroup(group.name);
 }
 
-async function testAll() {
-  const queue = app.groups.map((group) => group.name);
-  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-    for (let next = queue.shift(); next; next = queue.shift()) await testDelay(next);
-  });
-  await Promise.all(workers);
-}
-
 function ViewMenu() {
   const s = useSnapshot(settings).value;
-  const running = isRunning(useSnapshot(app).status);
+  const { status, busy } = useSnapshot(app);
+  const running = isRunning(status);
+  const testing = Object.keys(busy).some((key) => key.startsWith('delay:'));
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const option = (key: string, value: string, label: string) => (
     <MenuItem key={`${key}:${value}`} dense selected={s[key] === value} onClick={() => updateSettings({ [key]: value })}>
@@ -56,7 +50,7 @@ function ViewMenu() {
       <Menu open={!!anchor} anchorEl={anchor} onClose={() => setAnchor(null)} slotProps={{ list: { sx: { py: 0.5 } } }}>
         <MenuItem dense onClick={() => { view.globalSearch = !view.globalSearch; setAnchor(null); }}>{t('proxies.search')}</MenuItem>
         <MenuItem dense onClick={() => { locateCurrent(); setAnchor(null); }}>{t('proxies.locate')}</MenuItem>
-        <MenuItem dense disabled={!running} onClick={() => { void testAll(); setAnchor(null); }}>{t('proxies.testAll')}</MenuItem>
+        <MenuItem dense disabled={!running || testing} onClick={() => { void testAllDelays(); setAnchor(null); }}>{t('proxies.testAll')}</MenuItem>
         <ListSubheader sx={{ lineHeight: '32px', bgcolor: 'transparent' }}>{t('view.density')}</ListSubheader>
         {DENSITIES.map((value) => option('proxiesDensity', value, t(`density.${value}`)))}
         <ListSubheader sx={{ lineHeight: '32px', bgcolor: 'transparent' }}>{t('view.icon')}</ListSubheader>

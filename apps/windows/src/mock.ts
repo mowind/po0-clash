@@ -130,7 +130,7 @@ let profiles: any[] = [
   { id: 'p4', name: 'local.yaml', kind: 'file', url: null, updatedAt: now() - 86400 * 30, usage: null, selected: false, autoUpdate: false, updateHours: 24 },
 ];
 
-const status: any = { engine: { state: 'running' }, mode: 'rule', routeMode: 'systemProxy', profileId: 'p1', currentNode: nodes[1].name };
+const status: any = { engine: { state: 'running' }, mode: 'rule', routeMode: 'systemProxy', profileId: 'p1', currentNode: nodes[1].name, sessionGeneration: 1, configGeneration: 0, networkGeneration: 0 };
 
 let whitelist = {
   enabled: true,
@@ -169,6 +169,17 @@ const overrides: Record<string, any> = {};
 let scripts = [{ id: 's1', name: 'Add ad-block rules', content: 'function main(config) {\n  return config;\n}\n' }];
 const history = Array.from({ length: 60 }, (_, i) => ({ up: 180000 + i * 2200, down: Math.round(7e6 + Math.sin(i / 4) * 4e6) }));
 
+let delayBatchId = 0;
+let delayBatch: {
+  id: number;
+  state: string;
+  total: number;
+  done: number;
+  queue: string[];
+  results: { name: string; delay: number; error: null }[];
+} | null = null;
+let delayTimer: ReturnType<typeof setTimeout> | undefined;
+
 const running = () => status.engine.state === 'running';
 
 const commands: Record<string, (args: any) => unknown> = {
@@ -177,6 +188,8 @@ const commands: Record<string, (args: any) => unknown> = {
   status: () => structuredClone(status),
   async start() {
     status.engine = { state: 'starting' };
+    status.sessionGeneration += 1;
+    status.configGeneration += 1;
     emit('status');
     await pause(900);
     status.engine = { state: 'running' };
@@ -184,6 +197,7 @@ const commands: Record<string, (args: any) => unknown> = {
   },
   stop() {
     status.engine = { state: 'stopped' };
+    status.sessionGeneration = 0;
     emit('status');
   },
   traffic: () => history.at(-1),
@@ -242,6 +256,7 @@ const commands: Record<string, (args: any) => unknown> = {
   select_profile({ id }) {
     profiles = profiles.map((p) => ({ ...p, selected: p.id === id }));
     status.profileId = id;
+    status.configGeneration += 1;
     emit('profiles');
     emit('status');
   },
@@ -280,6 +295,53 @@ const commands: Record<string, (args: any) => unknown> = {
   async test_node_delay() {
     await pause(900);
     return 40 + Math.round(Math.random() * 300);
+  },
+  start_delay_test({ nodes }) {
+    const unique = [...new Set<string>(nodes)];
+    if (delayTimer) clearTimeout(delayTimer);
+    delayTimer = undefined;
+    const batch = {
+      id: ++delayBatchId,
+      state: unique.length ? 'running' : 'completed',
+      total: unique.length,
+      done: 0,
+      queue: unique,
+      results: [] as { name: string; delay: number; error: null }[],
+    };
+    delayBatch = batch;
+    const step = () => {
+      if (delayBatch !== batch || batch.state !== 'running') return;
+      const name = batch.queue.shift();
+      if (name !== undefined) {
+        batch.results.push({ name, delay: 40 + Math.round(Math.random() * 300), error: null });
+        batch.done = batch.results.length;
+        emit('delayTest');
+      }
+      if (!batch.queue.length) {
+        batch.state = 'completed';
+        emit('delayTest');
+        return;
+      }
+      delayTimer = setTimeout(step, 180);
+    };
+    if (unique.length) delayTimer = setTimeout(step, 180);
+    else emit('delayTest');
+    return { id: batch.id, total: batch.total };
+  },
+  cancel_delay_test({ id }) {
+    if (delayBatch?.id === id && delayBatch.state === 'running') {
+      if (delayTimer) clearTimeout(delayTimer);
+      delayTimer = undefined;
+      delayBatch.state = 'cancelled';
+      emit('delayTest');
+    }
+    return null;
+  },
+  delay_test_status({ id, cursor }) {
+    if (!delayBatch || delayBatch.id !== id) return { id, state: 'superseded', total: 0, done: 0, results: [], nextCursor: 0 };
+    const start = Math.min(cursor ?? 0, delayBatch.results.length);
+    const results = delayBatch.results.slice(start);
+    return { id: delayBatch.id, state: delayBatch.state, total: delayBatch.total, done: delayBatch.done, results, nextCursor: start + results.length };
   },
   whitelist: () => whitelist,
   set_whitelist_enabled({ enabled }) {

@@ -364,4 +364,5 @@ export default {
   'profiles.more': 'More',
   'color.pine': 'Pine',
   'nodes.count': '{count} nodes',
+  'shell.errorsDropped': '{count} earlier error notifications were dropped while the window was hidden.',
 };

@@ -364,4 +364,5 @@ export default {
   'profiles.more': 'Ещё',
   'color.pine': 'Хвойный',
   'nodes.count': 'Узлов: {count}',
+  'shell.errorsDropped': 'Пока окно было скрыто, пропущено {count} более ранних уведомлений об ошибках.',
 };

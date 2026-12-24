@@ -364,4 +364,5 @@ export default {
   'profiles.more': 'その他',
   'color.pine': '松葉色',
   'nodes.count': '{count} ノード',
+  'shell.errorsDropped': 'ウインドウが非表示の間に、以前のエラー通知が {count} 件破棄されました。',
 };

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,9 @@ use serde_json::Value;
 use crate::error::{CoreError, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_READ: usize = 64 * 1024;
+// Bounds the pending buffer when a peer streams without a newline.
+const STREAM_LINE_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Timeout {
@@ -163,6 +167,17 @@ impl Controller {
         body: Option<&Value>,
         timeout: Duration,
     ) -> io::Result<(u16, String)> {
+        let (status, bytes) = self.request_bytes_within(method, path, body, timeout)?;
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    fn request_bytes_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> io::Result<(u16, Vec<u8>)> {
         let deadline = Timeout::Deadline(Instant::now() + timeout);
         let mut reader = self.send(method, path, body, deadline)?;
         let (status, chunked, length) = read_head(&mut reader)?;
@@ -177,11 +192,15 @@ impl Controller {
         } else {
             reader.read_to_end(&mut bytes)?;
         }
-        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+        Ok((status, bytes))
     }
 
     pub fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         self.json_within(method, path, body, TIMEOUT)
+    }
+
+    pub(super) fn bytes(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>> {
+        self.bytes_within(method, path, body, TIMEOUT)
     }
 
     /// For calls that make mihomo download something, which can take far longer than a lookup.
@@ -192,18 +211,30 @@ impl Controller {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        let (status, text) = self
-            .request_within(method, path, body, timeout)
+        Ok(parse_json_bytes(
+            &self.bytes_within(method, path, body, timeout)?,
+        ))
+    }
+
+    fn bytes_within(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let (status, bytes) = self
+            .request_bytes_within(method, path, body, timeout)
             .map_err(|error| CoreError::Engine(format!("controller: {error}")))?;
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
+            let value = parse_json_bytes(&bytes);
             let message = value
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("HTTP {status}"), str::to_owned);
             return Err(CoreError::Engine(message));
         }
-        Ok(value)
+        Ok(bytes)
     }
 
     /// Reads a streaming endpoint such as `/traffic` line by line until `stop` or an error.
@@ -219,30 +250,98 @@ impl Controller {
             return Err(io::Error::other(format!("HTTP {status}")));
         }
         let mut pending = Vec::new();
+        let mut piece = vec![0; STREAM_READ];
+        let mut header = Vec::new();
         while !stop.load(Ordering::SeqCst) {
-            let chunk = if chunked {
-                match read_chunk(&mut reader)? {
-                    Some(chunk) => chunk,
-                    None => return Ok(()),
-                }
-            } else {
-                let mut line = Vec::new();
-                if reader.read_until(b'\n', &mut line)? == 0 {
+            if chunked {
+                read_header_line(&mut reader, &mut header)?;
+                let size = std::str::from_utf8(&header)
+                    .ok()
+                    .and_then(|line| {
+                        usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).ok()
+                    })
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+                if size == 0 {
+                    let _ = read_header_line(&mut reader, &mut header);
                     return Ok(());
                 }
-                line
-            };
-            pending.extend_from_slice(&chunk);
-            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = pending.drain(..=end).collect();
-                let line = String::from_utf8_lossy(&line);
-                if !line.trim().is_empty() {
-                    on_line(line.trim());
+                let mut remaining = size;
+                while remaining > 0 {
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let take = remaining.min(piece.len());
+                    reader.read_exact(&mut piece[..take])?;
+                    remaining -= take;
+                    pending.extend_from_slice(&piece[..take]);
+                    drain_lines(&mut pending, &mut on_line)?;
                 }
+                read_header_line(&mut reader, &mut header)?;
+            } else {
+                let read = reader.read(&mut piece)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                pending.extend_from_slice(&piece[..read]);
+                drain_lines(&mut pending, &mut on_line)?;
             }
         }
         Ok(())
     }
+}
+
+pub(super) fn parse_json_bytes(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes)
+        .or_else(|_| serde_json::from_str(&String::from_utf8_lossy(bytes)))
+        .unwrap_or(Value::Null)
+}
+
+fn drain_lines(pending: &mut Vec<u8>, on_line: &mut impl FnMut(&str)) -> io::Result<()> {
+    let mut start = 0;
+    while let Some(offset) = pending[start..].iter().position(|byte| *byte == b'\n') {
+        let end = start + offset;
+        emit_line(&pending[start..end], on_line);
+        start = end + 1;
+    }
+    if start > 0 {
+        pending.copy_within(start.., 0);
+        pending.truncate(pending.len() - start);
+    }
+    if pending.len() > STREAM_LINE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream line too long",
+        ));
+    }
+    Ok(())
+}
+
+fn emit_line(bytes: &[u8], on_line: &mut impl FnMut(&str)) {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(bytes),
+    };
+    let text = text.trim();
+    if !text.is_empty() {
+        on_line(text);
+    }
+}
+
+fn read_header_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<()> {
+    line.clear();
+    if reader.read_until(b'\n', line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed",
+        ));
+    }
+    while line
+        .last()
+        .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+    {
+        line.pop();
+    }
+    Ok(())
 }
 
 fn read_line(reader: &mut impl BufRead) -> io::Result<String> {
@@ -418,5 +517,78 @@ mod tests {
             Endpoint::parse("/tmp/x.sock"),
             Endpoint::Unix("/tmp/x.sock".into())
         );
+    }
+
+    fn stream_lines(reply: Vec<u8>) -> (Vec<String>, io::Result<()>) {
+        let dir = std::env::temp_dir().join(format!("po0-ctl-{}", crate::util::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ctl.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = stream.write_all(&reply);
+        });
+        let controller = Controller::new(Endpoint::Unix(path), String::new());
+        let mut lines = Vec::new();
+        let result = controller.stream("/logs", &AtomicBool::new(false), |line| {
+            lines.push(line.to_owned())
+        });
+        handle.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        (lines, result)
+    }
+
+    #[test]
+    fn stream_keeps_partial_lines_and_drops_blank_or_unterminated_ones() {
+        let body: &[u8] = b"{\"a\":1}\r\n\n   \n{\"b\":\r\n2}\nlast-without-newline";
+        let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for chunk in body.chunks(3) {
+            reply.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            reply.extend_from_slice(chunk);
+            reply.extend_from_slice(b"\r\n");
+        }
+        reply.extend_from_slice(b"0\r\n\r\n");
+        let (lines, result) = stream_lines(reply);
+        result.unwrap();
+        assert_eq!(lines, ["{\"a\":1}", "{\"b\":", "2}"]);
+    }
+
+    #[test]
+    fn stream_reads_sized_responses_and_lossy_bytes() {
+        let reply =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nline\r\n\xff\xfe\r\nok\r\n".to_vec();
+        let (lines, result) = stream_lines(reply);
+        result.unwrap();
+        assert_eq!(lines, ["line", "\u{fffd}\u{fffd}", "ok"]);
+    }
+
+    #[test]
+    fn stream_reports_non_200_statuses() {
+        let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let (lines, result) = stream_lines(reply);
+        assert!(lines.is_empty());
+        assert_eq!(result.unwrap_err().to_string(), "HTTP 404");
+    }
+
+    #[test]
+    fn stream_bounds_unterminated_lines() {
+        let body = vec![b'x'; STREAM_LINE_LIMIT + 1];
+        let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        reply.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        reply.extend_from_slice(&body);
+        reply.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (lines, result) = stream_lines(reply);
+        assert!(lines.is_empty());
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "stream line too long");
     }
 }

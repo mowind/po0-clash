@@ -108,6 +108,13 @@ final class CoreClient: @unchecked Sendable {
     }
     func testDelay(_ group: String) async throws -> ProxyGroup { try await work { try $0.testDelay(group: group) } }
     func testNodeDelay(_ node: String) async throws -> UInt32 { try await work { try $0.testNodeDelay(node: node) } }
+    func startDelayTest(nodes: [String]) async throws -> DelayTestBatch {
+        try await work { try $0.startDelayTest(nodes: nodes) }
+    }
+    func cancelDelayTest(id: UInt32) async throws { try await work { $0.cancelDelayTest(id: id) } }
+    func delayTestStatus(id: UInt32, cursor: UInt32) async throws -> DelayTestSnapshot {
+        try await work { $0.delayTestStatus(id: id, cursor: cursor) }
+    }
 
     func trafficOverview() async throws -> TrafficOverview { try await work { $0.trafficOverview() } }
     func trafficHistory() async throws -> [Traffic] { try await work { $0.trafficHistory() } }

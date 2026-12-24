@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSnapshot } from 'valtio';
 import { BaseEmpty } from '../../base';
 import { t } from '../../lib/i18n.js';
-import { act, app, isRunning, isTestingNode, rankDelay, resolvedDelay, testDelay, testNode } from '../../state/core';
+import { act, app, cancelDelay, isRunning, isTestingNode, rankDelay, resolvedDelay, testDelay, testNode } from '../../state/core';
 import { settings, updateSettings } from '../../state/settings';
 import { GroupIcon } from './GroupIcon';
 import { ProxyHead } from './ProxyHead';
@@ -57,7 +57,7 @@ const onFiltering = (group: string, on: boolean) => {
 const onFilter = (group: string, text: string) => (view.filter[group] = text);
 
 export function ProxyGroups() {
-  const { groups, busy, status } = useSnapshot(app);
+  const { groups, busy, status, delayPendingRevision } = useSnapshot(app);
   const s = useSnapshot(settings).value;
   const v = useSnapshot(view);
   const [scroller, columns] = useColumns();
@@ -104,6 +104,8 @@ export function ProxyGroups() {
     [rows, tile, gap, filtering],
   );
   const getItemKey = useCallback((index: number) => rows[index].key, [rows]);
+  // delayClient.isPending is outside Valtio; the snapshot revision keeps this callback subscribed to pending changes.
+  const nodeTesting = useCallback((name: string) => isTestingNode(name, busy), [busy, delayPendingRevision]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scroller.current,
@@ -128,7 +130,7 @@ export function ProxyGroups() {
   }, [v.locate, rows, virtualizer]);
 
   const groupTesting = (group: any) =>
-    !!busy[`delay:${group.name}`] || group.nodes.some((node: any) => busy[`node:${node.name}`]);
+    !!busy[`delay:${group.name}`] || group.nodes.some((node: any) => nodeTesting(node.name));
 
   function render(row: Row) {
     const { group } = row;
@@ -160,8 +162,9 @@ export function ProxyGroups() {
               </GroupIcon>
             </Box>
             <Box onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()} sx={{ flex: 'none' }}>
-              <ProxyHead group={group.name} sort={sort} showType={showType} testing={groupTesting(group)} canTest={isRunning(status)} filtering={!!filtering[group.name]}
+              <ProxyHead group={group.name} sort={sort} showType={showType} testing={groupTesting(group)} cancellable={!!busy[`delay:${group.name}`]} canTest={isRunning(status)} filtering={!!filtering[group.name]}
                 onLocate={onLocate} onTest={(name) => { view.open[name] = true; testDelay(name); }}
+                onCancel={() => { void cancelDelay(); }}
                 onSort={(value) => { view.open[group.name] = true; onSort(value); }} onShowType={onShowType} onFiltering={onFiltering} />
             </Box>
             <Typography sx={{ mx: 1.25, fontSize: 12, lineHeight: '18px', color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
@@ -198,7 +201,7 @@ export function ProxyGroups() {
             kind={node.kind}
             now={nowOf.get(node.name)}
             delay={resolvedDelay(node, groups)}
-            testing={isTestingNode(node.name, busy)}
+            testing={nodeTesting(node.name)}
             selected={node.name === group.now}
             readOnly={!group.selectable}
             canTest={isRunning(status)}

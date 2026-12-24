@@ -1,11 +1,15 @@
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+use serde::de::{self, Visitor};
 use serde_json::Value;
 
+use super::controller::parse_json_bytes;
 use super::{Controller, lock};
 use crate::error::Result;
 use crate::model::{Connection, Connections, LogEntry, Traffic, TrafficOverview};
@@ -32,43 +36,32 @@ pub struct Monitor {
     connections: Mutex<Connections>,
     proxied: Mutex<Proxied>,
     logs: Mutex<VecDeque<LogEntry>>,
-    requests: Mutex<VecDeque<Connection>>,
+    requests: Mutex<Requests>,
 }
 
 impl Monitor {
     pub fn watch(self: &Arc<Self>, controller: &Controller, stop: &Arc<AtomicBool>) {
-        self.follow(
-            controller,
-            stop,
-            |monitor| monitor.traffic_path(),
-            |monitor, value| {
-                if !monitor.only_proxy.load(Ordering::Relaxed) {
-                    monitor.record(Traffic {
-                        up: number(value, "up"),
-                        down: number(value, "down"),
-                    });
-                }
-            },
-        );
-        self.follow(
-            controller,
-            stop,
-            |monitor| monitor.active_path("/memory"),
-            |monitor, value| {
+        self.follow(controller, stop, Self::traffic_stream, |monitor, line| {
+            if !monitor.only_proxy.load(Ordering::Relaxed)
+                && let Ok(value) = serde_json::from_str::<Value>(line)
+            {
+                monitor.record(Traffic {
+                    up: number(&value, "up"),
+                    down: number(&value, "down"),
+                });
+            }
+        });
+        self.follow(controller, stop, Self::active_stream, |monitor, line| {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
                 monitor
                     .memory
-                    .store(number(value, "inuse"), Ordering::Relaxed);
-            },
-        );
-        self.follow(controller, stop, Self::logs_path, |monitor, value| {
-            let entry = LogEntry {
-                level: text(value, "type")
-                    .and_then(LogLevel::parse)
-                    .unwrap_or(LogLevel::Info),
-                message: text(value, "payload").unwrap_or_default().to_owned(),
-                at: util::now(),
-            };
-            push_capped(&mut lock(&monitor.logs), entry);
+                    .store(number(&value, "inuse"), Ordering::Relaxed);
+            }
+        });
+        self.follow(controller, stop, Self::logs_stream, |monitor, line| {
+            if let Some(entry) = parse_log(line) {
+                push_capped(&mut lock(&monitor.logs), entry);
+            }
         });
         let (monitor, controller, stop) = (self.clone(), controller.clone(), stop.clone());
         thread::spawn(move || {
@@ -122,24 +115,24 @@ impl Monitor {
                 && self.only_proxy.load(Ordering::Relaxed))
     }
 
-    fn active_path(&self, path: &str) -> Option<String> {
+    fn active_stream(&self) -> Option<Stream> {
         (!self.suspended.load(Ordering::Relaxed) && !self.inactive.load(Ordering::Relaxed))
-            .then(|| path.to_owned())
+            .then_some(Stream::Memory)
     }
 
-    fn traffic_path(&self) -> Option<String> {
+    fn traffic_stream(&self) -> Option<Stream> {
         (!self.suspended.load(Ordering::Relaxed)
             && (!self.inactive.load(Ordering::Relaxed)
                 || self.traffic_wanted.load(Ordering::Relaxed)))
-        .then(|| "/traffic".to_owned())
+        .then_some(Stream::Traffic)
     }
 
-    fn logs_path(&self) -> Option<String> {
+    fn logs_stream(&self) -> Option<Stream> {
         if self.suspended.load(Ordering::Relaxed) {
             return None;
         }
         let level = *lock(&self.log_level);
-        (level != LogLevel::Silent).then(|| format!("/logs?level={}", level.as_str()))
+        (level != LogLevel::Silent).then_some(Stream::Logs(level))
     }
 
     /// Streams `path` until the session stops, subscribing again whenever the path it gives changes.
@@ -147,25 +140,25 @@ impl Monitor {
         self: &Arc<Self>,
         controller: &Controller,
         stop: &Arc<AtomicBool>,
-        path: impl Fn(&Self) -> Option<String> + Send + 'static,
-        on_value: impl Fn(&Self, &Value) + Send + 'static,
+        stream: impl Fn(&Self) -> Option<Stream> + Send + 'static,
+        on_line: impl Fn(&Self, &str) + Send + 'static,
     ) {
         let (monitor, controller, stop) = (self.clone(), controller.clone(), stop.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
-                let Some(current) = path(&monitor) else {
-                    monitor.wait_until_change(stop.as_ref(), |m| path(m).is_some());
+                let Some(current) = stream(&monitor) else {
+                    monitor.wait_until_change(stop.as_ref(), |m| stream(m).is_some());
                     continue;
                 };
                 let done = AtomicBool::new(false);
-                let _ = controller.stream(&current, &done, |line| {
-                    if stop.load(Ordering::SeqCst) || path(&monitor).as_ref() != Some(&current) {
+                let _ = controller.stream(&current.path(), &done, |line| {
+                    if stop.load(Ordering::SeqCst) || stream(&monitor) != Some(current) {
                         done.store(true, Ordering::SeqCst);
-                    } else if let Ok(value) = serde_json::from_str::<Value>(line) {
-                        on_value(&monitor, &value);
+                    } else {
+                        on_line(&monitor, line);
                     }
                 });
-                if !stop.load(Ordering::SeqCst) && path(&monitor).is_some() {
+                if !stop.load(Ordering::SeqCst) && stream(&monitor).is_some() {
                     monitor.wait_timeout(Duration::from_secs(1), stop.as_ref());
                 }
             }
@@ -173,24 +166,15 @@ impl Monitor {
     }
 
     pub fn poll(&self, controller: &Controller, stop: &AtomicBool) -> Result<()> {
-        let value = controller.json("GET", "/connections", None)?;
+        let bytes = controller.bytes("GET", "/connections", None)?;
         if stop.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let items: Vec<Connection> = value
-            .get("connections")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(parse_connection)
-            .collect();
+        let (items, upload_total, download_total) = parse_connections(&bytes);
         {
             let mut requests = lock(&self.requests);
             for item in &items {
-                match requests.iter_mut().rev().find(|seen| seen.id == item.id) {
-                    Some(seen) => seen.clone_from(item),
-                    None => push_capped(&mut requests, item.clone()),
-                }
+                requests.record(item);
             }
         }
         let (rate, proxied_totals) = {
@@ -203,10 +187,7 @@ impl Monitor {
             }
             proxied_totals
         } else {
-            (
-                number(&value, "uploadTotal"),
-                number(&value, "downloadTotal"),
-            )
+            (upload_total, download_total)
         };
         *lock(&self.connections) = Connections {
             upload_total,
@@ -317,7 +298,7 @@ impl Monitor {
     }
 
     pub fn requests(&self) -> Vec<Connection> {
-        lock(&self.requests).iter().cloned().collect()
+        lock(&self.requests).snapshot()
     }
 
     /// Developer mode's log test fills the log list with lines of varied length.
@@ -352,30 +333,118 @@ impl Monitor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Traffic,
+    Memory,
+    Logs(LogLevel),
+}
+
+impl Stream {
+    fn path(self) -> String {
+        match self {
+            Self::Traffic => "/traffic".to_owned(),
+            Self::Memory => "/memory".to_owned(),
+            Self::Logs(level) => format!("/logs?level={}", level.as_str()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Requests {
+    entries: VecDeque<Connection>,
+    index: HashMap<String, u64>,
+    first: u64,
+    next: u64,
+}
+
+impl Requests {
+    fn record(&mut self, item: &Connection) {
+        if let Some(seq) = self.index.get(item.id.as_str()).copied() {
+            let position = (seq - self.first) as usize;
+            self.entries[position].clone_from(item);
+            return;
+        }
+        if self.entries.len() == KEPT {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.index.remove(evicted.id.as_str());
+            }
+            self.first += 1;
+        }
+        self.index.insert(item.id.clone(), self.next);
+        self.entries.push_back(item.clone());
+        self.next += 1;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.first = 0;
+        self.next = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn snapshot(&self) -> Vec<Connection> {
+        self.entries.iter().cloned().collect()
+    }
+}
+
 /// mihomo's `/traffic` and totals include direct traffic, so proxy-only figures add up how much each proxied
 /// connection grew between polls. What a connection moves after the last poll before it closes is missed.
 #[derive(Default)]
 struct Proxied {
-    seen: HashMap<String, (u64, u64)>,
+    seen: HashMap<String, Seen>,
     polled_at: Option<Instant>,
     upload: u64,
     download: u64,
+    polls: u64,
+}
+
+struct Seen {
+    upload: u64,
+    download: u64,
+    poll: u64,
 }
 
 impl Proxied {
     /// Adds what proxied connections moved since the last poll and returns it as a rate.
     fn add(&mut self, items: &[Connection]) -> Option<Traffic> {
         let (mut up, mut down) = (0, 0);
-        let mut seen = HashMap::with_capacity(items.len());
+        self.polls = self.polls.wrapping_add(1);
+        let poll = self.polls;
         for item in items {
-            let (last_up, last_down) = self.seen.get(&item.id).copied().unwrap_or_default();
+            let (last_up, last_down) = match self.seen.get_mut(item.id.as_str()) {
+                Some(seen) => {
+                    let last = (seen.upload, seen.download);
+                    seen.upload = item.upload;
+                    seen.download = item.download;
+                    seen.poll = poll;
+                    last
+                }
+                None => {
+                    self.seen.insert(
+                        item.id.clone(),
+                        Seen {
+                            upload: item.upload,
+                            download: item.download,
+                            poll,
+                        },
+                    );
+                    (0, 0)
+                }
+            };
             if item.chains.first().is_some_and(|node| node != "DIRECT") {
                 up += item.upload.saturating_sub(last_up);
                 down += item.download.saturating_sub(last_down);
             }
-            seen.insert(item.id.clone(), (item.upload, item.download));
         }
-        self.seen = seen;
+        self.seen.retain(|_, seen| seen.poll == poll);
+        if self.seen.capacity() > 4 * self.seen.len() + 64 {
+            self.seen.shrink_to_fit();
+        }
         self.upload += up;
         self.download += down;
         let now = Instant::now();
@@ -404,25 +473,56 @@ fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
     value.get(name).and_then(Value::as_str)
 }
 
-fn parse_connection(value: &Value) -> Option<Connection> {
-    let meta = value.get("metadata")?;
-    let field = |name: &str| text(meta, name).unwrap_or_default().to_owned();
-    let address = |host: String, port: String| {
-        if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
+#[derive(serde::Deserialize)]
+struct LogLine<'a> {
+    #[serde(rename = "type", borrow)]
+    level: Option<&'a str>,
+    #[serde(borrow)]
+    payload: Option<&'a str>,
+}
+
+fn parse_log(line: &str) -> Option<LogEntry> {
+    let (level, message) = match serde_json::from_str::<LogLine>(line) {
+        Ok(parsed) => (
+            parsed
+                .level
+                .and_then(LogLevel::parse)
+                .unwrap_or(LogLevel::Info),
+            parsed.payload.unwrap_or_default().to_owned(),
+        ),
+        Err(_) => {
+            let value: Value = serde_json::from_str(line).ok()?;
+            (
+                text(&value, "type")
+                    .and_then(LogLevel::parse)
+                    .unwrap_or(LogLevel::Info),
+                text(&value, "payload").unwrap_or_default().to_owned(),
+            )
         }
     };
+    Some(LogEntry {
+        level,
+        message,
+        at: util::now(),
+    })
+}
+
+fn parse_connection(value: &Value) -> Option<Connection> {
+    let meta = value.get("metadata")?;
+    let field = |name: &str| text(meta, name).unwrap_or_default();
     let host = [field("host"), field("sniffHost"), field("destinationIP")]
         .into_iter()
         .find(|host| !host.is_empty())
         .unwrap_or_default();
-    let optional = |name: &str| Some(field(name)).filter(|value| !value.is_empty());
+    let optional = |name: &str| {
+        Some(field(name))
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
     Some(Connection {
         id: text(value, "id")?.to_owned(),
-        network: field("network"),
-        inbound: field("type"),
+        network: field("network").to_owned(),
+        inbound: field("type").to_owned(),
         host: address(host, field("destinationPort")),
         destination: address(field("destinationIP"), field("destinationPort")),
         source: address(field("sourceIP"), field("sourcePort")),
@@ -444,6 +544,275 @@ fn parse_connection(value: &Value) -> Option<Connection> {
             .and_then(util::parse_time)
             .unwrap_or_else(util::now),
     })
+}
+
+fn address(host: &str, port: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+enum JsonStr<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl<'a> JsonStr<'a> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Owned(text) => text,
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Borrowed(text) => text.to_owned(),
+            Self::Owned(text) => text,
+        }
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for JsonStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct StrVisitor;
+
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = JsonStr<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(
+                self,
+                value: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(JsonStr::Borrowed(value))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(JsonStr::Owned(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(JsonStr::Owned(value))
+            }
+        }
+
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ConnectionsBody<'a> {
+    #[serde(default, borrow)]
+    connections: Option<Vec<RawConnection<'a>>>,
+    #[serde(default, rename = "uploadTotal")]
+    upload_total: Option<u64>,
+    #[serde(default, rename = "downloadTotal")]
+    download_total: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawConnection<'a> {
+    #[serde(borrow)]
+    id: JsonStr<'a>,
+    #[serde(default, borrow)]
+    metadata: MetadataField<'a>,
+    #[serde(default, borrow)]
+    rule: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "rulePayload")]
+    rule_payload: Option<JsonStr<'a>>,
+    #[serde(default, borrow)]
+    chains: Option<Vec<JsonStr<'a>>>,
+    #[serde(default)]
+    upload: Option<u64>,
+    #[serde(default)]
+    download: Option<u64>,
+    #[serde(default, borrow)]
+    start: Option<JsonStr<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawMetadata<'a> {
+    #[serde(default, borrow)]
+    host: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "sniffHost")]
+    sniff_host: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "destinationIP")]
+    destination_ip: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "destinationPort")]
+    destination_port: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "sourceIP")]
+    source_ip: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "sourcePort")]
+    source_port: Option<JsonStr<'a>>,
+    #[serde(default, borrow)]
+    network: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<JsonStr<'a>>,
+    #[serde(default, borrow)]
+    process: Option<JsonStr<'a>>,
+    #[serde(default, borrow, rename = "processPath")]
+    process_path: Option<JsonStr<'a>>,
+}
+
+#[derive(Default)]
+struct MetadataField<'a> {
+    present: bool,
+    value: Option<RawMetadata<'a>>,
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for MetadataField<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct MetaVisitor;
+
+        impl<'de> Visitor<'de> for MetaVisitor {
+            type Value = MetadataField<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("metadata")
+            }
+
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MetadataField {
+                    present: true,
+                    value: None,
+                })
+            }
+
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MetadataField {
+                    present: true,
+                    value: None,
+                })
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                RawMetadata::deserialize(deserializer).map(|meta| MetadataField {
+                    present: true,
+                    value: Some(meta),
+                })
+            }
+        }
+
+        deserializer.deserialize_option(MetaVisitor)
+    }
+}
+
+// Borrows unescaped fields; anything unusual falls back to the Value path below.
+fn parse_connections(bytes: &[u8]) -> (Vec<Connection>, u64, u64) {
+    match serde_json::from_slice::<ConnectionsBody>(bytes) {
+        Ok(body) => (
+            body.connections
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(fast_connection)
+                .collect(),
+            body.upload_total.unwrap_or(0),
+            body.download_total.unwrap_or(0),
+        ),
+        Err(_) => {
+            let value = parse_json_bytes(bytes);
+            (
+                value
+                    .get("connections")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_connection)
+                    .collect(),
+                number(&value, "uploadTotal"),
+                number(&value, "downloadTotal"),
+            )
+        }
+    }
+}
+
+fn fast_connection(raw: RawConnection<'_>) -> Option<Connection> {
+    if !raw.metadata.present {
+        return None;
+    }
+    let meta = raw.metadata.value;
+    let (
+        host_field,
+        sniff_host,
+        destination_ip,
+        destination_port,
+        source_ip,
+        source_port,
+        network,
+        inbound,
+        process,
+        process_path,
+    ) = match meta {
+        Some(meta) => (
+            text_of(meta.host),
+            text_of(meta.sniff_host),
+            text_of(meta.destination_ip),
+            text_of(meta.destination_port),
+            text_of(meta.source_ip),
+            text_of(meta.source_port),
+            text_of(meta.network),
+            text_of(meta.kind),
+            text_of(meta.process),
+            text_of(meta.process_path),
+        ),
+        None => Default::default(),
+    };
+    let host = if !host_field.is_empty() {
+        host_field.as_str()
+    } else if !sniff_host.is_empty() {
+        sniff_host.as_str()
+    } else {
+        destination_ip.as_str()
+    };
+    let optional = |value: String| Some(value).filter(|value| !value.is_empty());
+    Some(Connection {
+        id: raw.id.into_string(),
+        network,
+        inbound,
+        host: address(host, &destination_port),
+        destination: address(&destination_ip, &destination_port),
+        source: address(&source_ip, &source_port),
+        process: optional(process),
+        process_path: optional(process_path),
+        rule: raw.rule.map(JsonStr::into_string).unwrap_or_default(),
+        rule_payload: raw
+            .rule_payload
+            .map(JsonStr::into_string)
+            .unwrap_or_default(),
+        chains: raw
+            .chains
+            .unwrap_or_default()
+            .into_iter()
+            .map(JsonStr::into_string)
+            .collect(),
+        upload: raw.upload.unwrap_or(0),
+        download: raw.download.unwrap_or(0),
+        start: raw
+            .start
+            .as_ref()
+            .and_then(|value| util::parse_time(value.as_str()))
+            .unwrap_or_else(util::now),
+    })
+}
+
+fn text_of(value: Option<JsonStr<'_>>) -> String {
+    value.map(JsonStr::into_string).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -473,52 +842,150 @@ mod tests {
         assert_eq!(connection.start, 1_709_251_200);
     }
 
+    fn parse_connections_via_value(bytes: &[u8]) -> (Vec<Connection>, u64, u64) {
+        let value = parse_json_bytes(bytes);
+        (
+            value
+                .get("connections")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(parse_connection)
+                .collect(),
+            number(&value, "uploadTotal"),
+            number(&value, "downloadTotal"),
+        )
+    }
+
+    fn assert_same_connections(bytes: &[u8]) {
+        let (fast_items, fast_up, fast_down) = parse_connections(bytes);
+        let (slow_items, slow_up, slow_down) = parse_connections_via_value(bytes);
+        let now = util::now();
+        let normalize = |items: Vec<Connection>| -> Vec<Connection> {
+            items
+                .into_iter()
+                .map(|mut item| {
+                    if (item.start - now).abs() <= 5 {
+                        item.start = 0;
+                    }
+                    item
+                })
+                .collect()
+        };
+        assert_eq!(
+            (normalize(fast_items), fast_up, fast_down),
+            (normalize(slow_items), slow_up, slow_down),
+            "body: {}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+
+    #[test]
+    fn parses_connections_like_the_value_path() {
+        let cases: &[&[u8]] = &[
+            br#"{"connections":[{"id":"c1","metadata":{"network":"tcp","type":"HTTP Connect","sourceIP":"127.0.0.1","sourcePort":"50000","destinationIP":"2001:db8::1","destinationPort":"443","host":"","sniffHost":"example.com","process":"curl","processPath":"","dnsMode":"normal","uid":1000},"upload":10,"download":20,"start":"2024-03-01T08:00:00+08:00","chains":["Tokyo 01","Proxy"],"rule":"Match","rulePayload":""}],"uploadTotal":123,"downloadTotal":456}"#,
+            br#"{"connections":[{"id":"esc\aped","metadata":{"host":"h\u00e9","processPath":"C:\\Program Files\\curl.exe","destinationPort":"443"},"rule":"rule\"quote","chains":["a\nb"]}],"uploadTotal":1}"#,
+            br#"{"connections":[{"id":"missing-meta"}]}"#,
+            br#"{"connections":[{"id":"missing-meta-rule","rule":"x"}]}"#,
+            br#"{"connections":[{"id":"null-meta","metadata":null}]}"#,
+            br#"{"connections":[{"id":"array-meta","metadata":["x"]},{"id":"string-meta","metadata":"x"},{"id":"number-meta","metadata":7}]}"#,
+            br#"{"connections":[{"id":"odd-meta","metadata":{"host":5,"sniffHost":null,"destinationIP":true,"network":[],"process":{},"processPath":"x"}}]}"#,
+            br#"{"connections":[{"id":7,"metadata":{}},{"metadata":{}},{"id":"ok","metadata":{}}]}"#,
+            br#"{"connections":[{"id":"dup","id":"last","metadata":{"host":"a","host":"b"}}]}"#,
+            br#"{"connections":[{"id":"nums","metadata":{},"upload":1.5,"download":-3,"start":"bad"}]}"#,
+            br#"{"connections":[{"id":"big","metadata":{},"upload":18446744073709551616,"download":18446744073709551615}]}"#,
+            br#"{"connections":[{"id":"chains","metadata":{},"chains":"x"},{"id":"chains2","metadata":{},"chains":["a",5,null,"b"]}]}"#,
+            br#"{"connections":[{"id":"rules","metadata":{},"rule":5,"rulePayload":"x"},{"id":"rules2","metadata":{},"rule":"r","rulePayload":null}]}"#,
+            br#"{"connections":"nope","uploadTotal":"5","downloadTotal":1.5}"#,
+            br#"{"connections":null}"#,
+            br#"[]"#,
+            br#"null"#,
+            br#""text""#,
+            b"not json",
+            b"",
+            b"{\"connections\":[{\"id\":\"invalid-utf8-\xff\",\"metadata\":{}}]}",
+            br#"{"connections":[{"id":"dup-top","metadata":{}}],"connections":[{"id":"second","metadata":{}}]}"#,
+            br#"{"connections":[{"id":"top-extra","metadata":{}}],"unknown":{"a":1},"uploadTotal":2}"#,
+            br#"{"connections":[{"id":"empty","metadata":{}}],"uploadTotal":null,"downloadTotal":7}"#,
+            br#"{"connections":[{"id":"c","metadata":{},"start":"2024-03-01T08:00:00+08:00","upload":18446744073709551615}]}"#,
+        ];
+        for case in cases {
+            assert_same_connections(case);
+        }
+    }
+
+    #[test]
+    fn connections_keep_entries_with_null_metadata() {
+        let (items, _, _) =
+            parse_connections(br#"{"connections":[{"id":"a","metadata":null},{"id":"b"}]}"#);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "a");
+        assert_eq!(items[0].host, ":");
+        assert_eq!(items[0].destination, ":");
+    }
+
     #[test]
     fn reads_mihomo_log_lines() {
-        let info = json!({ "type": "info", "payload": "[TCP] match Match using Proxy" });
-        let warn = json!({ "type": "warn", "payload": "short form" });
-        let entry = |value: &Value| LogEntry {
-            level: text(value, "type")
-                .and_then(LogLevel::parse)
-                .unwrap_or(LogLevel::Info),
-            message: text(value, "payload").unwrap_or_default().to_owned(),
-            at: 0,
-        };
-        assert_eq!(entry(&info).level, LogLevel::Info);
-        assert_eq!(entry(&info).message, "[TCP] match Match using Proxy");
-        assert_eq!(entry(&warn).level, LogLevel::Warning);
+        let info =
+            parse_log(r#"{"type":"info","payload":"[TCP] match Match using Proxy"}"#).unwrap();
+        let warn = parse_log(r#"{"type":"warn","payload":"short form"}"#).unwrap();
+        assert_eq!(info.level, LogLevel::Info);
+        assert_eq!(info.message, "[TCP] match Match using Proxy");
+        assert_eq!(warn.level, LogLevel::Warning);
+        assert_eq!(warn.message, "short form");
+        let entry = LogEntry { at: 0, ..info };
         assert_eq!(
-            serde_json::to_value(entry(&info)).unwrap(),
+            serde_json::to_value(entry).unwrap(),
             json!({ "type": "info", "payload": "[TCP] match Match using Proxy", "at": 0 })
         );
     }
 
     #[test]
+    fn log_lines_fall_back_for_unusual_json() {
+        assert_eq!(parse_log("not json"), None);
+        let null = parse_log("null").unwrap();
+        assert_eq!((null.level, null.message.as_str()), (LogLevel::Info, ""));
+        let odd = parse_log(r#"{"type":5,"payload":"kept"}"#).unwrap();
+        assert_eq!((odd.level, odd.message.as_str()), (LogLevel::Info, "kept"));
+        let numeric = parse_log(r#"{"type":"error","payload":7}"#).unwrap();
+        assert_eq!(
+            (numeric.level, numeric.message.as_str()),
+            (LogLevel::Error, "")
+        );
+        let duplicate = parse_log(r#"{"type":"info","type":"error","payload":"x"}"#).unwrap();
+        assert_eq!(duplicate.level, LogLevel::Error);
+    }
+
+    #[test]
     fn inactive_monitor_stops_streaming() {
         let monitor = Monitor::default();
-        assert_eq!(monitor.active_path("/memory").as_deref(), Some("/memory"));
+        assert_eq!(monitor.active_stream(), Some(Stream::Memory));
         monitor.set_log_level(LogLevel::Debug);
-        assert_eq!(monitor.logs_path().as_deref(), Some("/logs?level=debug"));
+        assert_eq!(
+            monitor.logs_stream().map(Stream::path).as_deref(),
+            Some("/logs?level=debug")
+        );
         monitor.set_active(false);
-        assert_eq!(monitor.active_path("/memory"), None);
-        assert_eq!(monitor.logs_path().as_deref(), Some("/logs?level=debug"));
+        assert_eq!(monitor.active_stream(), None);
+        assert_eq!(monitor.logs_stream(), Some(Stream::Logs(LogLevel::Debug)));
         monitor.set_log_level(LogLevel::Silent);
-        assert_eq!(monitor.logs_path(), None);
+        assert_eq!(monitor.logs_stream(), None);
         monitor.set_active(true);
-        assert_eq!(monitor.active_path("/memory").as_deref(), Some("/memory"));
+        assert_eq!(monitor.active_stream(), Some(Stream::Memory));
     }
 
     #[test]
     fn traffic_demand_keeps_streaming_while_inactive() {
         let monitor = Monitor::default();
-        assert_eq!(monitor.traffic_path().as_deref(), Some("/traffic"));
+        assert_eq!(monitor.traffic_stream(), Some(Stream::Traffic));
+        assert_eq!(Stream::Traffic.path(), "/traffic");
         monitor.set_active(false);
-        assert_eq!(monitor.traffic_path(), None);
+        assert_eq!(monitor.traffic_stream(), None);
         monitor.set_traffic_active(true);
-        assert_eq!(monitor.traffic_path().as_deref(), Some("/traffic"));
-        assert_eq!(monitor.active_path("/memory"), None);
+        assert_eq!(monitor.traffic_stream(), Some(Stream::Traffic));
+        assert_eq!(monitor.active_stream(), None);
         monitor.set_traffic_active(false);
-        assert_eq!(monitor.traffic_path(), None);
+        assert_eq!(monitor.traffic_stream(), None);
         assert!(!monitor.should_poll_connections());
         monitor.set_only_proxy(true);
         assert!(!monitor.should_poll_connections());
@@ -526,8 +993,8 @@ mod tests {
         assert!(monitor.should_poll_connections());
         monitor.set_suspended(true);
         assert!(!monitor.should_poll_connections());
-        assert_eq!(monitor.traffic_path(), None);
-        assert_eq!(monitor.active_path("/memory"), None);
+        assert_eq!(monitor.traffic_stream(), None);
+        assert_eq!(monitor.active_stream(), None);
     }
 
     #[test]
@@ -572,7 +1039,15 @@ mod tests {
                 ..Connection::default()
             }],
         };
-        lock(&monitor.requests).resize(KEPT, Connection::default());
+        {
+            let mut requests = lock(&monitor.requests);
+            for index in 0..KEPT {
+                requests.record(&Connection {
+                    id: format!("c{index}"),
+                    ..Connection::default()
+                });
+            }
+        }
 
         assert_eq!(
             monitor.traffic_overview(),
@@ -597,5 +1072,37 @@ mod tests {
         }
         assert_eq!(queue.len(), KEPT);
         assert_eq!(queue.front(), Some(&3));
+    }
+
+    #[test]
+    fn keeps_request_history_indexed() {
+        let connection = |id: &str, upload: u64| Connection {
+            id: id.to_owned(),
+            upload,
+            ..Connection::default()
+        };
+        let mut requests = Requests::default();
+        for index in 0..KEPT + 3 {
+            requests.record(&connection(&format!("c{index}"), index as u64));
+        }
+        let entries = requests.snapshot();
+        assert_eq!(entries.len(), KEPT);
+        assert_eq!(entries.first().unwrap().id, "c3");
+        assert_eq!(entries.last().unwrap().id, format!("c{}", KEPT + 2));
+        requests.record(&connection("c10", 9999));
+        let entries = requests.snapshot();
+        assert_eq!(entries.len(), KEPT);
+        assert_eq!(entries[7].id, "c10");
+        assert_eq!(entries[7].upload, 9999);
+        requests.record(&connection("c503", 503));
+        let entries = requests.snapshot();
+        assert_eq!(entries.first().unwrap().id, "c4");
+        assert_eq!(entries.last().unwrap().id, "c503");
+        requests.record(&connection("c3", 3));
+        assert_eq!(requests.snapshot().last().unwrap().id, "c3");
+        requests.clear();
+        assert_eq!(requests.len(), 0);
+        requests.record(&connection("fresh", 1));
+        assert_eq!(requests.snapshot()[0].id, "fresh");
     }
 }

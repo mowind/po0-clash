@@ -1,6 +1,7 @@
 mod app_settings;
 mod backup;
 mod config;
+mod delay;
 mod engine;
 mod error;
 mod flutter_backup;
@@ -28,7 +29,7 @@ use std::cmp;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::Duration;
@@ -36,6 +37,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 pub use app_settings::*;
+pub use delay::*;
 pub use error::{CoreError, Result};
 pub use ip_quality::{IpQuality, IpQualityLevel, IpQualitySource, IpType};
 pub use model::*;
@@ -126,13 +128,25 @@ pub struct Core {
     engine: Engine,
     whitelist: Whitelist,
     listener: RwLock<Option<Arc<dyn Listener>>>,
+    whitelist_emitted: Mutex<Option<WhitelistState>>,
     updater: Updater,
     mihomo_log: Arc<LogFile>,
     ip_qualities: ip_quality::Cache,
+    delays: delay::Delays,
+    content_revisions: Mutex<BTreeMap<String, u64>>,
+    whitelist_ops: Mutex<()>,
+    config_generation: AtomicU64,
+    network_generation: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn revert_setting_if_unchanged<T: Clone + PartialEq>(current: &mut T, previous: &T, after: &T) {
+    if current == after {
+        *current = previous.clone();
+    }
 }
 
 fn engine_error(error: impl std::fmt::Display) -> CoreError {
@@ -204,17 +218,23 @@ impl Core {
                     }),
                     Box::new(move || {
                         if let Some(core) = notify_core.upgrade() {
-                            core.emit(&[Change::Whitelist]);
+                            core.emit_whitelist_change();
                         }
                     }),
                 ),
                 listener: RwLock::new(None),
+                whitelist_emitted: Mutex::new(None),
                 updater: Updater {
                     stopped: Mutex::new(false),
                     signal: Condvar::new(),
                 },
                 mihomo_log: Arc::new(LogFile::new(data_dir.join("logs").join("mihomo.log"))),
                 ip_qualities: ip_quality::Cache::default(),
+                delays: delay::Delays::new(),
+                content_revisions: Mutex::new(BTreeMap::new()),
+                whitelist_ops: Mutex::new(()),
+                config_generation: AtomicU64::new(0),
+                network_generation: AtomicU64::new(0),
                 paths,
             }
         });
@@ -251,6 +271,34 @@ impl Core {
             for change in changes {
                 listener.on_change(*change);
             }
+        }
+    }
+
+    fn emit_whitelist_change(&self) {
+        if self
+            .listener
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        // `at` is user-visible (the UI shows the last check time), so a new check time is a real change.
+        let state = self.whitelist.state();
+        let mut emitted = lock(&self.whitelist_emitted);
+        if emitted.as_ref() == Some(&state) {
+            return;
+        }
+        *emitted = Some(state);
+        drop(emitted);
+        self.emit(&[Change::Whitelist]);
+    }
+
+    fn emit_profile_reload(&self, reloaded: &Result<bool>) {
+        if matches!(reloaded, Ok(true) | Err(_)) {
+            self.emit(&[Change::Profiles, Change::Status, Change::Groups]);
+        } else {
+            self.emit(&[Change::Profiles]);
         }
     }
 
@@ -311,16 +359,19 @@ impl Core {
     }
 
     pub fn status(&self) -> Status {
-        let settings = self.store.get();
+        let (mode, route_mode, profile_id) = self
+            .store
+            .read(|s| (s.mode, s.route_mode, s.current_profile.clone()));
+        let session = self.engine.session();
         Status {
             engine: self.engine.state(),
-            mode: settings.mode,
-            route_mode: settings.route_mode,
-            profile_id: settings.current_profile,
-            current_node: self
-                .engine
-                .session()
-                .and_then(|session| session.current_node()),
+            mode,
+            route_mode,
+            profile_id,
+            current_node: session.as_ref().and_then(|session| session.current_node()),
+            session_generation: session.as_ref().map_or(0, |session| session.generation),
+            config_generation: self.config_generation.load(Ordering::SeqCst),
+            network_generation: self.network_generation.load(Ordering::SeqCst),
         }
     }
 
@@ -352,11 +403,14 @@ impl Core {
     pub fn start(&self, tun_fd: Option<i32>) -> Result<()> {
         let result = {
             let _ops = lock(&self.engine.ops);
+            if let Some(session) = self.engine.session()
+                && session.runtime.tun_fd == tun_fd
+                && self.engine.state() == EngineState::Running
+            {
+                return Ok(());
+            }
             let _requests = self.whitelist.suspend_requests();
             if let Some(session) = self.engine.session() {
-                if session.runtime.tun_fd == tun_fd && self.engine.state() == EngineState::Running {
-                    return Ok(());
-                }
                 self.teardown(&session)?;
             }
             self.start_locked(tun_fd)
@@ -440,6 +494,7 @@ impl Core {
         self.engine.install(session.clone());
         self.refresh_current_node(&session, settings.mode);
         self.watch_exit(session.generation);
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -472,13 +527,13 @@ impl Core {
     fn on_exit(&self, generation: u64, status: &str) {
         {
             let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
             let Some(session) = self.engine.session() else {
                 return;
             };
             if session.generation != generation {
                 return;
             }
+            let _requests = self.whitelist.suspend_requests();
             let stopped = self.teardown(&session);
             let mut message = format!(
                 "mihomo exited ({status}): {}",
@@ -524,26 +579,34 @@ impl Core {
     }
 
     fn stop_engine(&self, keep_intent: bool) {
-        {
+        let changed = {
             let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
             if !keep_intent {
                 self.set_connected(false);
             }
-            let stopped = self
-                .engine
-                .session()
-                .map_or(Ok(()), |session| self.teardown(&session));
+            let had_session = self.engine.session().is_some();
+            let was_stopped = self.engine.state() == EngineState::Stopped;
+            let stopped = match self.engine.session() {
+                Some(session) => {
+                    let _requests = self.whitelist.suspend_requests();
+                    self.teardown(&session)
+                }
+                None => Ok(()),
+            };
             if stopped.is_ok() {
                 self.engine.set_state(EngineState::Stopped);
                 self.whitelist.set_engine_running(false);
                 logfile::info("engine stopped");
             }
+            had_session || !was_stopped || stopped.is_err()
+        };
+        if changed {
+            self.emit(&[Change::Status, Change::Groups]);
         }
-        self.emit(&[Change::Status, Change::Groups]);
     }
 
     fn teardown(&self, session: &Session) -> Result<()> {
+        self.invalidate_delays();
         session.runner.stop().inspect_err(|error| {
             logfile::warn(error.to_string());
             self.engine
@@ -552,16 +615,6 @@ impl Core {
         session.release(&self.paths.run);
         self.engine.take();
         Ok(())
-    }
-
-    fn restart(&self) -> Result<()> {
-        let result = {
-            let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
-            self.restart_locked()
-        };
-        self.emit(&[Change::Status, Change::Groups]);
-        result
     }
 
     fn restart_locked(&self) -> Result<()> {
@@ -577,16 +630,17 @@ impl Core {
 
     /// Hot reload keeps TUN up; on Android a restart would close the VPN's descriptor.
     fn reload(&self) -> Result<()> {
-        let result = {
-            let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
-            self.reload_settings(&self.store.get())
-        };
-        self.emit(&[Change::Status, Change::Groups]);
-        result
+        let _ops = lock(&self.engine.ops);
+        let _requests = self
+            .engine
+            .session()
+            .map(|_| self.whitelist.suspend_requests());
+        self.reload_settings(&self.store.get())
     }
 
     fn reload_settings(&self, settings: &Settings) -> Result<()> {
+        let _transition = self.delays.config_transition();
+        self.invalidate_delays();
         let Some(session) = self.engine.session() else {
             return Ok(());
         };
@@ -594,16 +648,16 @@ impl Core {
             None => {
                 self.teardown(&session)?;
                 self.engine.set_state(EngineState::Stopped);
-                Ok(())
             }
             Some(profile) => {
                 let rendered = self.render_config(profile, settings, &session.runtime)?;
                 engine::load(session.controller(), &session.runtime.config(), &rendered)?;
                 self.apply_selections(&session, &profile.selections);
                 self.refresh_current_node(&session, settings.mode);
-                Ok(())
             }
         }
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// The profile's config before po0's changes, and the share-link file it points at, if any.
@@ -690,7 +744,7 @@ impl Core {
             global |= group == "GLOBAL" && selected;
         }
         let first = (!global)
-            .then(|| self.proxies(session).ok())
+            .then(|| Self::groups_map(session).ok())
             .flatten()
             .and_then(|proxies| Self::group_names(&proxies, Mode::Rule).into_iter().next());
         if let Some(first) = first {
@@ -706,22 +760,28 @@ impl Core {
 
     pub fn set_app_settings(&self, settings: AppSettings) -> Result<()> {
         let settings = settings.validated()?;
-        let _ops = lock(&self.engine.ops);
-        let previous = self.store.get();
-        let capture_logs_changed = self.store.update(|s| {
-            let changed = s.app.capture_logs != settings.capture_logs;
-            s.app = settings;
-            Ok(changed)
-        })?;
-        let settings = self.store.get();
-        self.apply_settings(&settings);
-        if capture_logs_changed && let Err(error) = self.reload_settings(&settings) {
-            self.store.update(|s| {
-                s.app = previous.app.clone();
-                Ok(())
+        let capture_logs_changed = {
+            let _ops = lock(&self.engine.ops);
+            let previous = self.store.get();
+            let capture_logs_changed = self.store.update(|s| {
+                let changed = s.app.capture_logs != settings.capture_logs;
+                s.app = settings;
+                Ok(changed)
             })?;
-            self.apply_settings(&previous);
-            return Err(error);
+            let settings = self.store.get();
+            self.apply_settings(&settings);
+            if capture_logs_changed && let Err(error) = self.reload_settings(&settings) {
+                self.store.update(|s| {
+                    s.app = previous.app.clone();
+                    Ok(())
+                })?;
+                self.apply_settings(&previous);
+                return Err(error);
+            }
+            capture_logs_changed
+        };
+        if capture_logs_changed {
+            self.emit(&[Change::Status, Change::Groups]);
         }
         Ok(())
     }
@@ -743,23 +803,44 @@ impl Core {
     pub fn set_engine_options(&self, options: EngineOptions) -> Result<()> {
         let result = {
             let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
+            if self.store.read(|s| s.options == options) {
+                return Ok(());
+            }
             self.check_android_port(options.mixed_port)?;
+            let previous = self.store.get();
             let proxy_changed = self.store.update(|s| {
                 let changed = engine::mixed_port(s.options.mixed_port)
                     != engine::mixed_port(options.mixed_port)
                     || s.options.bypass_domains != options.bypass_domains
                     || s.options.auto_set_system_dns != options.auto_set_system_dns;
-                s.options = options;
+                s.options = options.clone();
                 Ok(changed)
             })?;
             let settings = self.store.get();
             self.apply_settings(&settings);
-            if proxy_changed && self.platform != Platform::Android {
-                self.restart_locked()
-            } else {
-                self.reload_settings(&settings)
+            let applied = {
+                let _requests = self
+                    .engine
+                    .session()
+                    .map(|_| self.whitelist.suspend_requests());
+                if proxy_changed && self.platform != Platform::Android {
+                    self.restart_locked()
+                } else {
+                    self.reload_settings(&settings)
+                }
+            };
+            if applied.is_err() {
+                if let Err(error) = self.store.update(|s| {
+                    if s.options == options {
+                        s.options = previous.options.clone();
+                    }
+                    Ok(())
+                }) {
+                    logfile::warn(format!("cannot roll back the engine options: {error}"));
+                }
+                self.apply_settings(&self.store.get());
             }
+            applied
         };
         self.emit(&[Change::Status, Change::Groups]);
         result
@@ -778,33 +859,86 @@ impl Core {
     }
 
     pub fn set_mode(&self, mode: Mode) -> Result<()> {
-        self.store.update(|s| {
-            s.mode = mode;
-            Ok(())
-        })?;
-        if let Some(session) = self.engine.session() {
-            session.controller().json(
-                "PATCH",
-                "/configs",
-                Some(&json!({ "mode": mode.as_str() })),
-            )?;
-            self.refresh_current_node(&session, mode);
-        }
+        let applied = {
+            let _ops = lock(&self.engine.ops);
+            if self.store.read(|s| s.mode == mode) {
+                return Ok(());
+            }
+            let previous = self.store.get();
+            self.store.update(|s| {
+                s.mode = mode;
+                Ok(())
+            })?;
+            let applied = match self.engine.session() {
+                Some(session) => match session.controller().json(
+                    "PATCH",
+                    "/configs",
+                    Some(&json!({ "mode": mode.as_str() })),
+                ) {
+                    Ok(_) => {
+                        self.refresh_current_node(&session, mode);
+                        self.config_generation.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                },
+                None => Ok(()),
+            };
+            if applied.is_err() {
+                let rolled_back = self.store.update(|s| {
+                    if s.mode == mode {
+                        s.mode = previous.mode;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = rolled_back {
+                    logfile::warn(format!("cannot roll back the mode: {error}"));
+                }
+            }
+            applied
+        };
+        applied?;
         self.emit(&[Change::Status, Change::Groups]);
         Ok(())
     }
 
     pub fn set_route_mode(&self, route_mode: RouteMode) -> Result<()> {
-        let changed = self.store.update(|s| {
-            let changed = s.route_mode != route_mode;
-            s.route_mode = route_mode;
-            Ok(changed)
-        })?;
-        if changed && self.platform != Platform::Android {
-            self.restart()?;
+        let (applied, restarted) = {
+            let _ops = lock(&self.engine.ops);
+            if self.store.read(|s| s.route_mode == route_mode) {
+                return Ok(());
+            }
+            let previous = self.store.get();
+            self.store.update(|s| {
+                s.route_mode = route_mode;
+                Ok(())
+            })?;
+            let restarted = self.platform != Platform::Android && self.engine.session().is_some();
+            let applied = if restarted {
+                let _requests = self.whitelist.suspend_requests();
+                self.restart_locked()
+            } else {
+                Ok(())
+            };
+            if applied.is_err() {
+                let rolled_back = self.store.update(|s| {
+                    if s.route_mode == route_mode {
+                        s.route_mode = previous.route_mode;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = rolled_back {
+                    logfile::warn(format!("cannot roll back the route mode: {error}"));
+                }
+            }
+            (applied, restarted)
+        };
+        if restarted {
+            self.emit(&[Change::Status, Change::Groups]);
+        } else if applied.is_ok() {
+            self.emit(&[Change::Status]);
         }
-        self.emit(&[Change::Status]);
-        Ok(())
+        applied
     }
 
     // Profiles.
@@ -852,7 +986,7 @@ impl Core {
         }
     }
 
-    fn store_content(&self, id: &str, content: &Content) -> Result<()> {
+    fn write_content(&self, id: &str, content: &Content) -> Result<()> {
         let (keep, drop, text) = match content {
             Content::Yaml(text) => (self.paths.yaml(id), self.paths.links(id), text),
             Content::Links(text) => (self.paths.links(id), self.paths.yaml(id), text),
@@ -862,20 +996,67 @@ impl Core {
         Ok(())
     }
 
+    fn store_content_locked(
+        &self,
+        revisions: &mut BTreeMap<String, u64>,
+        id: &str,
+        content: &Content,
+    ) -> Result<u64> {
+        self.write_content(id, content)?;
+        let revision = revisions.entry(id.to_owned()).or_default();
+        *revision += 1;
+        Ok(*revision)
+    }
+
+    fn store_content(&self, id: &str, content: &Content) -> Result<u64> {
+        let mut revisions = lock(&self.content_revisions);
+        self.store_content_locked(&mut revisions, id, content)
+    }
+
+    fn restore_content_if_unchanged(
+        &self,
+        id: &str,
+        revision: u64,
+        written: &Content,
+        previous: Option<&Content>,
+    ) -> Result<bool> {
+        let mut revisions = lock(&self.content_revisions);
+        if revisions.get(id).copied().unwrap_or(0) != revision
+            || self.stored_content(id).as_ref() != Some(written)
+        {
+            return Ok(false);
+        }
+        match previous {
+            Some(content) => self.write_content(id, content)?,
+            None => {
+                for path in [self.paths.yaml(id), self.paths.links(id)] {
+                    match fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        *revisions.entry(id.to_owned()).or_default() += 1;
+        Ok(true)
+    }
+
     fn patches_system_dns(&self, settings: &Settings) -> bool {
         self.platform == Platform::MacOs
             && settings.route_mode == RouteMode::Tun
             && settings.options.auto_set_system_dns
     }
 
-    fn reload_if_current(&self, id: &str) -> Result<()> {
+    fn reload_if_current(&self, id: &str) -> Result<bool> {
         if self
             .store
             .read(|s| s.current_profile.as_deref() == Some(id))
         {
             self.reload()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn add_subscription(&self, url: String) -> Result<Profile> {
@@ -901,7 +1082,7 @@ impl Core {
         })?;
         logfile::info(format!("subscription {id} added"));
         let reloaded = self.reload_if_current(&id);
-        self.emit(&[Change::Profiles, Change::Status]);
+        self.emit_profile_reload(&reloaded);
         reloaded?;
         self.profile(&id)
     }
@@ -932,7 +1113,7 @@ impl Core {
     pub fn update_profile(&self, id: String) -> Result<Profile> {
         self.download(&id)?;
         let reloaded = self.reload_if_current(&id);
-        self.emit(&[Change::Profiles]);
+        self.emit_profile_reload(&reloaded);
         reloaded?;
         self.profile(&id)
     }
@@ -953,14 +1134,26 @@ impl Core {
         let _ = fs::remove_file(self.paths.yaml(&id));
         let _ = fs::remove_file(self.paths.links(&id));
         let reloaded = if was_current { self.reload() } else { Ok(()) };
-        self.emit(&[Change::Profiles, Change::Status]);
+        self.emit_profile_reload(&Ok(was_current));
         reloaded
     }
 
     pub fn select_profile(&self, id: String) -> Result<()> {
         let result = {
             let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
+            let switch = self.store.read(|s| {
+                if s.profile(&id).is_none() {
+                    return Err(CoreError::Invalid("no such profile".into()));
+                }
+                Ok(s.current_profile.as_deref() != Some(id.as_str()))
+            })?;
+            if !switch {
+                return Ok(());
+            }
+            let _requests = self
+                .engine
+                .session()
+                .map(|_| self.whitelist.suspend_requests());
             let mut attempted = false;
             let result = self.store.update(|s| {
                 if s.profile(&id).is_none() {
@@ -986,9 +1179,12 @@ impl Core {
                 logfile::warn(&message);
                 self.engine.set_state(EngineState::Failed(message));
             }
-            result
+            (attempted, result)
         };
-        self.emit(&[Change::Profiles, Change::Status]);
+        let (attempted, result) = result;
+        if attempted {
+            self.emit(&[Change::Profiles, Change::Status]);
+        }
         result
     }
 
@@ -1013,7 +1209,7 @@ impl Core {
         })?;
         logfile::info(format!("profile {id} imported from a file"));
         let reloaded = self.reload_if_current(&id);
-        self.emit(&[Change::Profiles, Change::Status]);
+        self.emit_profile_reload(&reloaded);
         reloaded?;
         self.profile(&id)
     }
@@ -1066,14 +1262,26 @@ impl Core {
         let previous = self
             .stored_content(&id)
             .ok_or_else(|| CoreError::Invalid("no such profile".into()))?;
-        self.store_content(&id, &content)?;
-        if let Err(error) = self.reload_if_current(&id) {
-            self.store_content(&id, &previous)?;
-            let _ = self.reload_if_current(&id);
-            return Err(error);
-        }
+        let revision = self.store_content(&id, &content)?;
+        let reloaded = match self.reload_if_current(&id) {
+            Ok(reloaded) => reloaded,
+            Err(error) => {
+                match self.restore_content_if_unchanged(&id, revision, &content, Some(&previous)) {
+                    Ok(true) => {}
+                    Ok(false) => logfile::warn(format!(
+                        "profile {id} rollback skipped: content changed after the edit"
+                    )),
+                    Err(error) => logfile::warn(format!("profile {id} rollback failed: {error}")),
+                }
+                let rollback = self.reload_if_current(&id);
+                if matches!(rollback, Ok(true) | Err(_)) {
+                    self.emit(&[Change::Status, Change::Groups]);
+                }
+                return Err(error);
+            }
+        };
         logfile::info(format!("profile {id} edited"));
-        self.emit(&[Change::Profiles, Change::Status]);
+        self.emit_profile_reload(&Ok(reloaded));
         self.profile(&id)
     }
 
@@ -1116,23 +1324,29 @@ impl Core {
                 .ok_or_else(|| CoreError::Invalid("no such profile".into()))?;
             Ok(std::mem::replace(&mut profile.overrides, overrides))
         })?;
-        if let Err(error) = self.check_profile(&id) {
-            self.store.update(|s| {
-                if let Some(profile) = s.profile_mut(&id) {
-                    profile.overrides = previous;
+        let reloaded = match self.check_profile(&id) {
+            Ok(reloaded) => reloaded,
+            Err(error) => {
+                self.store.update(|s| {
+                    if let Some(profile) = s.profile_mut(&id) {
+                        profile.overrides = previous;
+                    }
+                    Ok(())
+                })?;
+                let rollback = self.reload_if_current(&id);
+                if matches!(rollback, Ok(true) | Err(_)) {
+                    self.emit(&[Change::Status, Change::Groups]);
                 }
-                Ok(())
-            })?;
-            let _ = self.reload_if_current(&id);
-            return Err(error);
-        }
+                return Err(error);
+            }
+        };
         logfile::info(format!("profile {id} override saved"));
-        self.emit(&[Change::Profiles]);
+        self.emit_profile_reload(&Ok(reloaded));
         Ok(())
     }
 
     /// Renders the profile as it would run, then reloads it if it is the current one.
-    fn check_profile(&self, id: &str) -> Result<()> {
+    fn check_profile(&self, id: &str) -> Result<bool> {
         self.preview_config(id.to_owned())?;
         self.reload_if_current(id)
     }
@@ -1178,27 +1392,34 @@ impl Core {
                 }
             })
         })?;
-        if let Some(current) = self.current_using(&script.id)
-            && let Err(error) = self.check_profile(&current)
-        {
-            self.store.update(|s| {
-                match previous {
-                    Some(previous) => {
-                        if let Some(saved) =
-                            s.scripts.iter_mut().find(|saved| saved.id == previous.id)
-                        {
-                            *saved = previous;
+        let mut reloaded = false;
+        if let Some(current) = self.current_using(&script.id) {
+            match self.check_profile(&current) {
+                Ok(changed) => reloaded = changed,
+                Err(error) => {
+                    self.store.update(|s| {
+                        match previous {
+                            Some(previous) => {
+                                if let Some(saved) =
+                                    s.scripts.iter_mut().find(|saved| saved.id == previous.id)
+                                {
+                                    *saved = previous;
+                                }
+                            }
+                            None => s.scripts.retain(|saved| saved.id != script.id),
                         }
+                        Ok(())
+                    })?;
+                    let rollback = self.reload_if_current(&current);
+                    if matches!(rollback, Ok(true) | Err(_)) {
+                        self.emit(&[Change::Status, Change::Groups]);
                     }
-                    None => s.scripts.retain(|saved| saved.id != script.id),
+                    return Err(error);
                 }
-                Ok(())
-            })?;
-            let _ = self.reload_if_current(&current);
-            return Err(error);
+            }
         }
         logfile::info(format!("script {} saved", script.id));
-        self.emit(&[Change::Profiles]);
+        self.emit_profile_reload(&Ok(reloaded));
         Ok(script)
     }
 
@@ -1215,9 +1436,9 @@ impl Core {
             Ok(())
         })?;
         logfile::info(format!("script {id} removed"));
-        let reloaded = current.map_or(Ok(()), |current| self.reload_if_current(&current));
-        self.emit(&[Change::Profiles, Change::Status]);
-        reloaded
+        let reloaded = current.map_or(Ok(false), |current| self.reload_if_current(&current));
+        self.emit_profile_reload(&reloaded);
+        reloaded.map(|_| ())
     }
 
     fn current_using(&self, script: &str) -> Option<String> {
@@ -1333,9 +1554,9 @@ impl Core {
         let reloaded = if added > 0 {
             self.reload_if_current(&id)
         } else {
-            Ok(())
+            Ok(false)
         };
-        self.emit(&[Change::Profiles, Change::Status]);
+        self.emit_profile_reload(&reloaded);
         reloaded?;
         Ok(ImportResult {
             profile: self.profile(&id)?,
@@ -1438,8 +1659,8 @@ impl Core {
         })?;
         logfile::info(format!("share-link profile {id} edited"));
         let reloaded = self.reload_if_current(id);
-        self.emit(&[Change::Profiles, Change::Groups]);
-        reloaded
+        self.emit_profile_reload(&reloaded);
+        reloaded.map(|_| ())
     }
 
     // Proxy groups.
@@ -1469,6 +1690,21 @@ impl Core {
             }
         }
         Ok(proxies)
+    }
+
+    /// Current-node resolution only reads group entries, so /group replaces /proxies plus the provider dump.
+    fn groups_map(session: &Session) -> Result<serde_json::Map<String, Value>> {
+        let value = session.controller().json("GET", "/group", None)?;
+        let Some(Value::Array(groups)) = value.get("proxies") else {
+            return Err(engine_error("unexpected /group answer"));
+        };
+        Ok(groups
+            .iter()
+            .filter_map(|group| {
+                let name = group.get("name")?.as_str()?;
+                Some((name.to_owned(), group.clone()))
+            })
+            .collect())
     }
 
     fn group_names(proxies: &serde_json::Map<String, Value>, mode: Mode) -> Vec<String> {
@@ -1559,14 +1795,12 @@ impl Core {
     }
 
     fn refresh_current_node(&self, session: &Session, mode: Mode) {
-        if let Ok(proxies) = self.proxies(session) {
+        if mode == Mode::Direct {
+            session.set_current_node(Some("DIRECT".into()));
+        } else if let Ok(proxies) = Self::groups_map(session) {
             self.refresh_current_node_from(session, mode, &proxies);
         } else {
-            session.set_current_node(if mode == Mode::Direct {
-                Some("DIRECT".into())
-            } else {
-                None
-            });
+            session.set_current_node(None);
         }
     }
 
@@ -1738,10 +1972,7 @@ impl Core {
 
     fn delay_query(&self) -> String {
         let url = self.store.read(|s| s.options.delay_url().to_owned());
-        format!(
-            "url={}&timeout={DELAY_TIMEOUT_MS}",
-            util::encode_component(&url)
-        )
+        delay::delay_query(&url)
     }
 
     pub fn exit_ip(&self) -> Result<ExitIp> {
@@ -1917,16 +2148,41 @@ impl Core {
     }
 
     pub fn update_provider(&self, kind: ProviderKind, name: String) -> Result<()> {
-        let session = self.live_session()?;
+        let (session, session_generation, config_generation) = {
+            let _ops = lock(&self.engine.ops);
+            let session = self.live_session()?;
+            (
+                session.clone(),
+                session.generation,
+                self.config_generation.load(Ordering::SeqCst),
+            )
+        };
         session.controller().json_within(
             "PUT",
             &resources::provider_path(kind, Some(&name)),
             None,
             DOWNLOAD_TIMEOUT,
         )?;
-        if kind == ProviderKind::Proxy {
-            self.emit(&[Change::Groups]);
+        if kind != ProviderKind::Proxy {
+            return Ok(());
         }
+        {
+            let _ops = lock(&self.engine.ops);
+            let current = self.engine.session().filter(|current| {
+                current.generation == session_generation && Arc::ptr_eq(current, &session)
+            });
+            if current.is_none()
+                || self.config_generation.load(Ordering::SeqCst) != config_generation
+            {
+                return Err(CoreError::Engine(
+                    "the engine changed while the provider was updating".into(),
+                ));
+            }
+            self.invalidate_delays();
+            self.refresh_current_node(&session, self.store.read(|s| s.mode));
+            self.config_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.emit(&[Change::Providers, Change::Groups, Change::Status]);
         Ok(())
     }
 
@@ -1996,10 +2252,17 @@ impl Core {
         &self,
         f: impl FnOnce(&mut settings::WhitelistSettings) -> Result<T>,
     ) -> Result<T> {
-        let value = self.store.update(|s| f(&mut s.whitelist))?;
-        self.whitelist
-            .update(self.store.read(|s| s.whitelist.clone()));
-        self.emit(&[Change::Whitelist]);
+        let _ops = lock(&self.whitelist_ops);
+        let (value, changed) = self.store.update(|s| {
+            let before = s.whitelist.clone();
+            let value = f(&mut s.whitelist)?;
+            Ok((value, s.whitelist != before))
+        })?;
+        if changed {
+            self.whitelist
+                .update(self.store.read(|s| s.whitelist.clone()));
+            self.emit_whitelist_change();
+        }
         Ok(value)
     }
 
@@ -2135,6 +2398,7 @@ impl Core {
 
     pub fn network_changed(&self) {
         logfile::info("network changed");
+        self.network_generation.fetch_add(1, Ordering::SeqCst);
         let controller = {
             let _ops = lock(&self.engine.ops);
             self.engine.session().map(|session| {
@@ -2207,41 +2471,156 @@ impl Core {
         let files = std::mem::take(&mut backup.files);
         let applied = {
             let _ops = lock(&self.engine.ops);
-            let _requests = self.whitelist.suspend_requests();
-            let (moved, dropped) = self.store.update(|s| {
-                let (next, dropped) = backup.restore_into(s, scope, s.app.restore_strategy);
-                self.check_android_port(next.options.mixed_port)?;
-                for (id, content) in &files {
-                    self.store_content(id, content)?;
-                }
-                let moved = s.route_mode != next.route_mode
-                    || engine::mixed_port(s.options.mixed_port)
-                        != engine::mixed_port(next.options.mixed_port)
-                    || s.options.bypass_domains != next.options.bypass_domains
-                    || s.options.auto_set_system_dns != next.options.auto_set_system_dns;
-                *s = next;
-                Ok((moved, dropped))
-            })?;
-            for id in &dropped {
-                let _ = fs::remove_file(self.paths.yaml(id));
-                let _ = fs::remove_file(self.paths.links(id));
-            }
+            let mut previous_files: BTreeMap<String, Option<Content>> = BTreeMap::new();
+            let mut restored_files: BTreeMap<String, u64> = BTreeMap::new();
+            let (moved, dropped, previous, after, whitelist_before, restored_whitelist) =
+                self.store.update(|s| {
+                    let previous = s.clone();
+                    let (mut next, dropped) = backup.restore_into(s, scope, s.app.restore_strategy);
+                    self.check_android_port(next.options.mixed_port)?;
+                    let whitelist_before = s.whitelist.clone();
+                    let restored_whitelist = next.whitelist.clone();
+                    next.whitelist = whitelist_before.clone();
+                    let mut revisions = lock(&self.content_revisions);
+                    for (id, content) in &files {
+                        let before = self.stored_content(id);
+                        if before.as_ref() != Some(content) {
+                            previous_files.insert(id.clone(), before);
+                            restored_files.insert(
+                                id.clone(),
+                                self.store_content_locked(&mut revisions, id, content)?,
+                            );
+                        }
+                    }
+                    drop(revisions);
+                    let moved = s.route_mode != next.route_mode
+                        || engine::mixed_port(s.options.mixed_port)
+                            != engine::mixed_port(next.options.mixed_port)
+                        || s.options.bypass_domains != next.options.bypass_domains
+                        || s.options.auto_set_system_dns != next.options.auto_set_system_dns;
+                    let after = next.clone();
+                    *s = next;
+                    Ok((
+                        moved,
+                        dropped,
+                        previous,
+                        after,
+                        whitelist_before,
+                        restored_whitelist,
+                    ))
+                })?;
             logfile::info(format!("restored {} profiles from a backup", files.len()));
-            let after = self.store.get();
             self.apply_settings(&after);
-            self.whitelist.update(after.whitelist.clone());
-            if moved && self.platform != Platform::Android {
+            let _requests = self
+                .engine
+                .session()
+                .map(|_| self.whitelist.suspend_requests());
+            let applied = if moved && self.platform != Platform::Android {
                 self.restart_locked()
             } else {
                 self.reload_settings(&after)
+            };
+            if let Err(error) = &applied {
+                let rolled_back = self.store.update(|s| {
+                    let before = s.clone();
+                    revert_setting_if_unchanged(&mut s.mode, &previous.mode, &after.mode);
+                    revert_setting_if_unchanged(
+                        &mut s.route_mode,
+                        &previous.route_mode,
+                        &after.route_mode,
+                    );
+                    revert_setting_if_unchanged(
+                        &mut s.current_profile,
+                        &previous.current_profile,
+                        &after.current_profile,
+                    );
+                    revert_setting_if_unchanged(
+                        &mut s.profiles,
+                        &previous.profiles,
+                        &after.profiles,
+                    );
+                    revert_setting_if_unchanged(
+                        &mut s.connected,
+                        &previous.connected,
+                        &after.connected,
+                    );
+                    revert_setting_if_unchanged(&mut s.options, &previous.options, &after.options);
+                    revert_setting_if_unchanged(&mut s.app, &previous.app, &after.app);
+                    revert_setting_if_unchanged(&mut s.scripts, &previous.scripts, &after.scripts);
+                    revert_setting_if_unchanged(
+                        &mut s.legacy_local_profiles_migrated,
+                        &previous.legacy_local_profiles_migrated,
+                        &after.legacy_local_profiles_migrated,
+                    );
+                    Ok(*s != before)
+                });
+                match rolled_back {
+                    Ok(true) => {}
+                    Ok(false) => logfile::warn(
+                        "restore rollback skipped: settings changed after the restore",
+                    ),
+                    Err(error) => logfile::warn(format!("restore rollback failed: {error}")),
+                }
+                for (id, previous) in &previous_files {
+                    let Some(written) = files.get(id) else {
+                        continue;
+                    };
+                    let Some(revision) = restored_files.get(id).copied() else {
+                        logfile::warn(format!(
+                            "restore rollback skipped for {id}: revision missing"
+                        ));
+                        continue;
+                    };
+                    match self.restore_content_if_unchanged(
+                        id,
+                        revision,
+                        written,
+                        previous.as_ref(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => logfile::warn(format!(
+                            "restore rollback skipped for {id}: content changed after the restore"
+                        )),
+                        Err(error) => {
+                            logfile::warn(format!("restore rollback failed for {id}: {error}"))
+                        }
+                    }
+                }
+                self.apply_settings(&self.store.get());
+                logfile::warn(format!("restore did not apply: {error}"));
+            } else {
+                if restored_whitelist != whitelist_before {
+                    let _whitelist = lock(&self.whitelist_ops);
+                    let committed = self.store.update(|s| {
+                        if s.whitelist == whitelist_before {
+                            s.whitelist = restored_whitelist.clone();
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    });
+                    match committed {
+                        Ok(true) => {
+                            self.whitelist.update(restored_whitelist.clone());
+                            self.emit_whitelist_change();
+                        }
+                        Ok(false) => {
+                            logfile::warn("restore kept the whitelist changed during the restore")
+                        }
+                        Err(error) => {
+                            logfile::warn(format!("restore whitelist commit failed: {error}"))
+                        }
+                    }
+                }
+                for id in &dropped {
+                    let _ = fs::remove_file(self.paths.yaml(id));
+                    let _ = fs::remove_file(self.paths.links(id));
+                }
             }
+            applied
         };
-        self.emit(&[
-            Change::Profiles,
-            Change::Status,
-            Change::Groups,
-            Change::Whitelist,
-        ]);
+        self.emit(&[Change::Profiles, Change::Status, Change::Groups]);
+        self.emit_whitelist_change();
         applied
     }
 

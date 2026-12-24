@@ -1,7 +1,8 @@
 import { proxy, snapshot } from 'valtio';
 import { invoke } from '../ipc';
 import { createSettingsQueue } from '../lib/settings-queue.js';
-import { act, notify } from './core';
+import { createOptionsPatchQueue } from '../lib/options-patch';
+import { invalidateDelayCache, notify } from './core';
 
 export const settings = proxy({ value: null as any });
 
@@ -19,16 +20,25 @@ export const updateSettings = (patch: Record<string, unknown>): Promise<boolean>
 
 export const engine = proxy({ options: null as any });
 
+const patchOptionQueue = createOptionsPatchQueue({
+  current: () => (engine.options ? (snapshot(engine.options) as Record<string, unknown>) : null),
+  replace: (options) => {
+    engine.options = options;
+  },
+  load: () => invoke('engine_options'),
+  write: (options) => invoke('set_engine_options', { options }),
+  onError: notify,
+  onSaved: (patch, previous, next) => {
+    if ('testUrl' in patch && next.testUrl !== previous.testUrl) invalidateDelayCache();
+  },
+});
+
 export async function loadOptions() {
-  engine.options = await invoke('engine_options');
+  await patchOptionQueue.load();
 }
 
 /** Applies `patch` to the engine options and writes the whole set back, as the core takes no partial update. */
-export async function patchOptions(patch: Record<string, unknown>) {
-  if (!engine.options) await loadOptions();
-  Object.assign(engine.options, patch);
-  await act('options', 'set_engine_options', { options: snapshot(engine.options) });
-}
+export const patchOptions = (patch: Record<string, unknown>) => patchOptionQueue(patch);
 
 export const scripts = proxy({ list: [] as any[] });
 

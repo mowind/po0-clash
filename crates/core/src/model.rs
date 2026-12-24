@@ -55,6 +55,9 @@ pub struct Status {
     pub route_mode: RouteMode,
     pub profile_id: Option<String>,
     pub current_node: Option<String>,
+    pub session_generation: u64,
+    pub config_generation: u64,
+    pub network_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -206,7 +209,9 @@ pub enum Change {
     Status,
     Profiles,
     Groups,
+    Providers,
     Whitelist,
+    DelayTest,
 }
 
 /// What a restore brings back besides the profiles: everything, or nothing else.

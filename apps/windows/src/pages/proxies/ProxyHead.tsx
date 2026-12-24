@@ -22,10 +22,12 @@ interface Props {
   sort: string;
   showType: boolean;
   testing: boolean;
+  cancellable: boolean;
   canTest: boolean;
   filtering: boolean;
   onLocate: (group: string) => void;
   onTest: (group: string) => void;
+  onCancel: (group: string) => void;
   onSort: (sort: string) => void;
   onShowType: (show: boolean) => void;
   onFiltering: (group: string, on: boolean) => void;
@@ -39,7 +41,13 @@ export const ProxyHead = memo(function ProxyHead(props: Props) {
       <IconButton size="small" color="inherit" title={t('proxies.locate')} onClick={() => props.onLocate(group)}>
         <MyLocationRounded fontSize="inherit" />
       </IconButton>
-      <IconButton size="small" color="inherit" title={t('proxies.test')} disabled={testing || !props.canTest} onClick={() => props.onTest(group)}>
+      <IconButton
+        size="small"
+        color="inherit"
+        title={testing && props.cancellable ? t('common.cancel') : t('proxies.test')}
+        disabled={testing ? !props.cancellable : !props.canTest}
+        onClick={() => (testing ? props.onCancel(group) : props.onTest(group))}
+      >
         {testing ? <CircularProgress size={16} color="inherit" sx={{ m: '2px' }} /> : <NetworkCheckRounded fontSize="inherit" />}
       </IconButton>
       <IconButton

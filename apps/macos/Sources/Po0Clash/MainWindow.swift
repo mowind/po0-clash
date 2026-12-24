@@ -13,11 +13,16 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     private let assets = WebAssets()
     private let bridge = Bridge()
     private var loaded = false
+    private var pageVisible = false
     private var pendingPage: String?
+    private var pendingChanges = Set<String>()
+    private var pendingErrors: [Any] = []
+    private var pendingErrorOverflow = 0
     private var lastMouseDown: NSEvent?
     private var mouseMonitor: Any?
 
     private static let minimumSize = NSSize(width: 900, height: 600)
+    private static let maxPendingErrors = 16
     private static let logHandler = "po0log"
     private static let errorReporter = """
         (() => {
@@ -39,7 +44,13 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
     func reportWindowVisibility() {
         let visible = window?.isVisible == true && window?.isMiniaturized == false
             && window?.occlusionState.contains(.visible) == true && !NSApp.isHidden
+        let wasVisible = pageVisible
+        pageVisible = visible
         AppModel.shared.setWindowVisible(visible)
+        if visible && !wasVisible {
+            flushPendingEvents()
+            emit("core-change", "groups")
+        }
     }
 
     func toggle() {
@@ -52,12 +63,48 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     /// Calls the page's listeners the way Tauri's `emit` does on Windows; `payload` is anything JSON can hold.
     func emit(_ event: String, _ payload: Any) {
-        guard loaded, let webView, let name = try? Wire.text(event), let body = try? Wire.text(payload) else { return }
+        guard loaded, pageVisible, let webView else {
+            switch event {
+            case "core-change":
+                if let kind = payload as? String { pendingChanges.insert(kind) }
+            case "shell-error":
+                if pendingErrors.count >= Self.maxPendingErrors {
+                    let dropped = pendingErrors.removeFirst()
+                    logger.error("dropped buffered shell error: \(String(describing: dropped), privacy: .public)")
+                    pendingErrorOverflow += 1
+                }
+                pendingErrors.append(payload)
+            default:
+                break
+            }
+            return
+        }
+        guard let name = try? Wire.text(event), let body = try? Wire.text(payload) else { return }
         webView.evaluateJavaScript("window.__po0Emit && window.__po0Emit(\(name), \(body)); undefined", completionHandler: nil)
     }
 
+    private func flushPendingEvents() {
+        guard loaded, pageVisible else { return }
+        if let page = pendingPage {
+            pendingPage = nil
+            emit("navigate", page)
+        }
+        let changes = pendingChanges
+        pendingChanges.removeAll()
+        for change in changes.sorted() { emit("core-change", change) }
+        let errors = pendingErrors
+        pendingErrors.removeAll()
+        for error in errors { emit("shell-error", error) }
+        let dropped = pendingErrorOverflow
+        pendingErrorOverflow = 0
+        if dropped > 0 {
+            logger.error("dropped \(dropped, privacy: .public) buffered shell errors while the window was hidden")
+            emit("shell-error", ["type": "shellErrorsDropped", "count": dropped] as [String: Any])
+        }
+    }
+
     private func navigate(to page: String) {
-        if loaded {
+        if loaded && pageVisible {
             emit("navigate", page)
         } else {
             pendingPage = page
@@ -66,8 +113,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func frontendReady() {
         loaded = true
-        if let page = pendingPage { emit("navigate", page) }
-        pendingPage = nil
+        flushPendingEvents()
         logger.notice("web interface loaded")
     }
 
@@ -110,6 +156,7 @@ final class MainWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDe
 
     func windowWillClose(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        pageVisible = false
         AppModel.shared.setWindowVisible(false)
     }
 

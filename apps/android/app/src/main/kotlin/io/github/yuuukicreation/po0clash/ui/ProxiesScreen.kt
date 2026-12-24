@@ -183,7 +183,6 @@ fun ProxiesScreen(vm: AppViewModel, opened: String?, onOpen: (String?) -> Unit) 
     ) { padding ->
         val nodeRows = @Composable { group: ProxyGroup, contentPadding: PaddingValues, modifier: Modifier ->
             val nodes = group.shownNodes(needle).sortedBy(settings.proxiesSort)
-            val testing = AppViewModel.busyDelay(group.name) in busy
             BoxWithConstraints(modifier) {
                 val columns = ((maxWidth - 32.dp) / settings.proxiesDensity.tileWidth()).toInt().coerceAtLeast(2)
                 val rows = nodes.chunked(columns)
@@ -208,7 +207,7 @@ fun ProxiesScreen(vm: AppViewModel, opened: String?, onOpen: (String?) -> Unit) 
                                     selected = node.name == group.now,
                                     enabled = group.selectable,
                                     delay = nested[node.name]?.delay(nested) ?: node.delay,
-                                    testing = testing || AppViewModel.busyNodeDelay(node.name) in busy,
+                                    testing = AppViewModel.busyNodeDelay(node.name) in busy,
                                     onTest = { if (running) vm.testNodeDelay(node.name) },
                                     canTest = running,
                                     modifier = Modifier.weight(1f),
@@ -392,8 +391,8 @@ private fun NodeDelay(delay: UInt?, waiting: Boolean, onTest: () -> Unit, canTes
     ) {
         when {
             waiting -> SmallProgress(size = 12.dp)
-            delay == null -> Icon(LineIcons.Bolt, contentDescription = stringResource(R.string.test_delay), tint = palette.accent, modifier = Modifier.size(14.dp))
-            else -> DelayText(delay)
+            delay != null -> DelayText(delay)
+            else -> Icon(LineIcons.Bolt, contentDescription = stringResource(R.string.test_delay), tint = palette.accent, modifier = Modifier.size(14.dp))
         }
     }
 }
@@ -511,7 +510,7 @@ private fun LazyListScope.expandableGroup(
                     selected = node.name == group.now,
                     enabled = group.selectable,
                     delay = nodeDelay(node),
-                    testing = testing() || nodeTesting(node.name),
+                    testing = nodeTesting(node.name),
                     onTest = { onTestNode(node.name) },
                     canTest = canTest,
                     modifier = Modifier.weight(1f),

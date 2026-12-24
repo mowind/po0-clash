@@ -63,6 +63,720 @@ fn imports_links_into_one_profile() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn provider_update_does_not_block_stop_and_is_discarded_after() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        move |method, path, body| {
+            if method == "PUT" && path == "/providers/proxies/provider-a" {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                *lock(&selected) = "b".to_owned();
+                return (204, String::new());
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    core.import_links("vless://u@h:1#a\nvless://u@h:2#b".into())
+        .unwrap();
+    install_mock_session(&core, &mock);
+    core.reload().unwrap();
+    assert_eq!(core.status().current_node.as_deref(), Some("a"));
+    let generation = core.status().config_generation;
+    recorder.take();
+    mock.clear();
+
+    let updating_core = core.clone();
+    let updating = thread::spawn(move || {
+        updating_core.update_provider(ProviderKind::Proxy, "provider-a".into())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("provider update did not reach its request");
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
+    let stopping_core = core.clone();
+    let stopping = thread::spawn(move || {
+        stopping_core.stop();
+        stopped_tx.send(()).unwrap();
+    });
+    let stopped_before_release = stopped_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+    let stop_events = recorder.take();
+    let replacement = install_mock_session(&core, &mock);
+    let replacement_status = core.status();
+    assert_eq!(
+        replacement_status.session_generation,
+        replacement.generation
+    );
+    assert_eq!(replacement_status.config_generation, generation);
+    release_tx.send(()).unwrap();
+    let update_result = updating.join().unwrap();
+    stopping.join().unwrap();
+
+    assert!(
+        stopped_before_release,
+        "stop waited for the provider update"
+    );
+    assert!(update_result.is_err());
+    assert_eq!(core.status(), replacement_status);
+    assert_eq!(stop_events, [Change::Status, Change::Groups]);
+    assert!(recorder.take().is_empty());
+    assert_eq!(mock.requests(), ["PUT /providers/proxies/provider-a"]);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_does_not_overwrite_whitelist_changed_while_reload_is_pending() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    core.set_active(false);
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    core.add_whitelist_entries("pgnfw_backup_old".into(), "old".into(), None, 5)
+        .unwrap();
+    core.set_whitelist_enabled(true).unwrap();
+    let backup = core.backup().unwrap();
+    core.add_whitelist_entries("pgnfw_backup_new".into(), "new".into(), None, 5)
+        .unwrap();
+    let baseline = core.store.get().whitelist.clone();
+    assert_eq!(baseline.entries.len(), 2);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mock = MockController::start(&dir, {
+        let attempts = attempts.clone();
+        move |method, path, _| {
+            if method == "PUT" && path.starts_with("/configs") {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                return (204, String::new());
+            }
+            (204, String::new())
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    recorder.take();
+    mock.clear();
+
+    let restoring_core = core.clone();
+    let restoring = thread::spawn(move || restoring_core.restore(backup, RestoreScope::All));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("restore did not reach its reload");
+    core.set_whitelist_enabled(false).unwrap();
+    let changed = core.store.get().whitelist.clone();
+    assert!(!changed.enabled);
+    assert_eq!(changed.entries.len(), 2);
+    release_tx.send(()).unwrap();
+    restoring.join().unwrap().unwrap();
+
+    assert_eq!(core.store.get().whitelist, changed);
+    assert_eq!(core.whitelist().enabled, changed.enabled);
+    assert_eq!(core.whitelist().entries.len(), changed.entries.len());
+    for (state, record) in core.whitelist().entries.iter().zip(&changed.entries) {
+        assert_eq!(state.id, record.id);
+        assert_eq!(state.name, record.name);
+    }
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.whitelist, changed);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_reverts_restored_settings_but_keeps_unrelated_change() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let profile = core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let before = core.engine_options();
+    let mut restored = before.clone();
+    restored.test_url = "https://example.com/restored".into();
+    core.set_engine_options(restored).unwrap();
+    let backup = core.backup().unwrap();
+    core.set_engine_options(before.clone()).unwrap();
+    let before_settings = core.store.get();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mock = MockController::start(&dir, {
+        let attempts = attempts.clone();
+        move |method, path, _| {
+            if method == "PUT" && path.starts_with("/configs") {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return (400, json!({"message": "boom"}).to_string());
+                }
+                return (204, String::new());
+            }
+            (204, String::new())
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    recorder.take();
+    mock.clear();
+
+    let restoring_core = core.clone();
+    let restoring = thread::spawn(move || restoring_core.restore(backup, RestoreScope::All));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("restore did not reach its reload");
+    core.store
+        .update(|s| {
+            s.app.capture_logs = true;
+            Ok(())
+        })
+        .unwrap();
+    release_tx.send(()).unwrap();
+    assert!(restoring.join().unwrap().is_err());
+
+    let mut expected = before_settings.clone();
+    expected.app.capture_logs = true;
+    assert_eq!(core.store.get(), expected);
+    assert_eq!(core.engine_options(), before);
+    assert_eq!(core.profile_content(profile.id).unwrap(), yaml);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved, expected);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+use std::io::BufRead;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+
+#[cfg(unix)]
+struct MockController {
+    socket: PathBuf,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl MockController {
+    fn start(
+        dir: &Path,
+        respond: impl Fn(&str, &str, &str) -> (u16, String) + Send + 'static,
+    ) -> Self {
+        let socket = dir.join(format!("mock-{}.sock", util::random_id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (recorded, stopping) = (requests.clone(), stop.clone());
+        let handle = thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            head.push_str(&line);
+                        }
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        let mut body = vec![0; length];
+                        let _ = reader.read_exact(&mut body);
+                        let body = String::from_utf8_lossy(&body).into_owned();
+                        let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_owned();
+                        let path = parts.next().unwrap_or_default().to_owned();
+                        lock(&recorded).push(format!("{method} {path}"));
+                        let (status, reply) = respond(&method, &path, &body);
+                        let response = format!(
+                            "HTTP/1.1 {status} OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            socket,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        lock(&self.requests).clone()
+    }
+
+    fn clear(&self) {
+        lock(&self.requests).clear();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MockController {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Change>>);
+
+#[cfg(unix)]
+impl Listener for Recorder {
+    fn on_change(&self, change: Change) {
+        lock(&self.0).push(change);
+    }
+}
+
+#[cfg(unix)]
+impl Recorder {
+    fn take(&self) -> Vec<Change> {
+        std::mem::take(&mut *lock(&self.0))
+    }
+}
+
+#[cfg(unix)]
+fn selector_mock(selected: &Mutex<String>, method: &str, path: &str, body: &str) -> (u16, String) {
+    if method == "GET" && path == "/group" {
+        let now = lock(selected).clone();
+        return (
+            200,
+            json!({"proxies": [
+                {"name": "GLOBAL", "type": "Selector", "now": "PROXY", "all": ["DIRECT", "REJECT", "PROXY"]},
+                {"name": "PROXY", "type": "Selector", "now": now, "all": ["a", "b"]}
+            ]})
+            .to_string(),
+        );
+    }
+    if method == "GET" && path == "/proxies/PROXY" {
+        let now = lock(selected).clone();
+        return (
+            200,
+            json!({"name": "PROXY", "type": "Selector", "now": now, "all": ["a", "b"]}).to_string(),
+        );
+    }
+    if method == "PUT"
+        && path == "/proxies/PROXY"
+        && let Some(name) = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|value| value.get("name").and_then(Value::as_str).map(str::to_owned))
+    {
+        *lock(selected) = name;
+    }
+    (204, String::new())
+}
+
+#[cfg(unix)]
+fn install_mock_session(core: &Arc<Core>, mock: &MockController) -> Arc<Session> {
+    let mut runtime = Runtime::new(
+        core.platform,
+        &core.paths.run,
+        core.paths.home.clone(),
+        core.store.read(|s| s.route_mode),
+        None,
+        unused_port(),
+    )
+    .unwrap();
+    runtime.controller =
+        engine::Controller::new(engine::Endpoint::Unix(mock.socket.clone()), String::new());
+    let session = Arc::new(Session::new(
+        runtime,
+        engine::Runner::Controlled(Arc::new(AtomicBool::new(true))),
+        1,
+    ));
+    engine::save_record(&core.paths.run, &session);
+    core.engine.install(session.clone());
+    core.engine.set_state(EngineState::Running);
+    session
+}
+
+#[cfg(unix)]
+fn selector_core(dir: &Path) -> (Arc<Core>, MockController, Arc<Recorder>) {
+    let core = Core::new(options(dir)).unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let mock = MockController::start(dir, {
+        let selected = selected.clone();
+        move |method, path, body| selector_mock(&selected, method, path, body)
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    (core, mock, recorder)
+}
+
+#[cfg(unix)]
+#[test]
+fn select_node_queries_groups_once_and_merges_events() {
+    let dir = temp_dir();
+    let (core, mock, recorder) = selector_core(&dir);
+    core.import_links("vless://u@h:1#a\nvless://u@h:2#b".into())
+        .unwrap();
+    install_mock_session(&core, &mock);
+    recorder.take();
+    mock.clear();
+
+    core.select_node("PROXY".into(), "b".into()).unwrap();
+    assert_eq!(
+        mock.requests(),
+        [
+            "GET /proxies/PROXY",
+            "PUT /proxies/PROXY",
+            "DELETE /connections",
+            "GET /group"
+        ]
+    );
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(core.status().current_node.as_deref(), Some("b"));
+
+    mock.clear();
+    core.set_mode(Mode::Direct).unwrap();
+    assert_eq!(mock.requests(), ["PATCH /configs"]);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(core.status().current_node.as_deref(), Some("DIRECT"));
+
+    mock.clear();
+    core.select_node("PROXY".into(), "a".into()).unwrap();
+    assert_eq!(
+        mock.requests(),
+        [
+            "GET /proxies/PROXY",
+            "PUT /proxies/PROXY",
+            "DELETE /connections"
+        ]
+    );
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(core.status().current_node.as_deref(), Some("DIRECT"));
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_reload_uses_group_queries_and_merges_events() {
+    let dir = temp_dir();
+    let (core, mock, recorder) = selector_core(&dir);
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    assert_eq!(
+        mock.requests(),
+        [
+            "PUT /configs?force=true",
+            "GET /group",
+            "PUT /proxies/GLOBAL",
+            "GET /group"
+        ]
+    );
+    assert_eq!(
+        recorder.take(),
+        [Change::Profiles, Change::Status, Change::Groups]
+    );
+    assert_eq!(core.status().current_node.as_deref(), Some("a"));
+
+    mock.clear();
+    core.set_mode(Mode::Direct).unwrap();
+    assert_eq!(mock.requests(), ["PATCH /configs"]);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+
+    mock.clear();
+    core.set_mode(Mode::Direct).unwrap();
+    assert!(mock.requests().is_empty());
+    assert!(recorder.take().is_empty());
+
+    core.set_mode(Mode::Global).unwrap();
+    assert_eq!(mock.requests(), ["PATCH /configs", "GET /group"]);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(core.status().current_node.as_deref(), Some("a"));
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn engine_options_skip_identical_and_emit_merged_reload() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    let options = core.engine_options();
+    core.set_engine_options(options.clone()).unwrap();
+    assert!(recorder.take().is_empty());
+
+    let mut changed = options;
+    changed.bypass_domains.push("localhost".into());
+    core.set_engine_options(changed.clone()).unwrap();
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    core.set_engine_options(changed).unwrap();
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn route_mode_switch_emits_single_status_and_noop_is_silent() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    let next = match core.status().route_mode {
+        RouteMode::SystemProxy => RouteMode::Tun,
+        RouteMode::Tun => RouteMode::SystemProxy,
+    };
+    core.set_route_mode(next).unwrap();
+    assert_eq!(recorder.take(), [Change::Status]);
+    core.set_route_mode(next).unwrap();
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn android_route_mode_switch_skips_restart_and_emits_single_status() {
+    let dir = temp_dir();
+    let mut android = options(&dir);
+    android.platform = Platform::Android;
+    let core = Core::new(android).unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        move |method, path, body| selector_mock(&selected, method, path, body)
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+    let next = match core.status().route_mode {
+        RouteMode::SystemProxy => RouteMode::Tun,
+        RouteMode::Tun => RouteMode::SystemProxy,
+    };
+    core.set_route_mode(next).unwrap();
+    assert!(mock.requests().is_empty());
+    assert_eq!(recorder.take(), [Change::Status]);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn select_profile_emits_only_when_switching() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let first = core.import_file("a.yaml".into(), yaml.into()).unwrap();
+    assert_eq!(
+        recorder.take(),
+        [Change::Profiles, Change::Status, Change::Groups]
+    );
+    assert_eq!(core.status().profile_id.as_deref(), Some(first.id.as_str()));
+    let second = core
+        .import_file("b.yaml".into(), yaml.replace("name: a", "name: c"))
+        .unwrap();
+    assert_eq!(recorder.take(), [Change::Profiles]);
+    core.select_profile(second.id.clone()).unwrap();
+    assert_eq!(recorder.take(), [Change::Profiles, Change::Status]);
+    assert_eq!(
+        core.status().profile_id.as_deref(),
+        Some(second.id.as_str())
+    );
+    core.select_profile(second.id.clone()).unwrap();
+    assert!(recorder.take().is_empty());
+    assert!(core.select_profile("missing".into()).is_err());
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn whitelist_events_are_deduplicated() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    let current = core.store.read(|s| s.whitelist.enabled);
+    core.set_whitelist_enabled(current).unwrap();
+    assert!(recorder.take().is_empty());
+    core.set_whitelist_enabled(!current).unwrap();
+    assert_eq!(recorder.take(), [Change::Whitelist]);
+    core.set_whitelist_enabled(!current).unwrap();
+    assert!(recorder.take().is_empty());
+    core.emit_whitelist_change();
+    assert!(recorder.take().is_empty());
+    core.set_whitelist_enabled(current).unwrap();
+    assert_eq!(recorder.take(), [Change::Whitelist]);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_engine_is_silent_when_nothing_runs() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    core.stop();
+    assert!(recorder.take().is_empty());
+    core.pause();
+    assert!(recorder.take().is_empty());
+
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        move |method, path, body| selector_mock(&selected, method, path, body)
+    });
+    install_mock_session(&core, &mock);
+    core.stop();
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    core.stop();
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_profile_save_restores_content_and_keeps_reload_semantics() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let file = core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let mock = MockController::start(&dir, |method, path, _body| {
+        if method == "PUT" && path.starts_with("/configs") {
+            return (400, json!({"message": "boom"}).to_string());
+        }
+        (204, String::new())
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+
+    assert!(
+        core.save_profile_content(file.id.clone(), yaml.replace("name: a", "name: c"))
+            .is_err()
+    );
+    assert_eq!(core.profile_content(file.id.clone()).unwrap(), yaml);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(
+        mock.requests(),
+        ["PUT /configs?force=true", "PUT /configs?force=true"]
+    );
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_profile_switch_rolls_back_to_previous_selection() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let first = core.import_file("a.yaml".into(), yaml.into()).unwrap();
+    let second = core
+        .import_file("b.yaml".into(), yaml.replace("name: a", "name: c"))
+        .unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        let attempts = attempts.clone();
+        move |method, path, body| {
+            if method == "PUT" && path.starts_with("/configs") {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (400, json!({"message": "boom"}).to_string());
+                }
+                return (204, String::new());
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+
+    assert!(core.select_profile(second.id.clone()).is_err());
+    assert_eq!(core.status().profile_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(recorder.take(), [Change::Profiles, Change::Status]);
+    assert_eq!(
+        mock.requests(),
+        [
+            "PUT /configs?force=true",
+            "PUT /configs?force=true",
+            "GET /group",
+            "PUT /proxies/GLOBAL",
+            "GET /group"
+        ]
+    );
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn developer_tools_prune_and_clear_data() {
     let dir = temp_dir();
@@ -1700,6 +2414,720 @@ fn failed_capture_logs_reload_restores_previous_settings() {
         "retrying the same value must still try the reload"
     );
     assert_eq!(core.app_settings(), before);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+fn install_controlled_session(
+    core: &Arc<Core>,
+    mock: &MockController,
+    confirmed: Arc<AtomicBool>,
+) -> Arc<Session> {
+    let mut runtime = Runtime::new(
+        core.platform,
+        &core.paths.run,
+        core.paths.home.clone(),
+        core.store.read(|s| s.route_mode),
+        None,
+        unused_port(),
+    )
+    .unwrap();
+    runtime.controller =
+        engine::Controller::new(engine::Endpoint::Unix(mock.socket.clone()), String::new());
+    let session = Arc::new(Session::new(
+        runtime,
+        engine::Runner::Controlled(confirmed),
+        1,
+    ));
+    engine::save_record(&core.paths.run, &session);
+    core.engine.install(session.clone());
+    core.engine.set_state(EngineState::Running);
+    session
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_engine_options_roll_back_and_retry_reaches_the_engine() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let mut app = core.app_settings();
+    app.capture_logs = true;
+    core.set_app_settings(app).unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        let attempts = attempts.clone();
+        move |method, path, body| {
+            if method == "PUT" && path.starts_with("/configs") {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (400, json!({"message": "boom"}).to_string());
+                }
+                return (204, String::new());
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+
+    let before = core.engine_options();
+    let before_level = core.engine.monitor.log_level();
+    assert_eq!(before_level, LogLevel::Info);
+    let mut changed = before.clone();
+    changed.test_url = "https://example.com/check".into();
+    changed.log_level = LogLevel::Debug;
+
+    assert!(core.set_engine_options(changed.clone()).is_err());
+    assert_eq!(core.engine_options(), before);
+    assert_eq!(core.engine.monitor.log_level(), before_level);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.options, before);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(mock.requests(), ["PUT /configs?force=true"]);
+
+    mock.clear();
+    core.set_engine_options(changed.clone()).unwrap();
+    assert_eq!(core.engine_options(), changed);
+    assert_eq!(core.engine.monitor.log_level(), LogLevel::Debug);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.options, changed);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(
+        mock.requests(),
+        [
+            "PUT /configs?force=true",
+            "GET /group",
+            "PUT /proxies/GLOBAL",
+            "GET /group"
+        ]
+    );
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_mode_patch_rolls_back_and_retry_succeeds() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        let attempts = attempts.clone();
+        move |method, path, body| {
+            if method == "PATCH" && path == "/configs" {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (400, json!({"message": "boom"}).to_string());
+                }
+                return (204, String::new());
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+
+    assert_eq!(core.status().mode, Mode::Rule);
+    assert!(core.set_mode(Mode::Global).is_err());
+    assert_eq!(core.status().mode, Mode::Rule);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.mode, Mode::Rule);
+    assert_eq!(mock.requests(), ["PATCH /configs"]);
+    assert!(recorder.take().is_empty());
+
+    mock.clear();
+    core.set_mode(Mode::Global).unwrap();
+    assert_eq!(core.status().mode, Mode::Global);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.mode, Mode::Global);
+    assert_eq!(mock.requests(), ["PATCH /configs", "GET /group"]);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert_eq!(core.status().current_node.as_deref(), Some("a"));
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_route_mode_restart_rolls_back_and_retry_succeeds() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let mock = MockController::start(&dir, |_, _, _| (204, String::new()));
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let session = install_controlled_session(&core, &mock, confirmed.clone());
+    assert_eq!(session.runtime.tun_fd, None);
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    recorder.take();
+
+    assert_eq!(core.status().route_mode, RouteMode::SystemProxy);
+    assert!(core.set_route_mode(RouteMode::Tun).is_err());
+    assert_eq!(core.status().route_mode, RouteMode::SystemProxy);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.route_mode, RouteMode::SystemProxy);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert!(core.engine.session().is_some());
+
+    // The controlled runner cannot launch mihomo; drop the failed session so the retry takes the
+    // no-session path and proves the rolled-back route mode is applied again.
+    confirmed.store(true, Ordering::SeqCst);
+    core.engine.take();
+    core.set_route_mode(RouteMode::Tun).unwrap();
+    assert_eq!(core.status().route_mode, RouteMode::Tun);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.route_mode, RouteMode::Tun);
+    assert_eq!(recorder.take(), [Change::Status]);
+    assert!(mock.requests().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_engine_options_restart_rolls_back_and_keeps_the_failed_engine_state() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let mock = MockController::start(&dir, |_, _, _| (204, String::new()));
+    let confirmed = Arc::new(AtomicBool::new(false));
+    install_controlled_session(&core, &mock, confirmed);
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    recorder.take();
+
+    let before = core.engine_options();
+    let mut changed = before.clone();
+    changed.bypass_domains.push("localhost".into());
+    assert!(core.set_engine_options(changed.clone()).is_err());
+    assert_eq!(core.engine_options(), before);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.options, before);
+    assert!(matches!(core.engine.state(), EngineState::Failed(_)));
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert!(core.engine.session().is_some());
+
+    assert!(
+        core.set_engine_options(changed).is_err(),
+        "retrying the same options must still attempt the restart"
+    );
+    assert_eq!(core.engine_options(), before);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert!(core.engine.session().is_some());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_update_refreshes_current_node_and_generation_for_proxy_only() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        move |method, path, body| {
+            if method == "PUT" && path == "/providers/proxies/provider-a" {
+                *lock(&selected) = "b".to_owned();
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    core.import_links("vless://u@h:1#a\nvless://u@h:2#b".into())
+        .unwrap();
+    install_mock_session(&core, &mock);
+    core.reload().unwrap();
+    assert_eq!(core.status().current_node.as_deref(), Some("a"));
+    let generation = core.status().config_generation;
+    mock.clear();
+    recorder.take();
+
+    core.update_provider(ProviderKind::Proxy, "provider-a".into())
+        .unwrap();
+    assert_eq!(
+        mock.requests(),
+        ["PUT /providers/proxies/provider-a", "GET /group"]
+    );
+    assert_eq!(core.status().current_node.as_deref(), Some("b"));
+    assert_eq!(core.status().config_generation, generation + 1);
+    assert_eq!(
+        recorder.take(),
+        [Change::Providers, Change::Groups, Change::Status]
+    );
+
+    mock.clear();
+    core.update_provider(ProviderKind::Rule, "rules".into())
+        .unwrap();
+    assert_eq!(mock.requests(), ["PUT /providers/rules/rules"]);
+    assert_eq!(core.status().current_node.as_deref(), Some("b"));
+    assert_eq!(core.status().config_generation, generation + 1);
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn noop_lifecycle_operations_do_not_suspend_whitelist_requests() {
+    let dir = temp_dir();
+    let (core, mock, recorder) = selector_core(&dir);
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    recorder.take();
+    let transitions = core.whitelist.transition_count();
+    core.stop();
+    core.pause();
+    assert_eq!(core.whitelist.transition_count(), transitions);
+    assert!(recorder.take().is_empty());
+
+    let session = install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+    core.start(session.runtime.tun_fd).unwrap();
+    let options = core.engine_options();
+    core.set_engine_options(options).unwrap();
+    let current = core.status().profile_id.unwrap();
+    core.select_profile(current).unwrap();
+    assert!(core.select_profile("missing".into()).is_err());
+    assert_eq!(core.whitelist.transition_count(), transitions);
+    assert!(mock.requests().is_empty());
+    assert!(recorder.take().is_empty());
+    assert!(core.engine.session().is_some());
+
+    core.stop();
+    assert_eq!(core.whitelist.transition_count(), transitions + 1);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    core.stop();
+    assert_eq!(core.whitelist.transition_count(), transitions + 1);
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_android_port_change_does_not_suspend_whitelist_requests() {
+    let dir = temp_dir();
+    let mut android = options(&dir);
+    android.platform = Platform::Android;
+    let core = Core::new(android).unwrap();
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    let mock = MockController::start(&dir, |_, _, _| (204, String::new()));
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+    let transitions = core.whitelist.transition_count();
+    let before = core.engine_options();
+    let mut changed = before.clone();
+    changed.mixed_port = before.mixed_port.wrapping_add(1);
+    assert!(matches!(
+        core.set_engine_options(changed),
+        Err(CoreError::Invalid(_))
+    ));
+    assert_eq!(core.engine_options(), before);
+    assert_eq!(core.whitelist.transition_count(), transitions);
+    assert!(mock.requests().is_empty());
+    assert!(recorder.take().is_empty());
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn whitelist_check_time_updates_are_notified_but_identical_state_is_not() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    let entries = core
+        .add_whitelist_entries("pgnfw_abcdefghijkl".into(), "home".into(), None, 5)
+        .unwrap();
+    let id = entries[0].id.clone();
+    recorder.take();
+
+    let result = |at| WhitelistResult {
+        outcome: WhitelistOutcome::Applied,
+        ip: Some("1.2.3.4".into()),
+        message: None,
+        at,
+    };
+    core.whitelist.record_result(&id, result(100));
+    core.emit_whitelist_change();
+    assert_eq!(recorder.take(), [Change::Whitelist]);
+    core.emit_whitelist_change();
+    assert!(recorder.take().is_empty());
+
+    core.whitelist.record_result(&id, result(101));
+    core.emit_whitelist_change();
+    assert_eq!(recorder.take(), [Change::Whitelist]);
+    assert_eq!(core.whitelist().entries[0].result.as_ref().unwrap().at, 101);
+
+    let state = core.whitelist();
+    let json = serde_json::to_vec(&state).unwrap();
+    let started = std::time::Instant::now();
+    for at in 102..1102 {
+        core.whitelist.record_result(&id, result(at));
+        core.emit_whitelist_change();
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(recorder.take().len(), 1000);
+    println!(
+        "whitelist notification cost: {} bytes for {} entries, 1000 updates in {:?}",
+        json.len(),
+        state.entries.len(),
+        elapsed
+    );
+    assert!(json.len() < 512);
+    assert!(elapsed < Duration::from_secs(2));
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_rolls_back_settings_and_retry_succeeds() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let profile = core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let before = core.engine_options();
+    let mut restored = before.clone();
+    restored.test_url = "https://example.com/restored".into();
+    core.set_engine_options(restored.clone()).unwrap();
+    let backup = core.backup().unwrap();
+    core.set_engine_options(before.clone()).unwrap();
+
+    let changed_yaml = "proxies:\n  - {name: a, type: ss, server: 5.6.7.8, port: 2, cipher: aes-128-gcm, password: p}\n";
+    core.save_profile_content(profile.id.clone(), changed_yaml.into())
+        .unwrap();
+    let before_settings = core.store.get();
+    let before_content = core.profile_content(profile.id.clone()).unwrap();
+
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        let attempts = attempts.clone();
+        move |method, path, body| {
+            if method == "PUT" && path.starts_with("/configs") {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (400, json!({"message": "boom"}).to_string());
+                }
+                return (204, String::new());
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    mock.clear();
+    recorder.take();
+
+    assert!(core.restore(backup.clone(), RestoreScope::All).is_err());
+    assert_eq!(core.engine_options(), before);
+    assert_eq!(core.store.get(), before_settings);
+    assert_eq!(
+        core.profile_content(profile.id.clone()).unwrap(),
+        before_content
+    );
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved, before_settings);
+    assert!(core.engine.session().is_some());
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|request| request.ends_with("/configs?force=true"))
+            .count(),
+        1
+    );
+    let changes = recorder.take();
+    assert!(changes.contains(&Change::Profiles));
+    assert!(changes.contains(&Change::Status));
+    assert!(changes.contains(&Change::Groups));
+
+    mock.clear();
+    core.restore(backup, RestoreScope::All).unwrap();
+    assert_eq!(core.engine_options(), restored);
+    assert_eq!(core.profile_content(profile.id.clone()).unwrap(), yaml);
+    let saved: Settings =
+        serde_json::from_slice(&fs::read(dir.join("core/settings.json")).unwrap()).unwrap();
+    assert_eq!(saved.options, restored);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn status_generations_track_session_config_and_network_changes() {
+    let dir = temp_dir();
+    let (core, mock, _recorder) = selector_core(&dir);
+    let initial = core.status();
+    assert_eq!(
+        (
+            initial.session_generation,
+            initial.config_generation,
+            initial.network_generation
+        ),
+        (0, 0, 0)
+    );
+    let json = serde_json::to_value(&initial).unwrap();
+    for field in ["sessionGeneration", "configGeneration", "networkGeneration"] {
+        assert!(json.get(field).is_some(), "missing {field}");
+    }
+
+    core.network_changed();
+    assert_eq!(core.status().network_generation, 1);
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    assert_eq!(core.status().config_generation, 0);
+
+    let session = install_mock_session(&core, &mock);
+    assert_eq!(core.status().session_generation, session.generation);
+    assert_eq!(core.status().session_generation, 1);
+    assert_eq!(core.status().config_generation, 0);
+
+    core.reload().unwrap();
+    assert_eq!(core.status().config_generation, 1);
+    core.set_mode(Mode::Global).unwrap();
+    assert_eq!(core.status().config_generation, 2);
+    let mut options = core.engine_options();
+    options.test_url = "https://example.com/generation".into();
+    core.set_engine_options(options).unwrap();
+    assert_eq!(core.status().config_generation, 3);
+    core.network_changed();
+    assert_eq!(core.status().network_generation, 2);
+    assert_eq!(core.status().config_generation, 3);
+
+    let status = core.status();
+    let json = serde_json::to_value(&status).unwrap();
+    assert_eq!(json["sessionGeneration"].as_u64(), Some(1));
+    assert_eq!(json["configGeneration"].as_u64(), Some(3));
+    assert_eq!(json["networkGeneration"].as_u64(), Some(2));
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn config_generation_ignores_subscription_list_changes() {
+    let dir = temp_dir();
+    let (core, mock, recorder) = selector_core(&dir);
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let first = core.import_file("first.yaml".into(), yaml.into()).unwrap();
+    let second = core.import_file("second.yaml".into(), yaml.into()).unwrap();
+    install_mock_session(&core, &mock);
+    let base = core.status().config_generation;
+    recorder.take();
+
+    core.reorder_profiles(vec![second.id.clone(), first.id.clone()])
+        .unwrap();
+    assert_eq!(core.status().config_generation, base);
+    assert_eq!(recorder.take(), [Change::Profiles]);
+
+    core.edit_profile(
+        second.id.clone(),
+        ProfileEdit {
+            name: "renamed".into(),
+            url: None,
+            auto_update: false,
+            update_hours: 24,
+        },
+    )
+    .unwrap();
+    assert_eq!(core.status().config_generation, base);
+    assert_eq!(recorder.take(), [Change::Profiles]);
+
+    let changed = "proxies:\n  - {name: a, type: ss, server: 5.6.7.8, port: 2, cipher: aes-128-gcm, password: p}\n";
+    core.save_profile_content(second.id.clone(), changed.into())
+        .unwrap();
+    assert_eq!(core.status().config_generation, base);
+    assert_eq!(recorder.take(), [Change::Profiles]);
+
+    core.select_profile(second.id.clone()).unwrap();
+    assert_eq!(core.status().config_generation, base + 1);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_keeps_content_edited_while_reload_is_pending() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let yaml = "proxies:\n  - {name: a, type: ss, server: 1.2.3.4, port: 1, cipher: aes-128-gcm, password: p}\n";
+    let profile = core.import_file("work.yaml".into(), yaml.into()).unwrap();
+    let backup = core.backup().unwrap();
+    let changed_yaml = "proxies:\n  - {name: a, type: ss, server: 5.6.7.8, port: 2, cipher: aes-128-gcm, password: p}\n";
+    core.save_profile_content(profile.id.clone(), changed_yaml.into())
+        .unwrap();
+    let before_settings = core.store.get();
+
+    let selected = Arc::new(Mutex::new("a".to_owned()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mock = MockController::start(&dir, {
+        let selected = selected.clone();
+        let attempts = attempts.clone();
+        move |method, path, body| {
+            if method == "PUT" && path.starts_with("/configs") {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    return (400, json!({"message": "boom"}).to_string());
+                }
+                return (204, String::new());
+            }
+            selector_mock(&selected, method, path, body)
+        }
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    recorder.take();
+    mock.clear();
+    let generation = core.status().config_generation;
+
+    let restore_core = core.clone();
+    let restore_data = backup.clone();
+    let restoring = thread::spawn(move || restore_core.restore(restore_data, RestoreScope::All));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("restore did not reach its reload");
+
+    let concurrent_yaml = "proxies:\n  - {name: a, type: ss, server: 9.9.9.9, port: 3, cipher: aes-128-gcm, password: p}\n";
+    let edit_core = core.clone();
+    let edit_id = profile.id.clone();
+    let edit_text = concurrent_yaml.to_owned();
+    let editing = thread::spawn(move || edit_core.save_profile_content(edit_id, edit_text));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while core.profile_content(profile.id.clone()).unwrap() != concurrent_yaml {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "concurrent edit did not write while restore reload was pending"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    release_tx.send(()).unwrap();
+    assert!(restoring.join().unwrap().is_err());
+    assert!(editing.join().unwrap().is_ok());
+
+    assert_eq!(
+        core.profile_content(profile.id.clone()).unwrap(),
+        concurrent_yaml
+    );
+    assert_eq!(core.store.get(), before_settings);
+    assert_eq!(core.status().config_generation, generation + 1);
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|request| request.ends_with("/configs?force=true"))
+            .count(),
+        2
+    );
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_restore_with_different_whitelist_leaves_old_results() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    let backup = core.backup().unwrap();
+    let entries = core
+        .add_whitelist_entries("pgnfw_abcdefghijkl".into(), "home".into(), None, 5)
+        .unwrap();
+    let id = entries[0].id.clone();
+    let recorded = WhitelistResult {
+        outcome: WhitelistOutcome::Applied,
+        ip: Some("1.2.3.4".into()),
+        message: None,
+        at: 100,
+    };
+    core.whitelist.record_result(&id, recorded.clone());
+    let before = core.whitelist();
+    assert_eq!(before.entries[0].result.as_ref(), Some(&recorded));
+    let before_settings = core.store.get();
+
+    let mock = MockController::start(&dir, |method, path, _| {
+        if method == "PUT" && path.starts_with("/configs") {
+            return (400, json!({"message": "boom"}).to_string());
+        }
+        (204, String::new())
+    });
+    let recorder = Arc::new(Recorder::default());
+    core.set_listener(recorder.clone());
+    install_mock_session(&core, &mock);
+    recorder.take();
+
+    assert!(core.restore(backup, RestoreScope::All).is_err());
+    assert_eq!(core.whitelist(), before);
+    assert_eq!(core.whitelist().entries[0].result.as_ref(), Some(&recorded));
+    assert_eq!(core.store.get(), before_settings);
+
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_logs_change_reload_emits_status_and_groups() {
+    let dir = temp_dir();
+    let (core, mock, recorder) = selector_core(&dir);
+    core.import_links("vless://u@h:1#a".into()).unwrap();
+    install_mock_session(&core, &mock);
+    recorder.take();
+    mock.clear();
+    let generation = core.status().config_generation;
+    assert!(!core.app_settings().capture_logs);
+    let mut app = core.app_settings();
+    app.capture_logs = true;
+    core.set_app_settings(app).unwrap();
+
+    assert_eq!(core.status().config_generation, generation + 1);
+    assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
+    assert!(core.app_settings().capture_logs);
 
     core.shutdown();
     fs::remove_dir_all(dir).unwrap();

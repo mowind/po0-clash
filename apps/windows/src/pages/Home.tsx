@@ -31,7 +31,7 @@ import { BaseDialog, BaseEmpty, BasePage, DialogPresence, EnhancedCard, Switch }
 import { invoke } from '../ipc';
 import { HOME_CARDS, saveHomeCards, shownHomeCards } from '../lib/home-cards.js';
 import { formatAgo, formatBytes, formatDate, formatDelay, formatElapsed, formatRate, formatUsage, t } from '../lib/i18n.js';
-import { act, app, refreshExitIp, resolvedDelay, setMode, setRouteMode, testDelay, toggleEngine } from '../state/core';
+import { act, app, cancelDelay, refreshExitIp, resolvedDelay, setMode, setRouteMode, testDelay, toggleEngine } from '../state/core';
 import { engine, loadOptions, settings, updateSettings } from '../state/settings';
 
 const delayColor = (delay: number | null) =>
@@ -41,9 +41,20 @@ function useNow(active: boolean) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!active) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const sync = () => {
+      clearInterval(timer);
+      timer = undefined;
+      if (document.hidden) return;
+      setNow(Date.now());
+      timer = setInterval(() => setNow(Date.now()), 1000);
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+    };
   }, [active]);
   return now;
 }
@@ -117,7 +128,7 @@ function CurrentProxyCard() {
   const group = selectable.find((g) => g.name === chosenGroup) ?? selectable.find((g) => g.now === status?.currentNode) ?? selectable[0];
   const node = group?.nodes.find((n: any) => n.name === group.now);
   const delay = node ? resolvedDelay(node, groups) : null;
-  const testing = group && !!busy[`delay:${group.name}`];
+  const testing = !!group && !!busy[`delay:${group.name}`];
   const fieldSx = { '& .MuiInputBase-root': { borderRadius: 1.5 } };
   return (
     <EnhancedCard
@@ -125,8 +136,8 @@ function CurrentProxyCard() {
       action={
         <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
           {group && (
-            <Tooltip title={t('home.test')}>
-              <IconButton size="small" color="inherit" disabled={testing} onClick={() => testDelay(group.name)}>
+            <Tooltip title={testing ? t('common.cancel') : t('home.test')}>
+              <IconButton size="small" color="inherit" onClick={() => (testing ? void cancelDelay() : void testDelay(group.name))}>
                 {testing ? <CircularProgress size={16} /> : <SpeedOutlined fontSize="small" />}
               </IconButton>
             </Tooltip>

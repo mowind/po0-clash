@@ -51,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,7 +78,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import io.github.yuuukicreation.po0clash.R
 import io.github.yuuukicreation.po0clash.core.DashboardCard
 import io.github.yuuukicreation.po0clash.core.EngineState
@@ -200,10 +204,14 @@ private fun FailureCard(message: String) {
 
 @Composable
 internal fun elapsed(since: Long): String {
-    val now by produceState(SystemClock.elapsedRealtime(), since) {
-        while (true) {
-            value = SystemClock.elapsedRealtime()
-            delay(1000 - (value - since) % 1000)
+    val owner = LocalLifecycleOwner.current
+    var now by remember(since) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(since, owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                now = SystemClock.elapsedRealtime()
+                delay(1000 - (now - since) % 1000)
+            }
         }
     }
     val seconds = ((now - since) / 1000).coerceAtLeast(0)

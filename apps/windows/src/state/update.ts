@@ -32,14 +32,38 @@ export const checkUpdate = (userInitiated: boolean) => checker.check(userInitiat
 
 export function startUpdateCheck() {
   let route = '';
+  let pending = false;
+  let pendingNetwork = false;
+  const runAuto = (networkChanged = false) => {
+    if (document.hidden) {
+      pending = true;
+      pendingNetwork = pendingNetwork || networkChanged;
+      return;
+    }
+    const network = networkChanged || pendingNetwork;
+    pending = false;
+    pendingNetwork = false;
+    void checker.check(false, network);
+  };
   subscribe(app, () => {
     const next = [app.status?.engine.state, app.status?.routeMode, app.status?.currentNode, app.status?.profileId].join('|');
     if (next === route) return;
     route = next;
-    if (app.status?.engine.state === 'running') void checker.check(false, true);
+    if (app.status?.engine.state === 'running') runAuto(true);
   });
-  subscribe(settings, () => { void checker.check(); });
-  window.addEventListener('online', () => { void checker.check(false, true); });
-  setInterval(() => { void checker.check(); }, 5 * 60 * 1000);
-  void checker.check();
+  subscribe(settings, () => runAuto());
+  window.addEventListener('online', () => runAuto(true));
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const arm = () => {
+    clearInterval(timer);
+    timer = undefined;
+    if (document.hidden) return;
+    timer = setInterval(() => runAuto(), 5 * 60 * 1000);
+  };
+  document.addEventListener('visibilitychange', () => {
+    arm();
+    if (!document.hidden && pending) runAuto();
+  });
+  arm();
+  runAuto();
 }

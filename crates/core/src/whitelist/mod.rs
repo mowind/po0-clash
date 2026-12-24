@@ -5,8 +5,10 @@ mod transport;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -349,6 +351,112 @@ pub fn next_delay(failures: u32, interval: Duration) -> Duration {
 type RouteFn = Box<dyn Fn() -> RequestRoute + Send + Sync>;
 type NotifyFn = Box<dyn Fn() + Send + Sync>;
 
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+    #[cfg(test)]
+    transitions: AtomicUsize,
+}
+
+#[derive(Default)]
+struct GateState {
+    epoch: u64,
+    active: usize,
+    transitioning: bool,
+}
+
+pub(crate) struct InFlight<'a> {
+    gate: &'a Gate,
+    epoch: u64,
+}
+
+impl InFlight<'_> {
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn cancelled(&self) -> bool {
+        lock(&self.gate.state).epoch != self.epoch
+    }
+
+    fn wait(&self, duration: Duration) -> bool {
+        let deadline = Instant::now() + duration;
+        let mut state = lock(&self.gate.state);
+        loop {
+            if state.epoch != self.epoch {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            state = self
+                .gate
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.active -= 1;
+        if state.active == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+impl Gate {
+    fn enter(&self) -> InFlight<'_> {
+        let mut state = lock(&self.state);
+        while state.transitioning {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.active += 1;
+        InFlight {
+            gate: self,
+            epoch: state.epoch,
+        }
+    }
+
+    fn begin(&self) -> u64 {
+        let mut state = lock(&self.state);
+        while state.transitioning {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.transitioning = true;
+        state.epoch += 1;
+        #[cfg(test)]
+        self.transitions.fetch_add(1, Ordering::SeqCst);
+        let epoch = state.epoch;
+        self.changed.notify_all();
+        epoch
+    }
+}
+
+pub(crate) struct TransitionGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.shared.gate.state);
+        state.transitioning = false;
+        self.shared.gate.changed.notify_all();
+    }
+}
+
 struct Shared {
     settings: Mutex<WhitelistSettings>,
     results: Mutex<HashMap<String, WhitelistResult>>,
@@ -362,15 +470,30 @@ struct Shared {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_failure_trigger: Mutex<Option<Instant>>,
     transport: Transport,
-    requests: RwLock<()>,
+    gate: Gate,
     route: RouteFn,
     notify: NotifyFn,
 }
 
 impl Shared {
-    fn with_route<T>(&self, request: impl FnOnce(RequestRoute) -> T) -> T {
-        let _requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
-        request((self.route)())
+    fn with_route<T>(&self, request: impl FnOnce(RequestRoute, &InFlight<'_>) -> T) -> T {
+        let in_flight = self.gate.enter();
+        request((self.route)(), &in_flight)
+    }
+
+    fn begin_transition(&self) -> TransitionGuard<'_> {
+        let epoch = self.gate.begin();
+        self.transport.cancel(epoch);
+        let mut state = lock(&self.gate.state);
+        while state.active > 0 {
+            state = self
+                .gate
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(state);
+        TransitionGuard { shared: self }
     }
 
     fn can_piggyback_poll(&self, now: Instant) -> bool {
@@ -445,7 +568,7 @@ impl Whitelist {
             traffic_until: Mutex::new(None),
             last_failure_trigger: Mutex::new(None),
             transport: Transport::default(),
-            requests: RwLock::new(()),
+            gate: Gate::default(),
             route,
             notify,
         });
@@ -582,13 +705,21 @@ impl Whitelist {
     pub fn stop(&self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.kick(false);
+        let _transition = self.shared.begin_transition();
     }
 
-    pub fn suspend_requests(&self) -> RwLockWriteGuard<'_, ()> {
-        self.shared
-            .requests
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub fn suspend_requests(&self) -> TransitionGuard<'_> {
+        self.shared.begin_transition()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transition_count(&self) -> usize {
+        self.shared.gate.transitions.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_result(&self, id: &str, result: WhitelistResult) {
+        lock(&self.shared.results).insert(id.to_owned(), result);
     }
 
     fn notify_traffic(&self) {
@@ -662,28 +793,56 @@ fn entries_of(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, 
     runnable_entries(shared, kind, false)
 }
 
-fn poll_all(shared: &Shared, entries: &[(EntryRecord, Secret)]) -> Vec<client::Polled> {
-    shared.with_route(|route| {
+fn entries_still_configured(
+    shared: &Shared,
+    kind: WhitelistKind,
+    entries: &[(EntryRecord, Secret)],
+) -> bool {
+    let Some(current) = configured_entries(shared, kind) else {
+        return false;
+    };
+    entries.iter().all(|(entry, secret)| {
+        current
+            .iter()
+            .any(|(candidate, candidate_secret)| candidate == entry && candidate_secret == secret)
+    })
+}
+
+fn poll_all(
+    shared: &Shared,
+    kind: WhitelistKind,
+    entries: &[(EntryRecord, Secret)],
+) -> Vec<Option<client::Polled>> {
+    shared.with_route(|route, request| {
         if shared.stopped.load(Ordering::SeqCst) {
             return Vec::new();
+        }
+        if !entries_still_configured(shared, kind, entries) {
+            return entries.iter().map(|_| None).collect();
         }
         let client = Client {
             transport: &shared.transport,
             route,
+            request,
         };
-        if entries.len() == 1 {
-            return vec![client.poll(&entries[0].1)];
+        let polled = if entries.len() == 1 {
+            vec![client.poll(&entries[0].1)]
+        } else {
+            thread::scope(|scope| {
+                let handles: Vec<_> = entries
+                    .iter()
+                    .map(|(_, secret)| scope.spawn(|| client.poll(secret)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("whitelist request thread"))
+                    .collect()
+            })
+        };
+        if request.cancelled() {
+            return polled.iter().map(|_| None).collect();
         }
-        thread::scope(|scope| {
-            let handles: Vec<_> = entries
-                .iter()
-                .map(|(_, secret)| scope.spawn(|| client.poll(secret)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("whitelist request thread"))
-                .collect()
-        })
+        polled
     })
 }
 
@@ -691,14 +850,19 @@ fn store_round(
     shared: &Shared,
     lane: &Lane,
     entries: &[(EntryRecord, Secret)],
-    polled: &[client::Polled],
+    polled: &[Option<client::Polled>],
     signatures: &mut HashMap<String, String>,
 ) {
     let current = configured_entries(shared, lane.kind).unwrap_or_default();
+    let mut recorded = false;
     {
         let mut results = lock(&shared.results);
         let mut changed = false;
         for ((entry, secret), polled) in entries.iter().zip(polled) {
+            let Some(polled) = polled else {
+                continue;
+            };
+            recorded = true;
             if current.iter().any(|(still, _)| still.id == entry.id) {
                 let previous = results.insert(entry.id.clone(), polled.result.clone());
                 changed |= previous.is_none_or(|previous| !same_outcome(&previous, &polled.result));
@@ -709,7 +873,9 @@ fn store_round(
             save_results(&shared.results_path, &results);
         }
     }
-    (shared.notify)();
+    if recorded {
+        (shared.notify)();
+    }
 }
 
 fn run(shared: &Shared, lane: &Lane) {
@@ -770,12 +936,19 @@ fn run(shared: &Shared, lane: &Lane) {
                 };
             }
         };
-        let polled = poll_all(shared, &entries);
+        let polled = poll_all(shared, lane.kind, &entries);
+        let cancelled = polled.iter().any(Option::is_none);
         let failed = polled
             .iter()
+            .flatten()
             .any(|polled| polled.result.outcome == WhitelistOutcome::Error);
-        failures = if failed { failures + 1 } else { 0 };
-        due = Instant::now() + next_delay(failures, lane.interval);
+        if cancelled {
+            forced = true;
+            due = Instant::now();
+        } else {
+            failures = if failed { failures + 1 } else { 0 };
+            due = Instant::now() + next_delay(failures, lane.interval);
+        }
         store_round(shared, lane, &entries, &polled, &mut signatures);
     }
 }
@@ -903,9 +1076,14 @@ fn run_po0(shared: &Shared, lane: &Lane) {
         if ready.is_empty() {
             continue;
         }
-        let polled = poll_all(shared, &ready);
+        let polled = poll_all(shared, lane.kind, &ready);
         let now = Instant::now();
         for ((entry, secret), polled) in ready.iter().zip(&polled) {
+            let Some(polled) = polled else {
+                forced.insert(entry.id.clone());
+                due.insert(entry.id.clone(), now);
+                continue;
+            };
             let count = failures.get(&entry.id).copied().unwrap_or(0);
             let next_failures = if polled.result.outcome == WhitelistOutcome::Error {
                 count + 1
@@ -974,6 +1152,164 @@ fn log_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    struct HangingProxy {
+        port: u16,
+        heads: mpsc::Receiver<String>,
+        closed: mpsc::Receiver<()>,
+        stop: Arc<AtomicBool>,
+        accept: Option<thread::JoinHandle<()>>,
+        handlers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    }
+
+    impl Drop for HangingProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+            let handlers: Vec<_> = self.handlers.lock().unwrap().drain(..).collect();
+            for handler in handlers {
+                let _ = handler.join();
+            }
+        }
+    }
+
+    fn hanging_proxy() -> HangingProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (heads, head_rx) = mpsc::channel();
+        let (closed, closed_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handlers = Arc::new(Mutex::new(Vec::new()));
+        let accept_stop = stop.clone();
+        let accept_handlers = handlers.clone();
+        let accept = thread::spawn(move || {
+            while !accept_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let (heads, closed) = (heads.clone(), closed.clone());
+                        let handler_stop = accept_stop.clone();
+                        accept_handlers.lock().unwrap().push(thread::spawn(move || {
+                            stream
+                                .set_read_timeout(Some(Duration::from_millis(50)))
+                                .ok();
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut head = String::new();
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) => return,
+                                    Ok(_) => {}
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::WouldBlock
+                                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        if handler_stop.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                                head.push_str(&line);
+                                if line == "\r\n" {
+                                    break;
+                                }
+                            }
+                            heads.send(head).ok();
+                            let mut stream = stream;
+                            let mut byte = [0u8; 1];
+                            loop {
+                                match stream.read(&mut byte) {
+                                    Ok(0) => break,
+                                    Ok(_) => continue,
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::WouldBlock
+                                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        if handler_stop.load(Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            closed.send(()).ok();
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        HangingProxy {
+            port,
+            heads: head_rx,
+            closed: closed_rx,
+            stop,
+            accept: Some(accept),
+            handlers,
+        }
+    }
+
+    fn unused_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn poll_after_settings_change(
+        old: WhitelistSettings,
+        new: WhitelistSettings,
+        port: u16,
+    ) -> Vec<Option<client::Polled>> {
+        let shared = Arc::new(Shared {
+            settings: Mutex::new(old),
+            results: Mutex::default(),
+            results_path: PathBuf::new(),
+            smart_power: false,
+            active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
+            transport: Transport::default(),
+            gate: Gate::default(),
+            route: Box::new(move || RequestRoute::Listener {
+                proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                allow_po0_fallback: false,
+            }),
+            notify: Box::new(|| {}),
+        });
+        let entries = configured_entries(&shared, WhitelistKind::Po0).unwrap();
+        let guard = shared.begin_transition();
+        let waiting = shared.clone();
+        let (started, started_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started.send(()).unwrap();
+            poll_all(&waiting, WhitelistKind::Po0, &entries)
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        *lock(&shared.settings) = new;
+        drop(guard);
+        let polled = worker.join().unwrap();
+        assert_eq!(polled.len(), 1);
+        assert!(polled.iter().all(Option::is_none));
+        polled
+    }
 
     #[test]
     fn recognizes_tokens_and_links() {
@@ -1125,7 +1461,7 @@ mod tests {
             traffic_until: Mutex::new(None),
             last_failure_trigger: Mutex::new(None),
             transport: Transport::default(),
-            requests: RwLock::new(()),
+            gate: Gate::default(),
             route: Box::new(|| RequestRoute::Direct),
             notify: Box::new(|| {}),
         };
@@ -1135,7 +1471,7 @@ mod tests {
         let (shared, current) = (&shared, &current);
         thread::scope(|scope| {
             scope.spawn(move || {
-                shared.with_route(|route| {
+                shared.with_route(|route, _| {
                     captured.send(route).unwrap();
                     finished.recv().unwrap();
                     assert_eq!(*lock(current), "DIRECT");
@@ -1143,7 +1479,7 @@ mod tests {
             });
             assert!(matches!(capture.recv().unwrap(), RequestRoute::Direct));
             scope.spawn(|| {
-                let _requests = shared.requests.write().unwrap();
+                let _requests = shared.begin_transition();
                 *lock(current) = "po0-direct".into();
                 transition.send(()).unwrap();
             });
@@ -1174,7 +1510,7 @@ mod tests {
             scope.spawn(|| {
                 whitelist
                     .shared
-                    .with_route(|route| sent.send(route).unwrap())
+                    .with_route(|route, _| sent.send(route).unwrap())
             });
             assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
             *lock(&route) = RequestRoute::Listener {
@@ -1194,6 +1530,76 @@ mod tests {
     }
 
     #[test]
+    fn gate_rechecks_after_an_entry_is_deleted() {
+        let proxy = hanging_proxy();
+        let old = WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord::new(
+                "a",
+                "",
+                "pgnfw_gate_deleted",
+                WhitelistKind::Po0,
+            )],
+        };
+        let new = WhitelistSettings {
+            enabled: true,
+            entries: Vec::new(),
+        };
+        poll_after_settings_change(old, new, proxy.port);
+        assert!(
+            proxy.heads.try_recv().is_err(),
+            "stale credential reached the proxy"
+        );
+    }
+
+    #[test]
+    fn gate_rechecks_after_the_whitelist_is_disabled() {
+        let proxy = hanging_proxy();
+        let entry = EntryRecord::new("a", "", "pgnfw_gate_disabled", WhitelistKind::Po0);
+        let old = WhitelistSettings {
+            enabled: true,
+            entries: vec![entry.clone()],
+        };
+        let new = WhitelistSettings {
+            enabled: false,
+            entries: vec![entry],
+        };
+        poll_after_settings_change(old, new, proxy.port);
+        assert!(
+            proxy.heads.try_recv().is_err(),
+            "stale credential reached the proxy"
+        );
+    }
+
+    #[test]
+    fn gate_rechecks_after_restoring_a_different_backup() {
+        let proxy = hanging_proxy();
+        let old = WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord::new(
+                "a",
+                "",
+                "pgnfw_backup_old",
+                WhitelistKind::Po0,
+            )],
+        };
+        let new = WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord::new(
+                "a",
+                "",
+                "pgnfw_backup_new",
+                WhitelistKind::Po0,
+            )],
+        };
+        poll_after_settings_change(old, new, proxy.port);
+        assert!(
+            proxy.heads.try_recv().is_err(),
+            "stale credential reached the proxy"
+        );
+    }
+
+    #[test]
     fn smart_power_gates_piggyback_and_suspends_cleanly() {
         let shared = Shared {
             settings: Mutex::default(),
@@ -1207,7 +1613,7 @@ mod tests {
             traffic_until: Mutex::new(None),
             last_failure_trigger: Mutex::new(None),
             transport: Transport::default(),
-            requests: RwLock::new(()),
+            gate: Gate::default(),
             route: Box::new(|| RequestRoute::Direct),
             notify: Box::new(|| {}),
         };
@@ -1337,5 +1743,388 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("po0 poll on proxy failure while screen off");
         whitelist.stop();
+    }
+
+    #[test]
+    fn transition_wait_for_a_hanging_request_is_short() {
+        let runs: usize = std::env::var("PO0_WL_MEASURE_RUNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(8);
+        let mut samples = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let dir = std::env::temp_dir().join(format!("po0-wl-measure-{}", util::random_id()));
+            let proxy = hanging_proxy();
+            let live = Arc::new(AtomicBool::new(true));
+            let source = live.clone();
+            let port = proxy.port;
+            let whitelist = Whitelist::start(
+                WhitelistSettings {
+                    enabled: true,
+                    entries: vec![EntryRecord::new(
+                        "a",
+                        "",
+                        "pgnfw_measure01",
+                        WhitelistKind::Po0,
+                    )],
+                },
+                dir.join("results.json"),
+                Box::new(move || {
+                    let port = if source.load(Ordering::SeqCst) {
+                        port
+                    } else {
+                        unused_port()
+                    };
+                    RequestRoute::Listener {
+                        proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                        allow_po0_fallback: false,
+                    }
+                }),
+                Box::new(|| {}),
+            );
+            proxy
+                .heads
+                .recv_timeout(Duration::from_secs(5))
+                .expect("request reached the proxy");
+            let started = Instant::now();
+            let guard = whitelist.suspend_requests();
+            samples.push(started.elapsed());
+            live.store(false, Ordering::SeqCst);
+            whitelist.set_active(false);
+            drop(guard);
+            whitelist.stop();
+        }
+        samples.sort();
+        let p50 = samples[(samples.len() - 1) / 2];
+        let p95 = samples[(samples.len() * 95).div_ceil(100).min(samples.len()) - 1];
+        eprintln!(
+            "whitelist transition wait (n={}): p50={p50:?} p95={p95:?} max={:?}",
+            samples.len(),
+            samples[samples.len() - 1]
+        );
+        assert!(p95 < Duration::from_millis(100), "p95={p95:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "reads process-wide thread count; run alone with --test-threads=1"]
+    fn dropping_hanging_proxy_leaves_no_threads() {
+        fn threads() -> usize {
+            fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Threads:")
+                        .and_then(|value| value.trim().parse().ok())
+                })
+                .unwrap()
+        }
+        let before = threads();
+        for _ in 0..8 {
+            drop(hanging_proxy());
+        }
+        let after = threads();
+        eprintln!("hanging proxy threads: before={before} after={after}");
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn transition_cancels_hanging_requests_and_keeps_old_route_quiet() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-cancel-{}", util::random_id()));
+        let old = hanging_proxy();
+        let new = hanging_proxy();
+        let live = Arc::new(AtomicBool::new(true));
+        let source = live.clone();
+        let (old_port, new_port) = (old.port, new.port);
+        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = notified.clone();
+        let whitelist = Whitelist::start(
+            WhitelistSettings {
+                enabled: true,
+                entries: vec![
+                    EntryRecord::new("a", "", "pgnfw_cancel01", WhitelistKind::Po0),
+                    EntryRecord::new("b", "", "pgnfw_cancel02", WhitelistKind::Po0),
+                ],
+            },
+            dir.join("results.json"),
+            Box::new(move || {
+                let port = if source.load(Ordering::SeqCst) {
+                    old_port
+                } else {
+                    new_port
+                };
+                RequestRoute::Listener {
+                    proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                    allow_po0_fallback: false,
+                }
+            }),
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        old.heads
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first request reached the old route");
+        old.heads
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second request reached the old route");
+        let started = Instant::now();
+        let guard = whitelist.suspend_requests();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "transition took {elapsed:?}"
+        );
+        live.store(false, Ordering::SeqCst);
+        old.closed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first request closed before the route switch");
+        old.closed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second request closed before the route switch");
+        assert!(
+            new.heads.try_recv().is_err(),
+            "new route polled during the transition"
+        );
+        drop(guard);
+        new.heads
+            .recv_timeout(Duration::from_secs(2))
+            .expect("retry on the new route");
+        new.heads
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second retry on the new route");
+        assert!(old.heads.try_recv().is_err(), "old route was polled again");
+        let stopped = Instant::now();
+        whitelist.stop();
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            stopped.elapsed()
+        );
+        assert!(
+            old.heads.try_recv().is_err(),
+            "old route was polled after stop"
+        );
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        assert!(
+            whitelist
+                .state()
+                .entries
+                .iter()
+                .all(|entry| entry.result.is_none())
+        );
+    }
+
+    #[test]
+    fn cancelled_hanging_poll_keeps_the_seeded_result() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-keep-{}", util::random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("results.json");
+        let seeded = WhitelistResult {
+            outcome: WhitelistOutcome::Applied,
+            ip: Some("1.2.3.0/24".into()),
+            message: None,
+            at: 1_700_000_000,
+        };
+        let mut results = HashMap::new();
+        results.insert("a".to_string(), seeded.clone());
+        save_results(&path, &results);
+        let before = fs::read(&path).unwrap();
+        let proxy = hanging_proxy();
+        let port = proxy.port;
+        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = notified.clone();
+        let whitelist = Whitelist::start(
+            WhitelistSettings {
+                enabled: true,
+                entries: vec![EntryRecord::new(
+                    "a",
+                    "",
+                    "pgnfw_keep0001",
+                    WhitelistKind::Po0,
+                )],
+            },
+            path.clone(),
+            Box::new(move || RequestRoute::Listener {
+                proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                allow_po0_fallback: false,
+            }),
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        proxy
+            .heads
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request reached the proxy");
+        let guard = whitelist.suspend_requests();
+        assert_eq!(whitelist.state().entries[0].result, Some(seeded.clone()));
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(guard);
+        whitelist.stop();
+        assert_eq!(whitelist.state().entries[0].result, Some(seeded));
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn stop_cancels_a_hanging_request_and_leaves_no_retry() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-stop-{}", util::random_id()));
+        let proxy = hanging_proxy();
+        let port = proxy.port;
+        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = notified.clone();
+        let whitelist = Whitelist::start(
+            WhitelistSettings {
+                enabled: true,
+                entries: vec![EntryRecord::new(
+                    "a",
+                    "",
+                    "pgnfw_stop0001",
+                    WhitelistKind::Po0,
+                )],
+            },
+            dir.join("results.json"),
+            Box::new(move || RequestRoute::Listener {
+                proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                allow_po0_fallback: false,
+            }),
+            Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        proxy
+            .heads
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request reached the proxy");
+        let started = Instant::now();
+        whitelist.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            started.elapsed()
+        );
+        proxy
+            .closed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("request closed by stop");
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            proxy.heads.try_recv().is_err(),
+            "request retried after stop"
+        );
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        assert!(
+            whitelist
+                .state()
+                .entries
+                .iter()
+                .all(|entry| entry.result.is_none())
+        );
+    }
+
+    #[test]
+    fn cancelling_wakes_a_waiting_request_and_counts_it_out() {
+        let shared = Shared {
+            settings: Mutex::default(),
+            results: Mutex::default(),
+            results_path: PathBuf::new(),
+            smart_power: false,
+            active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
+            transport: Transport::default(),
+            gate: Gate::default(),
+            route: Box::new(|| RequestRoute::Direct),
+            notify: Box::new(|| {}),
+        };
+        thread::scope(|scope| {
+            let (entered, entered_rx) = mpsc::channel();
+            let (woke, woke_rx) = mpsc::channel();
+            let shared_ref = &shared;
+            scope.spawn(move || {
+                shared_ref.with_route(|_, request| {
+                    entered.send(request.epoch()).unwrap();
+                    let started = Instant::now();
+                    assert!(request.wait(Duration::from_secs(10)));
+                    assert!(started.elapsed() < Duration::from_secs(1));
+                    assert!(request.cancelled());
+                    woke.send(()).unwrap();
+                });
+            });
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+            let started = Instant::now();
+            let guard = shared.begin_transition();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            woke_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(guard);
+        });
+        shared.with_route(|_, request| {
+            assert_eq!(request.epoch(), 1);
+            assert!(!request.cancelled());
+            assert!(!request.wait(Duration::from_millis(20)));
+        });
+    }
+
+    #[test]
+    fn a_timestamp_only_round_notifies_without_rewriting_results() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-{}", util::random_id()));
+        let settings = WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord::new("a", "", "pgnfw_abc", WhitelistKind::Po0)],
+        };
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counted = notified.clone();
+        let shared = Shared {
+            settings: Mutex::new(settings.clone()),
+            results: Mutex::default(),
+            results_path: dir.join("whitelist.json"),
+            smart_power: false,
+            active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
+            transport: Transport::default(),
+            gate: Gate::default(),
+            route: Box::new(|| RequestRoute::Direct),
+            notify: Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let lane = Lane {
+            kind: WhitelistKind::Po0,
+            interval: PO0_INTERVAL,
+            wake: Mutex::default(),
+            signal: Condvar::new(),
+        };
+        let entry = settings.entries[0].clone();
+        let secret = Secret::new(&entry.value).unwrap();
+        let entries = vec![(entry, secret)];
+        let mut signatures = HashMap::new();
+        let polled = |at| {
+            vec![Some(client::Polled {
+                result: WhitelistResult {
+                    outcome: WhitelistOutcome::Applied,
+                    ip: Some("1.2.3.4".into()),
+                    message: None,
+                    at,
+                },
+                added: false,
+            })]
+        };
+        store_round(&shared, &lane, &entries, &polled(100), &mut signatures);
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        let saved = fs::read(shared.results_path.clone()).unwrap();
+        store_round(&shared, &lane, &entries, &polled(101), &mut signatures);
+        assert_eq!(notified.load(Ordering::SeqCst), 2);
+        assert_eq!(lock(&shared.results)["a"].at, 101);
+        assert_eq!(fs::read(shared.results_path.clone()).unwrap(), saved);
+        let _ = fs::remove_dir_all(dir);
     }
 }

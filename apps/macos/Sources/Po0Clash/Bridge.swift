@@ -27,7 +27,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         Task {
             do {
                 let result = try await self.run(command, args)
-                replyHandler(try Wire.text(result), nil)
+                let text = try await background { try Wire.text(result) }
+                replyHandler(text, nil)
             } catch {
                 replyHandler(nil, describe(error))
             }
@@ -39,7 +40,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         let core = try await model.coreClient()
         switch command {
         case "status":
-            return Wire.status(try await core.status())
+            return Wire.status(try await model.pageStatus())
         case "start":
             try await model.start()
         case "stop":
@@ -64,28 +65,32 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         case "memory":
             return try await core.memory()
         case "connections":
-            return Wire.connections(try await core.connections())
+            let all = try await core.connections()
+            return try await background { Wire.connections(all) }
         case "close_connection":
             try await core.closeConnection(try args.required("id", Wire.string))
         case "close_all_connections":
             try await core.closeAllConnections()
         case "requests":
-            return try await core.requests().map(Wire.connection)
+            let items = try await core.requests()
+            return try await background { items.map(Wire.connection) }
         case "clear_requests":
             try await core.clearRequests()
         case "logs":
-            return try await core.logs().map(Wire.logEntry)
+            let entries = try await core.logs()
+            return try await background { entries.map(Wire.logEntry) }
         case "clear_logs":
             try await core.clearLogs()
         case "exit_ip":
-            return Wire.exitIp(try await core.exitIp())
+            return Wire.exitIp(try await model.pageExitIp())
         case "intranet_ip":
             return Wire.optional(try await core.intranetIp().map(Wire.intranetIp))
         case "check_update":
             return Wire.optional(try await core.checkUpdate().map(Wire.release))
 
         case "profiles":
-            return try await core.profiles().map(Wire.profile)
+            let list = try await model.pageProfiles()
+            return try await background { list.map(Wire.profile) }
         case "add_subscription":
             let url = try args.required("url", Wire.string).trimmingCharacters(in: .whitespacesAndNewlines)
             return Wire.profile(try await core.addSubscription(url))
@@ -124,7 +129,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         case "profile_groups_and_rules":
             return Wire.profileParts(try await core.profileGroupsAndRules(try args.required("id", Wire.string)))
         case "share_nodes":
-            return try await core.shareNodes(try args.required("id", Wire.string)).map(Wire.shareNode)
+            let nodes = try await core.shareNodes(try args.required("id", Wire.string))
+            return try await background { nodes.map(Wire.shareNode) }
         case "rename_share_node":
             let name = try args.required("name", Wire.string)
             let newName = try args.required("newName", Wire.string)
@@ -133,39 +139,52 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
             let name = try args.required("name", Wire.string)
             try await core.removeShareNode(try args.required("id", Wire.string), name)
         case "scripts":
-            return try await core.scripts().map(Wire.script)
+            let list = try await core.scripts()
+            return try await background { list.map(Wire.script) }
         case "save_script":
             return Wire.script(try await core.saveScript(try args.required("script", Wire.readScript)))
         case "remove_script":
             try await core.removeScript(try args.required("id", Wire.string))
 
         case "groups":
-            return try await core.groups().map(Wire.group)
+            let list = try await model.pageGroups()
+            return try await background { list.map(Wire.group) }
         case "select_node":
             let group = try args.required("group", Wire.string)
             try await core.selectNode(group: group, node: try args.required("node", Wire.string))
         case "test_delay":
             return Wire.group(try await core.testDelay(try args.required("group", Wire.string)))
         case "test_node_delay":
-            return try await core.testNodeDelay(try args.required("node", Wire.string))
+            return try await model.testNodeDelay(try args.required("node", Wire.string))
+        case "start_delay_test":
+            return Wire.delayTestBatch(try await model.pageStartDelayTest(nodes: try args.required("nodes", Wire.strings)))
+        case "cancel_delay_test":
+            try await model.pageCancelDelayTest(id: try args.required("id", Wire.uint32))
+        case "delay_test_status":
+            let id = try args.required("id", Wire.uint32)
+            let cursor = try args.required("cursor", Wire.uint32)
+            return Wire.delayTestSnapshot(try await model.pageDelayTestStatus(id: id, cursor: cursor))
         case "providers":
-            return try await core.providers().map(Wire.provider)
+            let list = try await core.providers()
+            return try await background { list.map(Wire.provider) }
         case "update_provider":
             let kind: ProviderKind = try args.required("kind", Wire.string) == "rule" ? .rule : .proxy
             try await core.updateProvider(kind: kind, name: try args.required("name", Wire.string))
         case "rules":
-            return try await core.rules().map(Wire.rule)
+            let list = try await core.rules()
+            return try await background { list.map(Wire.rule) }
         case "match_rule":
             return Wire.ruleMatch(try await core.matchRule(try args.required("input", Wire.string)))
         case "geo_files":
-            return try await core.geoFiles().map(Wire.geoFile)
+            let list = try await core.geoFiles()
+            return try await background { list.map(Wire.geoFile) }
         case "update_geo":
             try await core.updateGeo()
         case "flush_dns_cache":
             try await core.flushDnsCache()
 
         case "whitelist":
-            return Wire.whitelist(try await core.whitelist())
+            return Wire.whitelist(try await model.pageWhitelist())
         case "set_whitelist_enabled":
             try await core.setWhitelistEnabled(try args.required("enabled", Wire.bool))
         case "add_whitelist_entries":
@@ -233,7 +252,8 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
             return url.path
 
         case "licenses":
-            return try await core.licenses().map(Wire.license)
+            let list = try await core.licenses()
+            return try await background { list.map(Wire.license) }
         case "crash_engine":
             try await core.crashEngine()
         case "add_test_logs":

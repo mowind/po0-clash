@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -58,6 +59,8 @@ import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class Engine(private val app: Application) {
     val core = Po0Core(
@@ -99,6 +102,9 @@ class Engine(private val app: Application) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val serial = Dispatchers.IO.limitedParallelism(1)
+    private val refreshPending = AtomicInteger(0)
+    private val refreshSignal = Channel<Unit>(Channel.CONFLATED)
+    private val delayLock = Any()
     private val exitLock = Any()
     private var exitJob: Job? = null
     private var networkJob: Job? = null
@@ -119,6 +125,10 @@ class Engine(private val app: Application) {
     val profileRevision = _profileRevision.asStateFlow()
     private val _groups = MutableStateFlow(runCatching { core.groups() }.getOrDefault(emptyList()))
     val groups = _groups.asStateFlow()
+    private val _delayGeneration = MutableStateFlow(0L)
+    val delayGeneration = _delayGeneration.asStateFlow()
+    private val _delayTestRevision = MutableStateFlow(0L)
+    val delayTestRevision = _delayTestRevision.asStateFlow()
     private val _whitelist = MutableStateFlow(core.whitelist())
     val whitelist = _whitelist.asStateFlow()
     private val _exitIp = MutableStateFlow<ExitIp?>(null)
@@ -139,6 +149,8 @@ class Engine(private val app: Application) {
     })
     val appSettings = _appSettings.asStateFlow()
     private val appWriter = Dispatchers.IO.limitedParallelism(1)
+    private val appSettingsWriteId = AtomicLong()
+    private val appSettingsWriteLock = Any()
     private val _ssid = MutableStateFlow<String?>(null)
     private val _wifiPresent = MutableStateFlow(false)
 
@@ -157,10 +169,14 @@ class Engine(private val app: Application) {
     }.flowOn(Dispatchers.IO)
 
     init {
-        core.setListener(object : CoreListener {
-            override fun onChange(change: Change) {
-                scope.launch(serial) { refresh(change) }
+        scope.launch(serial) {
+            while (true) {
+                refreshSignal.receive()
+                drainRefresh()
             }
+        }
+        core.setListener(object : CoreListener {
+            override fun onChange(change: Change) = refresh(change)
         })
         watchForeground()
         watchNetwork()
@@ -203,30 +219,73 @@ class Engine(private val app: Application) {
     }
 
     fun refresh(change: Change) {
-        when (change) {
-            Change.STATUS -> {
-                val old = _status.value
-                val new = core.status()
-                _status.value = new
-                if (new.engine != EngineState.Running) {
-                    _connectedAt.value = null
-                } else if (_connectedAt.value == null) {
-                    _connectedAt.value = SystemClock.elapsedRealtime()
-                }
-                if (old.engine != new.engine || old.currentNode != new.currentNode || old.mode != new.mode || old.profileId != new.profileId || old.routeMode != new.routeMode) {
-                    scheduleExitIp()
-                    refresh(Change.GROUPS)
-                    updateTile()
-                }
+        val bit = when (change) {
+            Change.STATUS -> REFRESH_STATUS
+            Change.PROFILES -> REFRESH_PROFILES
+            Change.GROUPS -> REFRESH_GROUPS
+            Change.WHITELIST -> REFRESH_WHITELIST
+            Change.PROVIDERS -> REFRESH_PROVIDERS or REFRESH_GROUPS or REFRESH_STATUS
+            Change.DELAY_TEST -> {
+                _delayTestRevision.update { it + 1 }
+                return
             }
-            Change.PROFILES -> {
-                _profiles.value = core.profiles()
-                _profileRevision.update { it + 1 }
-                refresh(Change.GROUPS)
-            }
-            Change.GROUPS -> _groups.value = runCatching { core.groups() }.getOrDefault(emptyList())
-            Change.WHITELIST -> _whitelist.value = core.whitelist()
         }
+        if (refreshPending.getAndUpdate { it or bit } == 0) refreshSignal.trySend(Unit)
+    }
+
+    private fun drainRefresh() {
+        while (true) {
+            val bits = refreshPending.getAndSet(0)
+            if (bits == 0) return
+            applyRefresh(bits)
+        }
+    }
+
+    private fun applyRefresh(bits: Int) {
+        var wantGroups = bits and REFRESH_GROUPS != 0
+        var resetDelays = bits and REFRESH_PROVIDERS != 0
+        if (resetDelays) invalidateDelays()
+        if (bits and REFRESH_PROFILES != 0) {
+            val next = core.profiles()
+            if (next == _profiles.value) {
+                _profileRevision.update { it + 1 }
+            } else {
+                _profiles.value = next
+            }
+        }
+        if (bits and REFRESH_STATUS != 0) {
+            val old = _status.value
+            val new = core.status()
+            _status.value = new
+            val sessionChanged = new.sessionGeneration != old.sessionGeneration
+            _connectedAt.value = connectedAtAfter(_connectedAt.value, new.engine == EngineState.Running, sessionChanged, SystemClock.elapsedRealtime())
+            val configChanged = new.configGeneration != old.configGeneration
+            val networkGenerationChanged = new.networkGeneration != old.networkGeneration
+            if (configChanged || sessionChanged) {
+                if (!resetDelays) {
+                    invalidateDelays()
+                    resetDelays = true
+                }
+                wantGroups = true
+            }
+            if (old.engine != new.engine || old.profileId != new.profileId) wantGroups = true
+            if (old.engine != new.engine || old.currentNode != new.currentNode || old.mode != new.mode || old.profileId != new.profileId || old.routeMode != new.routeMode || configChanged || sessionChanged || networkGenerationChanged) {
+                scheduleExitIp()
+                updateTile()
+            }
+        }
+        if (wantGroups) {
+            val previous = _groups.value
+            val next = runCatching { core.groups() }.getOrDefault(emptyList())
+            if (topologyChanged(previous, next)) {
+                if (!resetDelays) {
+                    invalidateDelays()
+                    resetDelays = true
+                }
+            }
+            _groups.value = if (resetDelays) next.map { group -> group.copy(nodes = group.nodes.map { node -> node.copy(delay = null) }) } else next
+        }
+        if (bits and REFRESH_WHITELIST != 0) _whitelist.value = core.whitelist()
     }
 
     fun replaceGroup(group: ProxyGroup) {
@@ -241,13 +300,18 @@ class Engine(private val app: Application) {
 
     /** Shows at once; the core gets only the latest settings when several changes queue up. */
     fun setAppSettings(change: (AppSettings) -> AppSettings, onError: (Exception) -> Unit) {
-        val next = _appSettings.updateAndGet(change)
+        val (write, next) = synchronized(appSettingsWriteLock) {
+            val next = _appSettings.updateAndGet(change)
+            Pair(appSettingsWriteId.incrementAndGet(), next)
+        }
         scope.launch(appWriter) {
-            if (_appSettings.value != next) return@launch
+            if (write != appSettingsWriteId.get()) return@launch
             try {
                 core.setAppSettings(next)
             } catch (e: Exception) {
-                _appSettings.value = core.appSettings()
+                synchronized(appSettingsWriteLock) {
+                    if (write == appSettingsWriteId.get()) _appSettings.value = core.appSettings()
+                }
                 onError(e)
             }
         }
@@ -257,10 +321,46 @@ class Engine(private val app: Application) {
         _appSettings.value = core.appSettings()
     }
 
-    fun setNodeDelay(node: String, delay: UInt) {
+    fun setNodeDelay(node: String, delay: UInt) = setNodeDelays(mapOf(node to delay))
+
+    fun setNodeDelays(delays: Map<String, UInt>) {
+        if (delays.isEmpty()) return
         _groups.update { groups ->
-            groups.map { group -> group.copy(nodes = group.nodes.map { if (it.name == node) it.copy(delay = delay) else it }) }
+            if (groups.none { group -> group.nodes.any { it.name in delays } }) return@update groups
+            groups.map { group ->
+                if (group.nodes.none { it.name in delays }) group
+                else group.copy(nodes = group.nodes.map { node -> delays[node.name]?.let { node.copy(delay = it) } ?: node })
+            }
         }
+    }
+
+    /** Applies a batch's results unless the effective config, session, provider or groups changed since [token] was read. */
+    fun applyDelayResults(token: Long, delays: Map<String, UInt>): Boolean {
+        if (delays.isEmpty()) return true
+        synchronized(delayLock) {
+            if (_delayGeneration.value != token) return false
+            setNodeDelays(delays)
+        }
+        return true
+    }
+
+    fun invalidateDelays() {
+        synchronized(delayLock) {
+            _delayGeneration.update { it + 1 }
+            _groups.update { groups ->
+                if (groups.none { group -> group.nodes.any { it.delay != null } }) return@update groups
+                groups.map { group ->
+                    if (group.nodes.none { it.delay != null }) group
+                    else group.copy(nodes = group.nodes.map { node -> if (node.delay == null) node else node.copy(delay = null) })
+                }
+            }
+        }
+    }
+
+    /** Invalidates results captured before a new batch takes ownership of the node busy keys. */
+    fun advanceDelayGeneration(): Long = synchronized(delayLock) {
+        _delayGeneration.update { it + 1 }
+        _delayGeneration.value
     }
 
     private fun scheduleExitIp(delayMillis: Long = 1000) {
@@ -564,7 +664,24 @@ class Engine(private val app: Application) {
             }
         }
     }
+
+    private fun topologyChanged(old: List<ProxyGroup>, new: List<ProxyGroup>): Boolean {
+        if (old.size != new.size) return true
+        for (i in old.indices) {
+            val a = old[i]
+            val b = new[i]
+            if (a.name != b.name || a.nodes.size != b.nodes.size) return true
+            for (j in a.nodes.indices) if (a.nodes[j].name != b.nodes[j].name) return true
+        }
+        return false
+    }
 }
+
+private const val REFRESH_STATUS = 1
+private const val REFRESH_PROFILES = 2
+private const val REFRESH_GROUPS = 4
+private const val REFRESH_WHITELIST = 8
+private const val REFRESH_PROVIDERS = 16
 
 private data class LinkFingerprint(
     val interfaceName: String?,
@@ -589,6 +706,12 @@ private data class NetworkState(
 )
 
 fun Throwable.userMessage(): String = message?.takeIf(String::isNotBlank) ?: toString()
+
+internal fun connectedAtAfter(previous: Long?, running: Boolean, sessionChanged: Boolean, now: Long): Long? = when {
+    !running -> null
+    previous == null || sessionChanged -> now
+    else -> previous
+}
 
 /** How the previous run of the app ended, as the launch guard needs it; Android keeps this from API 30. */
 private fun lastExit(context: Context): LastExit? {

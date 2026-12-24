@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ureq::config::IpFamily;
@@ -41,6 +41,7 @@ pub struct Response {
 pub enum SendError {
     Invalid(&'static str),
     Timeout,
+    Cancelled,
     Failed(String),
 }
 
@@ -60,6 +61,7 @@ impl fmt::Display for SendError {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
             Self::Timeout => f.write_str("timed out"),
+            Self::Cancelled => f.write_str("cancelled"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -77,8 +79,10 @@ pub struct Transport {
 #[derive(Default)]
 struct Pool {
     generation: u64,
-    direct: Option<Agent>,
-    proxy: Option<(String, Agent)>,
+    epoch: u64,
+    direct: Option<Arc<Agent>>,
+    proxy: Option<(String, Arc<Agent>)>,
+    live: Vec<Weak<Agent>>,
 }
 
 impl Transport {
@@ -88,9 +92,10 @@ impl Transport {
         url: &str,
         route: &str,
         timeout: Duration,
+        epoch: u64,
     ) -> Result<Response, SendError> {
         let hops = route::parse(route).map_err(|_| SendError::Invalid("invalid route"))?;
-        let (generation, agents) = self.agents(&hops)?;
+        let (generation, agents) = self.agents(&hops, epoch)?;
         let deadline = Instant::now() + timeout;
         let mut failure = SendError::Timeout;
         for agent in &agents {
@@ -103,8 +108,14 @@ impl Transport {
                 Ok(response) => return Ok(response),
                 Err(error) => failure = error,
             }
+            if self.lock().epoch != epoch {
+                return Err(SendError::Cancelled);
+            }
         }
         let mut pool = self.lock();
+        if pool.epoch != epoch {
+            return Err(SendError::Cancelled);
+        }
         if pool.generation == generation {
             pool.clear();
         }
@@ -115,12 +126,32 @@ impl Transport {
         self.lock().clear();
     }
 
-    fn agents(&self, hops: &[Hop]) -> Result<(u64, Vec<Agent>), SendError> {
+    pub fn cancel(&self, epoch: u64) {
+        let agents: Vec<Arc<Agent>> = {
+            let mut pool = self.lock();
+            pool.generation += 1;
+            pool.epoch = epoch;
+            pool.direct = None;
+            pool.proxy = None;
+            pool.live
+                .drain(..)
+                .filter_map(|agent| agent.upgrade())
+                .collect()
+        };
+        for agent in agents {
+            agent.as_ref().clone().shutdown();
+        }
+    }
+
+    fn agents(&self, hops: &[Hop], epoch: u64) -> Result<(u64, Vec<Arc<Agent>>), SendError> {
         let mut pool = self.lock();
+        if pool.epoch != epoch {
+            return Err(SendError::Cancelled);
+        }
         let mut agents = Vec::with_capacity(hops.len());
         for hop in hops {
             let agent = match hop {
-                Hop::Direct => pool.direct.get_or_insert_with(|| new_agent(None)).clone(),
+                Hop::Direct => pool.direct_agent(),
                 Hop::Proxy(uri) => pool.proxy_agent(uri)?,
             };
             agents.push(agent);
@@ -134,22 +165,38 @@ impl Transport {
 }
 
 impl Pool {
-    fn proxy_agent(&mut self, uri: &str) -> Result<Agent, SendError> {
+    fn direct_agent(&mut self) -> Arc<Agent> {
+        if let Some(agent) = &self.direct {
+            return agent.clone();
+        }
+        let agent = self.register(new_agent(None));
+        self.direct = Some(agent.clone());
+        agent
+    }
+
+    fn proxy_agent(&mut self, uri: &str) -> Result<Arc<Agent>, SendError> {
         if let Some((current, agent)) = &self.proxy
             && current == uri
         {
             return Ok(agent.clone());
         }
         let proxy = Proxy::new(uri).map_err(|_| SendError::Invalid("invalid route"))?;
-        let agent = new_agent(Some(proxy));
+        let agent = self.register(new_agent(Some(proxy)));
         self.proxy = Some((uri.to_owned(), agent.clone()));
         Ok(agent)
+    }
+
+    fn register(&mut self, agent: Agent) -> Arc<Agent> {
+        let agent = Arc::new(agent);
+        self.live.push(Arc::downgrade(&agent));
+        agent
     }
 
     fn clear(&mut self) {
         self.generation += 1;
         self.direct = None;
         self.proxy = None;
+        self.live.retain(|agent| agent.strong_count() > 0);
     }
 }
 
@@ -205,9 +252,9 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write, copy};
+    use std::io::{BufRead, BufReader, Read, Write, copy};
     use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::{Arc, mpsc};
     use std::thread;
 
@@ -217,6 +264,23 @@ mod tests {
         port: u16,
         heads: mpsc::Receiver<String>,
         connections: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        accept: Option<thread::JoinHandle<()>>,
+        handlers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop.store(true, SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+            let handlers: Vec<_> = self.handlers.lock().unwrap().drain(..).collect();
+            for handler in handlers {
+                let _ = handler.join();
+            }
+        }
     }
 
     impl Server {
@@ -233,41 +297,81 @@ mod tests {
         fn connections(&self) -> usize {
             self.connections.load(SeqCst)
         }
+
+        fn closed(&self) -> usize {
+            self.closed.load(SeqCst)
+        }
     }
 
     fn serve<F>(handle: F) -> Server
     where
-        F: Fn(BufReader<TcpStream>, TcpStream, mpsc::Sender<String>) + Send + Sync + 'static,
+        F: Fn(BufReader<TcpStream>, TcpStream, mpsc::Sender<String>, Arc<AtomicBool>)
+            + Send
+            + Sync
+            + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
         let (sender, heads) = mpsc::channel();
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = connections.clone();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let finished = closed.clone();
         let handle = Arc::new(handle);
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                accepted.fetch_add(1, SeqCst);
-                let (handle, sender) = (handle.clone(), sender.clone());
-                thread::spawn(move || {
-                    let reader = BufReader::new(stream.try_clone().unwrap());
-                    handle(reader, stream, sender);
-                });
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept_stop = stop.clone();
+        let handlers = Arc::new(Mutex::new(Vec::new()));
+        let accept_handlers = handlers.clone();
+        let accept = thread::spawn(move || {
+            while !accept_stop.load(SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted.fetch_add(1, SeqCst);
+                        let (handle, sender, finished) =
+                            (handle.clone(), sender.clone(), finished.clone());
+                        let handler_stop = accept_stop.clone();
+                        accept_handlers.lock().unwrap().push(thread::spawn(move || {
+                            let reader = BufReader::new(stream.try_clone().unwrap());
+                            handle(reader, stream, sender, handler_stop);
+                            finished.fetch_add(1, SeqCst);
+                        }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
             }
         });
         Server {
             port,
             heads,
             connections,
+            closed,
+            stop,
+            accept: Some(accept),
+            handlers,
         }
     }
 
-    fn read_head(reader: &mut BufReader<TcpStream>) -> Option<String> {
+    fn read_head(reader: &mut BufReader<TcpStream>, stop: &AtomicBool) -> Option<String> {
         let mut head = String::new();
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).ok()? == 0 {
-                return None;
+            match reader.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if stop.load(SeqCst) {
+                        return None;
+                    }
+                    continue;
+                }
+                Err(_) => return None,
             }
             head.push_str(&line);
             if line == "\r\n" {
@@ -285,8 +389,11 @@ mod tests {
 
     /// Answers every request on a connection, which stays open for the next one.
     fn origin(status: u16, body: &'static str) -> Server {
-        serve(move |mut reader, mut stream, heads| {
-            while let Some(head) = read_head(&mut reader) {
+        serve(move |mut reader, mut stream, heads, stop| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            while let Some(head) = read_head(&mut reader, &stop) {
                 heads.send(head).ok();
                 let reply = format!(
                     "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}",
@@ -300,10 +407,14 @@ mod tests {
     }
 
     fn connect_proxy() -> Server {
-        serve(|mut reader, mut stream, heads| {
-            let Some(head) = read_head(&mut reader) else {
+        serve(|mut reader, mut stream, heads, stop| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            let Some(head) = read_head(&mut reader, &stop) else {
                 return;
             };
+            stream.set_read_timeout(None).ok();
             heads.send(head.clone()).ok();
             if header(&head, "proxy-authorization") != Some("Basic dXNlcjpwYXNz") {
                 stream
@@ -332,11 +443,100 @@ mod tests {
     }
 
     fn stalled() -> Server {
-        serve(|mut reader, _stream, heads| {
-            if let Some(head) = read_head(&mut reader) {
+        serve(|mut reader, stream, heads, stop| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            if let Some(head) = read_head(&mut reader, &stop) {
                 heads.send(head).ok();
             }
-            thread::sleep(SECOND * 10);
+            let deadline = Instant::now() + SECOND * 10;
+            while !stop.load(SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    }
+
+    fn hang_after(prefix: &'static [u8]) -> Server {
+        serve(move |mut reader, mut stream, heads, stop| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            let Some(head) = read_head(&mut reader, &stop) else {
+                return;
+            };
+            heads.send(head).ok();
+            if !prefix.is_empty() && stream.write_all(prefix).is_err() {
+                return;
+            }
+            heads.send("ready".into()).ok();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if stop.load(SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            heads.send("closed".into()).ok();
+        })
+    }
+
+    fn tls_hang() -> Server {
+        serve(|mut reader, mut stream, heads, stop| {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .ok();
+            let mut first = [0u8; 64];
+            let count = loop {
+                match reader.read(&mut first) {
+                    Ok(count) => break count,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if stop.load(SeqCst) {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            };
+            if count == 0 {
+                return;
+            }
+            heads.send(format!("hello:{count}")).ok();
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if stop.load(SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            heads.send("closed".into()).ok();
         })
     }
 
@@ -349,7 +549,7 @@ mod tests {
     }
 
     fn get(transport: &Transport, url: &str, route: &str) -> Result<Response, SendError> {
-        transport.send(Method::Get, url, route, SECOND * 5)
+        transport.send(Method::Get, url, route, SECOND * 5, 0)
     }
 
     #[test]
@@ -374,7 +574,7 @@ mod tests {
         let server = origin(200, "{}");
         let transport = Transport::default();
         transport
-            .send(Method::Post, &server.url("/add"), "DIRECT", SECOND * 5)
+            .send(Method::Post, &server.url("/add"), "DIRECT", SECOND * 5, 0)
             .unwrap();
         let head = server.head();
         assert!(head.starts_with("POST /add HTTP/1.1\r\n"), "{head}");
@@ -422,6 +622,7 @@ mod tests {
             &server.url("/"),
             "DIRECT",
             Duration::from_millis(300),
+            0,
         );
         assert_eq!(result, Err(SendError::Timeout));
         assert!(started.elapsed() < SECOND * 3);
@@ -481,5 +682,194 @@ mod tests {
             .build()
             .call();
         assert!(response.is_ok(), "{response:?}");
+    }
+
+    #[test]
+    fn cancelling_interrupts_a_request_awaiting_headers() {
+        let server = hang_after(b"");
+        let transport = Arc::new(Transport::default());
+        let url = server.url("/");
+        let sender = transport.clone();
+        let worker =
+            thread::spawn(move || sender.send(Method::Get, &url, "DIRECT", SECOND * 10, 0));
+        assert!(server.head().starts_with("GET /"));
+        assert_eq!(server.head(), "ready");
+        let started = Instant::now();
+        transport.cancel(1);
+        assert_eq!(worker.join().unwrap(), Err(SendError::Cancelled));
+        assert!(
+            started.elapsed() < SECOND,
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.head(), "closed");
+    }
+
+    #[test]
+    fn cancelling_interrupts_a_hanging_response_body() {
+        let server = hang_after(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello");
+        let transport = Arc::new(Transport::default());
+        let url = server.url("/");
+        let sender = transport.clone();
+        let worker =
+            thread::spawn(move || sender.send(Method::Get, &url, "DIRECT", SECOND * 10, 0));
+        assert!(server.head().starts_with("GET /"));
+        assert_eq!(server.head(), "ready");
+        thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        transport.cancel(1);
+        assert_eq!(worker.join().unwrap(), Err(SendError::Cancelled));
+        assert!(
+            started.elapsed() < SECOND,
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.head(), "closed");
+    }
+
+    #[test]
+    fn cancelling_interrupts_a_hanging_proxy_negotiation() {
+        let proxy = stalled();
+        let transport = Arc::new(Transport::default());
+        let route = format!("PROXY user:pass@127.0.0.1:{}", proxy.port);
+        let url = format!("http://127.0.0.1:{}/", closed_port());
+        let sender = transport.clone();
+        let worker = thread::spawn(move || sender.send(Method::Get, &url, &route, SECOND * 10, 0));
+        assert!(proxy.head().starts_with("CONNECT "));
+        let started = Instant::now();
+        transport.cancel(1);
+        assert_eq!(worker.join().unwrap(), Err(SendError::Cancelled));
+        assert!(
+            started.elapsed() < SECOND,
+            "cancel took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancelling_interrupts_a_tls_handshake() {
+        let server = tls_hang();
+        let transport = Arc::new(Transport::default());
+        let url = format!("https://127.0.0.1:{}/", server.port);
+        let sender = transport.clone();
+        let worker =
+            thread::spawn(move || sender.send(Method::Get, &url, "DIRECT", SECOND * 10, 0));
+        assert!(server.head().starts_with("hello:"));
+        let started = Instant::now();
+        transport.cancel(1);
+        assert_eq!(worker.join().unwrap(), Err(SendError::Cancelled));
+        assert!(
+            started.elapsed() < SECOND,
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.head(), "closed");
+    }
+
+    #[test]
+    fn cancelling_closes_idle_connections_and_retires_the_epoch() {
+        let server = origin(200, "ok");
+        let transport = Transport::default();
+        get(&transport, &server.url("/"), "DIRECT").unwrap();
+        assert_eq!(server.connections(), 1);
+        transport.cancel(1);
+        let deadline = Instant::now() + SECOND;
+        while server.closed() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.closed(), 1);
+        let stale = transport.send(Method::Get, &server.url("/"), "DIRECT", SECOND * 5, 0);
+        assert_eq!(stale, Err(SendError::Cancelled));
+        assert_eq!(server.connections(), 1);
+        let fresh = transport
+            .send(Method::Get, &server.url("/"), "DIRECT", SECOND * 5, 1)
+            .unwrap();
+        assert_eq!(fresh.body, "ok");
+        assert_eq!(server.connections(), 2);
+    }
+
+    #[test]
+    fn cancelling_interrupts_a_request_even_after_a_reset() {
+        let server = hang_after(b"");
+        let transport = Arc::new(Transport::default());
+        let url = server.url("/");
+        let sender = transport.clone();
+        let worker =
+            thread::spawn(move || sender.send(Method::Get, &url, "DIRECT", SECOND * 10, 0));
+        assert!(server.head().starts_with("GET /"));
+        assert_eq!(server.head(), "ready");
+        transport.reset();
+        let started = Instant::now();
+        transport.cancel(1);
+        assert_eq!(worker.join().unwrap(), Err(SendError::Cancelled));
+        assert!(
+            started.elapsed() < SECOND,
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(server.head(), "closed");
+    }
+
+    #[test]
+    #[ignore = "fills the accept queue and waits out the connect timeout"]
+    fn connect_stage_cancel_waits_for_the_connect_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut fillers = Vec::new();
+        let mut blocked = false;
+        for _ in 0..512 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                Ok(stream) => fillers.push(stream),
+                Err(_) => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        assert!(blocked, "could not fill the accept queue");
+        let transport = Arc::new(Transport::default());
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let sender = transport.clone();
+        let worker =
+            thread::spawn(move || sender.send(Method::Get, &url, "DIRECT", SECOND * 20, 0));
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        transport.cancel(1);
+        let result = worker.join().unwrap();
+        eprintln!(
+            "connect-stage cancel wait ({} fillers): {:?} result={result:?}",
+            fillers.len(),
+            started.elapsed()
+        );
+        assert_eq!(result, Err(SendError::Cancelled));
+        drop(fillers);
+        drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "reads process-wide thread count; run alone with --test-threads=1"]
+    fn dropping_server_leaves_no_threads() {
+        fn threads() -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Threads:")
+                        .and_then(|value| value.trim().parse().ok())
+                })
+                .unwrap()
+        }
+        let before = threads();
+        for _ in 0..8 {
+            let server = origin(200, "ok");
+            let transport = Transport::default();
+            get(&transport, &server.url("/"), "DIRECT").unwrap();
+            drop(server);
+            drop(transport);
+        }
+        let after = threads();
+        eprintln!("server threads: before={before} after={after}");
+        assert_eq!(after, before);
     }
 }
