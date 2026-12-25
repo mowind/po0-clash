@@ -1,15 +1,29 @@
-8.9.10-tsu 是控制面性能优化版本，重点减少重复计算、无效请求、后台轮询与 UI 全量刷新：白名单轮询在路由切换前取消在途请求并安全等待退出；批量测速改为每批只查询一次 Provider 映射，按约 150 ms 合并推送增量结果；日志流解析改为线性扫描，连接历史改为有界索引；三端合并同一次操作中的重复查询与状态通知，隐藏窗口时停止非必要的刷新与 IPC，并修复配置、Provider 更新和恢复备份时的旧结果污染。
+8.9.11-tsu 修复系统代理与系统 DNS 恢复、分享链接解析、Android VPN 生命周期和桌面界面状态，并完善 macOS 特权内核安装。以下改变在本地可运行测试范围内已验证，平台完整构建与实机验证的缺口列在「验证范围」。
+
+## 本次更新
+
+- **分享链接与内核**：Hysteria2/hy2 的端口范围、端口列表和 IPv6 主机处理，以及节点名称、fragment、`obfs`/`look`/`tls` 与 mihomo 对齐；预览只返回脱敏字段，Android 仅在存在有效链接时启用导入。（core 单测与 Go fixture、live interop 通过；桌面与 Android 完整构建未验证）
+- **系统代理与会话恢复**：Windows 注册表与 macOS 网络服务按字段记录原值并恢复系统代理；macOS 只恢复仍由本应用写入的值；损坏或不可读的会话记录会保留并阻止启动，不再当作无记录。（core 单测通过；macOS/Windows 平台分支未在目标平台编译）
+- **macOS 系统 DNS 与特权内核**：按系统服务稳定 ID 处理服务更名、删除和用户接管，用户修改 DNS 后不再写回；缺少 setuid 的旧权限副本经校验可重装，不安全副本仍拒绝；DNS 自动切换每次通知重读开关并丢弃过期结果；设置保存不再丢最后一次修改。（实现已落源码；本机无 Swift/Xcode，81 个 XCTest 未编译/未运行）
+- **Windows 系统集成**：命名管道 ACL 缺失或设置失败时拒绝继续，并在设置后读回校验；TUN 在有线/无线切换时过滤 TUN 接口，按接口跃点数与唤醒间隔选择出口路径。（纯函数单测通过；Windows 目标未编译，未实机）
+- **Android 连接与分享链接**：VPN 启停、销毁、授权返回和网络切换使用统一生命周期与代次校验，旧实例或旧回调不再覆盖新状态；授权弹窗同意后按原操作续接（仅等待中且 5 分钟内）；分享链接预览与导入共用同一入口，仅允许导入有效链接。（临时 JDK 17 下 JVM 53 项通过；分享链接改动仅静态核对，完整 Gradle/APK、真机和模拟器未验证）
+- **桌面界面（Windows 与 macOS 主窗口）**：流量图改为固定 45 槽、阶梯量程和三条纵轴刻度，下行填充、上行虚线；侧栏显示连接中/已连接与时长/未连接及当前节点；引擎错误按原因给出对应入口，未连接、直连、缺少策略组不再混用提示。（前端 62 项测试、typecheck 与构建通过；Windows 目标与桌面实机渲染未验证）
+
+### 验证范围
+
+- 本机通过：core 单测 291 通过 / 11 ignored；Go fixture 29 项；live interop 1 项；Windows 纯函数单测 14 项；Windows 前端 62 项测试、typecheck 与构建；临时 JDK 17 下 Android JVM 53 项。
+- 未验证：macOS 无 Swift/Xcode 工具链，81 个 XCTest 未编译/未运行；Windows 目标未编译、无 PowerShell 环境；Android 完整 Gradle/Android SDK/APK 未构建，无真机或模拟器；GitHub Actions 工作流未在云端运行；未做 GUI 截图或产品级性能对比。
 
 ## 安装
 
-每条命令请整行复制。命令安装 8.9.10-tsu，当前发布的安装包也可以直接下载。
+每条命令请整行复制。命令安装 8.9.11-tsu，当前发布的安装包也可以直接下载。
 
 ### macOS（13 及以上，Apple 芯片与 Intel 通用）
 
 在终端运行：
 
 ```bash
-(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.10-tsu/install.sh && /bin/bash "$p" 8.9.10-tsu)
+(p=$(/usr/bin/mktemp) && trap '/bin/rm -f "$p"' EXIT && /usr/bin/curl -q -fsSL --retry 3 -o "$p" https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.11-tsu/install.sh && /bin/bash "$p" 8.9.11-tsu)
 ```
 
 脚本会退出并替换已安装的 po0-clash（包括 Flutter 版），装到「应用程序」后启动。应用没有经过苹果公证，脚本会去掉下载带来的隔离标记。
@@ -20,12 +34,12 @@
 在 PowerShell 里运行：
 
 ```powershell
-$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.10-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.10-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+$p = Join-Path $env:TEMP "po0-clash-$(New-Guid).ps1"; try { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri https://github.com/yuuuki-creation/po0-clash/releases/download/native-v8.9.11-tsu/install.ps1 -OutFile $p; powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p -Version 8.9.11-tsu; if ($LASTEXITCODE) { throw "Installer exited with code $LASTEXITCODE." } } catch { throw } finally { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 ```
 
 脚本会下载安装程序、校验 SHA-256、请求一次管理员权限，装好后打开应用。这样下载的文件没有网络来源标记，不会触发 SmartScreen 提示。
 
-也可以下载 `po0-clash-8.9.10-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
+也可以下载 `po0-clash-8.9.11-tsu-windows-x64-setup.exe` 手动运行。安装程序没有签名，SmartScreen 拦下时点「更多信息」→「仍要运行」。
 
 **智能应用控制：** 这个功能开着时，未受信任签名的应用可能仍被拦截，命令安装也不一定能绕开，微软也不提供单个应用的例外。被拦时要在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」里关闭它。
 
