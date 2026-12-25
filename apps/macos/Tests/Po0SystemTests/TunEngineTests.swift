@@ -7,10 +7,26 @@ import XCTest
 final class TunEngineTests: XCTestCase {
     private var root: URL!
 
+    private static func safeTestBase() -> URL {
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+        let cachesURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let caches = cachesURL?.resolvingSymlinksInPath() ?? home.appendingPathComponent("Library/Caches")
+        try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let candidates = [caches, URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath(), home]
+        for candidate in candidates {
+            if TunEngine.directoryChainIsSafe(candidate.path, allowedOwners: [0, geteuid()],
+                                              allowAdminGroupWrite: true) {
+                return candidate
+            }
+        }
+        return caches
+    }
+
     override func setUpWithError() throws {
-        root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+        root = Self.safeTestBase()
             .appendingPathComponent("TunEngineTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
     }
 
     override func tearDownWithError() throws {
@@ -293,7 +309,8 @@ final class TunEngineTests: XCTestCase {
     }
 
     func testSourcePreflightRejectsGroupWritableParentDirectory() throws {
-        XCTAssertTrue(TunEngine.directoryChainIsSafe(root.path, allowedOwners: [0, geteuid()]))
+        XCTAssertTrue(TunEngine.directoryChainIsSafe(root.path, allowedOwners: [0, geteuid()],
+                                                    allowAdminGroupWrite: true))
         let folder = root.appendingPathComponent("wide", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let source = folder.appendingPathComponent("mihomo")
@@ -308,7 +325,8 @@ final class TunEngineTests: XCTestCase {
         let dir = root.appendingPathComponent("safe-directory", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        XCTAssertTrue(TunEngine.directoryChainIsSafe(dir.path, allowedOwners: [0, geteuid()]))
+        XCTAssertTrue(TunEngine.directoryChainIsSafe(dir.path, allowedOwners: [0, geteuid()],
+                                                    allowAdminGroupWrite: true))
         let missing = dir.appendingPathComponent("not-there").path
         XCTAssertEqual(TunEngine.installPathState(for: missing, allowedOwners: [0, geteuid()]), .missing)
     }

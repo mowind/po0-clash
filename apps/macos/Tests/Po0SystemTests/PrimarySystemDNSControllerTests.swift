@@ -361,7 +361,13 @@ final class PrimarySystemDNSControllerTests: XCTestCase {
         let fake = FakeDNS()
         fake.servers["Wi-Fi"] = []
         fake.servers["USB LAN"] = []
-        let controller = controller(fake, serviceNameResolver: { $0 == "1" ? "Wi-Fi" : nil })
+        let controller = controller(fake, serviceNameResolver: {
+            switch $0 {
+            case "1": return "Wi-Fi"
+            case "2": return "USB LAN"
+            default: return nil
+            }
+        })
         apply(fake, controller)
         XCTAssertEqual(fake.servers["Wi-Fi"], [fallback])
         fake.servers["Wi-Fi"] = []
@@ -371,8 +377,10 @@ final class PrimarySystemDNSControllerTests: XCTestCase {
         XCTAssertEqual(fake.writes.count, 2)
         apply(fake, controller)
         XCTAssertEqual(fake.servers["Wi-Fi"], [])
-        XCTAssertEqual(fake.writes.count, 2)
-        XCTAssertEqual(try storedRecords().map(\.service), ["USB LAN"])
+        XCTAssertEqual(fake.servers["USB LAN"], [])
+        XCTAssertEqual(fake.writes.count, 3)
+        XCTAssertEqual(fake.writes.last, ["-setdnsservers", "USB LAN", "Empty"])
+        XCTAssertTrue(try storedRecords().isEmpty)
     }
 
     func testRestorePendingIsNotMistakenForUserTakeover() throws {
