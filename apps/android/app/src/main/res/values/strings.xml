@@ -34,6 +34,19 @@
         <item quantity="one">Imported %d node</item>
         <item quantity="other">Imported %d nodes</item>
     </plurals>
+    <string name="share_link_preview_title">Review share links</string>
+    <string name="share_link_preview_summary">%1$d links found. Check them before importing.</string>
+    <string name="share_link_preview_warnings">%1$d need attention</string>
+    <string name="share_link_preview_from_base64">Decoded from a base64 subscription.</string>
+    <string name="share_link_preview_none">No share links found</string>
+    <string name="share_link_preview_secret_notice">Passwords and keys are not shown.</string>
+    <string name="share_link_preview_import">Import links</string>
+    <string name="share_link_preview_unnamed">Unnamed node</string>
+    <string name="share_link_preview_unknown">Unknown</string>
+    <string name="share_link_preview_no_tls">No TLS</string>
+    <string name="share_link_preview_skip_verify">Certificate check disabled</string>
+    <string name="share_link_preview_no_sni">SNI is not set</string>
+    <string name="share_link_preview_unparsed">Fields could not be read</string>
     <string name="usage">%1$s of %2$s used</string>
     <string name="updated">Updated %s</string>
     <string name="just_now">just now</string>

@@ -6,7 +6,7 @@ import { BasePage } from '../base';
 import { t } from '../lib/i18n.js';
 import { notify } from '../state/core';
 import { loadOptions } from '../state/settings';
-import { AdvancedCard, BasicCard, ClashCard, SystemCard } from './settings/Cards';
+import { AdvancedCard, BasicCard, ClashCard, RuntimeCard, SystemCard } from './settings/Cards';
 import { openUrl } from './settings/common';
 
 const REPOSITORY = 'https://github.com/yuuuki-creation/po0-clash';
@@ -39,6 +39,9 @@ export default function Settings() {
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
             <Card>
               <SystemCard />
+            </Card>
+            <Card>
+              <RuntimeCard />
             </Card>
             <Card>
               <ClashCard />

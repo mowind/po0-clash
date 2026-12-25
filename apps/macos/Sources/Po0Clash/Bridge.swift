@@ -218,6 +218,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         case "set_engine_options":
             let base = try await core.engineOptions()
             try await core.setEngineOptions(try Wire.readEngineOptions(try args.raw("options"), base: base))
+            model.engineOptionsDidChange()
 
         case "backup_to_file":
             let data = try await core.backup()

@@ -41,11 +41,9 @@ import java.net.InetAddress
 
 class Po0VpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val worker = Dispatchers.IO.limitedParallelism(1)
-    private var tunFd = -1
 
     @Volatile
-    private var latestStart = 0
+    private var token = 0L
 
     @Volatile
     private var foreground = false
@@ -57,6 +55,7 @@ class Po0VpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        token = ownership.claim()
         notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannels(
             listOf(
@@ -81,31 +80,34 @@ class Po0VpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val token = token
+        if (!ownership.isOwner(token)) return START_NOT_STICKY
         val reconcile = intent?.action == ACTION_RECONCILE
-        if (!reconcile) latestStart = startId
-        val generation = latestStart
+        val generation = ownership.recordStart(token, startId, reconcile) ?: return START_NOT_STICKY
         val engine = engine
         val restart = intent == null
         if (engine == null) {
-            stopSelf(startId)
+            processScope.launch(processWorker) {
+                if (ownership.isOwner(token) && ownership.generation(token) == generation) {
+                    stopSelf(startId)
+                }
+            }
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP || (restart && !engine.core.wasConnected())) {
             Log.i(TAG, "stop requested ($startId)")
-            engine.vpnActive.value = false
-            if (!restart) RestoreReceiver.disarm(this)
-            scope.launch(worker) {
-                if (startId == latestStart) {
-                    disconnect(engine)
-                    stopSelf()
-                }
+            processScope.launch(processWorker) {
+                stopConnection(engine, token, generation, startId, restart)
             }
             return START_NOT_STICKY
         }
         val fromApp = intent?.getBooleanExtra(EXTRA_FROM_APP, false) == true
         Log.i(TAG, "connect requested ($startId, action=${intent?.action}, fromApp=$fromApp)")
-        if (!reconcile) engine.vpnActive.value = true
-        engine.vpnError.value = null
+        val ownsStart = ownership.withOwner(token) {
+            if (!reconcile) engine.vpnActive.value = true
+            engine.vpnError.value = null
+        }
+        if (!ownsStart) return START_NOT_STICKY
         try {
             val content = notificationContent(engine.status.value)
             ServiceCompat.startForeground(
@@ -116,105 +118,256 @@ class Po0VpnService : VpnService() {
             )
             shownNotificationKey = notificationKey(content)
             foreground = true
-        } catch (e: IllegalStateException) {
-            fail(engine, generation, e.userMessage(), fromApp)
+        } catch (e: Exception) {
+            val message = e.userMessage()
+            processScope.launch(processWorker) { fail(engine, token, generation, startId, message, fromApp) }
             return START_NOT_STICKY
         }
-        if (reconcile && !engine.vpnActive.value) {
-            scope.launch(worker) { if (!engine.vpnActive.value) stopSelf() }
-            return START_NOT_STICKY
+        if (reconcile) {
+            var active = true
+            if (!ownership.withOwner(token) { active = engine.vpnActive.value }) return START_NOT_STICKY
+            if (!active) {
+                processScope.launch(processWorker) {
+                    var stopForReconcile = false
+                    ownership.withOwner(token) {
+                        if (ownership.generation(token) == generation) stopForReconcile = !engine.vpnActive.value
+                    }
+                    if (stopForReconcile && ownership.isOwner(token) && ownership.generation(token) == generation) {
+                        stopSelf(startId)
+                    }
+                }
+                return START_NOT_STICKY
+            }
         }
-        scope.launch(worker) {
-            if (generation != latestStart) return@launch
+        processScope.launch(processWorker) {
+            var currentStart = false
+            ownership.withOwner(token) {
+                if (ownership.generation(token) == generation) {
+                    if (!reconcile) {
+                        engine.vpnActive.value = true
+                        engine.vpnError.value = null
+                    }
+                    currentStart = true
+                }
+            }
+            if (!currentStart) return@launch
+            if (reconcile) {
+                var stopForReconcile = false
+                ownership.withOwner(token) {
+                    if (ownership.generation(token) == generation) stopForReconcile = !engine.vpnActive.value
+                }
+                if (stopForReconcile) {
+                    if (ownership.isOwner(token) && ownership.generation(token) == generation) stopSelf(startId)
+                    return@launch
+                }
+                if (ownership.generation(token) != generation) return@launch
+            }
             try {
-                if (!reconcile && !restart) engine.core.requestConnection()
+                if (!reconcile && !restart) {
+                    if (ownership.generation(token) != generation) return@launch
+                    engine.core.requestConnection()
+                    if (ownership.generation(token) != generation) return@launch
+                }
+                if (ownership.generation(token) != generation) return@launch
                 if (!engine.core.wasConnected()) return@launch
-                RestoreReceiver.arm(this@Po0VpnService)
-                connect(engine, generation, fromApp)
+                if (ownership.generation(token) != generation) return@launch
+                RestoreReceiver.arm(applicationContext)
+                if (ownership.generation(token) != generation) return@launch
+                connect(engine, token, generation, startId, fromApp)
             } catch (e: Exception) {
-                fail(engine, generation, e.userMessage(), fromApp)
+                fail(engine, token, generation, startId, e.userMessage(), fromApp)
             }
         }
         return START_STICKY
     }
 
-    private fun connect(engine: Engine, startId: Int, fromApp: Boolean) {
-        synchronized(engine.vpnOptionsLock) { connectLocked(engine, startId, fromApp) }
+    private fun connect(engine: Engine, token: Long, generation: Int, requestStartId: Int, fromApp: Boolean) {
+        if (ownership.generation(token) != generation) return
+        val stale = ownership.hasStaleResources(token)
+        if (!ownership.claimResources(token)) return
+        if (stale) {
+            pause(engine, token)
+            if (ownership.generation(token) != generation) return
+            runCatching { RestoreReceiver.disarm(applicationContext) }
+            if (ownership.generation(token) != generation) return
+        }
+        synchronized(engine.vpnOptionsLock) { connectLocked(engine, token, generation, requestStartId, fromApp) }
     }
 
-    private fun connectLocked(engine: Engine, startId: Int, fromApp: Boolean) {
-        if (startId != latestStart) return
-        when (vpnAction(engine.vpnActive.value, engine.onExcludedWifi, tunFd >= 0)) {
+    private fun connectLocked(engine: Engine, token: Long, generation: Int, requestStartId: Int, fromApp: Boolean) {
+        if (ownership.generation(token) != generation) return
+        when (vpnAction(engine.vpnActive.value, engine.onExcludedWifi, ownership.hasTun(token))) {
             VpnAction.NONE -> return
             VpnAction.PAUSE -> {
-                pause(engine)
-                notifyIfChanged(engine.status.value)
+                pause(engine, token)
+                if (ownership.isOwner(token)) notifyIfChanged(engine.status.value)
                 return
             }
             VpnAction.START -> Unit
         }
-        pause(engine)
+        pause(engine, token)
+        if (ownership.generation(token) != generation) return
         val pfd = try {
             builder().establish()
         } catch (e: Exception) {
-            if (startId == latestStart) disconnect(engine)
-            return fail(engine, startId, e.userMessage(), fromApp)
+            if (ownership.isOwner(token)) {
+                runCatching { releaseTun(token) }
+                if (ownership.generation(token) == generation) runCatching { disconnect(engine, token) }
+                ownership.clearResources(token)
+            }
+            return fail(engine, token, generation, requestStartId, e.userMessage(), fromApp)
         } ?: run {
-            if (startId == latestStart) disconnect(engine)
-            return fail(engine, startId, getString(R.string.error_vpn_permission), fromApp)
+            if (ownership.isOwner(token)) {
+                runCatching { releaseTun(token) }
+                if (ownership.generation(token) == generation) runCatching { disconnect(engine, token) }
+                ownership.clearResources(token)
+            }
+            return fail(engine, token, generation, requestStartId, getString(R.string.error_vpn_permission), fromApp)
+        }
+        if (ownership.generation(token) != generation) {
+            pfd.close()
+            return
         }
         val fd = pfd.detachFd()
+        if (ownership.generation(token) != generation) {
+            ParcelFileDescriptor.adoptFd(fd).close()
+            return
+        }
+        if (!ownership.setTunFd(token, fd)) {
+            ParcelFileDescriptor.adoptFd(fd).close()
+            return
+        }
         try {
+            if (!ownership.isOwner(token)) return
             engine.core.start(fd)
-            tunFd = fd
-            Log.i(TAG, "connected ($startId, fd $fd)")
+            if (ownership.generation(token) != generation) {
+                if (ownership.isOwner(token)) {
+                    runCatching { pause(engine, token) }
+                    ownership.clearResources(token)
+                }
+                return
+            }
+            if (!ownership.isOwner(token) || ownership.generation(token) != generation) return
+            Log.i(TAG, "connected ($generation, fd $fd)")
             notificationManager().cancel(FAILURE_ID)
-            RestoreReceiver.arm(this)
+            if (ownership.isOwner(token) && ownership.generation(token) == generation) {
+                RestoreReceiver.arm(applicationContext)
+            }
         } catch (e: Exception) {
-            releaseTun(fd)
-            if (startId == latestStart) disconnect(engine)
-            fail(engine, startId, e.userMessage(), fromApp)
+            if (ownership.isOwner(token)) {
+                runCatching { releaseTun(token) }
+                if (ownership.generation(token) == generation) runCatching { disconnect(engine, token) }
+                ownership.clearResources(token)
+            }
+            fail(engine, token, generation, requestStartId, e.userMessage(), fromApp)
         }
     }
 
-    private fun disconnect(engine: Engine) {
-        engine.core.stop()
-        releaseTun()
-        engine.updateTile()
+    private fun disconnect(engine: Engine, token: Long) {
+        if (!ownership.isOwner(token)) return
+        try {
+            engine.core.stop()
+        } finally {
+            if (ownership.isOwner(token)) {
+                runCatching { releaseTun(token) }
+                runCatching { engine.updateTile() }
+            }
+        }
     }
 
-    private fun pause(engine: Engine) {
-        engine.core.pause()
-        releaseTun()
-        engine.updateTile()
+    private fun pause(engine: Engine, token: Long) {
+        if (!ownership.isOwner(token)) return
+        try {
+            engine.core.pause()
+        } finally {
+            if (ownership.isOwner(token)) {
+                runCatching { releaseTun(token) }
+                runCatching { engine.updateTile() }
+            }
+        }
     }
 
-    private fun releaseTun() {
-        if (tunFd >= 0) releaseTun(tunFd)
-        tunFd = -1
+    private fun releaseTun(token: Long) {
+        val fd = ownership.releaseTun(token)
+        if (fd >= 0) closeTun(fd)
     }
 
     // Starts without the app on screen (always-on VPN, the tile, a restart) report their failure as a notification.
-    private fun fail(engine: Engine, startId: Int, message: String, fromApp: Boolean) {
-        Log.w(TAG, "connect failed ($startId): $message")
-        if (startId != latestStart) return
-        engine.vpnError.value = message
-        engine.vpnActive.value = false
-        RestoreReceiver.disarm(this)
-        engine.updateTile()
-        foreground = false
-        shownNotificationKey = null
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        if (!fromApp) notificationManager().notify(FAILURE_ID, failureNotification(message))
-        stopSelf()
+    private fun fail(engine: Engine, token: Long, startId: Int, requestStartId: Int, message: String, fromApp: Boolean) {
+        failVpnStart(
+            state = ownership,
+            token = token,
+            startId = startId,
+            apply = {
+                Log.w(TAG, "connect failed ($startId): $message")
+                engine.vpnError.value = message
+                engine.vpnActive.value = false
+                engine.updateTile()
+            },
+            disarm = { RestoreReceiver.disarm(applicationContext) },
+            stopSelf = {
+                if (ownership.isOwner(token) && ownership.generation(token) == startId) {
+                    foreground = false
+                    shownNotificationKey = null
+                    runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                    if (!fromApp) runCatching { notificationManager().notify(FAILURE_ID, failureNotification(message)) }
+                    stopSelf(requestStartId)
+                }
+            },
+        )
+    }
+
+    private fun stopConnection(engine: Engine, token: Long, generation: Int, requestStartId: Int, restart: Boolean) {
+        if (ownership.generation(token) != generation) return
+        var started = false
+        ownership.withOwner(token) {
+            if (ownership.generation(token) != generation) return@withOwner
+            if (!ownership.claimResources(token)) return@withOwner
+            started = true
+            engine.vpnActive.value = false
+        }
+        if (!started) return
+        try {
+            if (!restart && ownership.isOwner(token) && ownership.generation(token) == generation) {
+                runCatching { RestoreReceiver.disarm(applicationContext) }
+            }
+            if (ownership.generation(token) != generation) {
+                if (ownership.isOwner(token)) {
+                    runCatching { pause(engine, token) }
+                    ownership.clearResources(token)
+                }
+                return
+            }
+            disconnect(engine, token)
+        } catch (e: Exception) {
+            Log.w(TAG, "stop cleanup failed", e)
+        } finally {
+            if (ownership.isOwner(token) && ownership.generation(token) == generation) {
+                runCatching { releaseTun(token) }
+                ownership.clearResources(token)
+                stopSelf(requestStartId)
+            }
+        }
+    }
+
+    private fun cleanupDestroyed(engine: Engine?, token: Long) {
+        cleanupVpnResources(
+            state = ownership,
+            token = token,
+            pause = {
+                if (engine != null) pause(engine, token)
+            },
+            releaseTun = { releaseTun(token) },
+            disarm = { RestoreReceiver.disarm(applicationContext) },
+        )
     }
 
     // mihomo owns the descriptor once it starts and closes it on stop; this closes it only if nobody did.
-    private fun releaseTun(fd: Int) {
+    private fun closeTun(fd: Int) {
         val target = runCatching { Os.readlink("/proc/self/fd/$fd") }.getOrNull()
         if (target == "/dev/tun") {
             Log.i(TAG, "closing TUN fd $fd left open by the engine")
-            ParcelFileDescriptor.adoptFd(fd).close()
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
         }
     }
 
@@ -259,22 +412,50 @@ class Po0VpnService : VpnService() {
 
     override fun onRevoke() {
         Log.i(TAG, "revoked")
-        latestStart = -1
+        val token = token
+        val revoke = ownership.beginRevoke(token) ?: return
         engine?.vpnActive?.value = false
-        RestoreReceiver.disarm(this)
-        scope.launch(worker) {
-            if (latestStart == -1) {
-                engine?.let(::disconnect)
-                stopSelf()
+        processScope.launch(processWorker) {
+            if (!ownership.isOwner(token)) return@launch
+            try {
+                revokeVpn(
+                    state = ownership,
+                    token = token,
+                    revoke = revoke,
+                    disconnect = {
+                        val engine = engine
+                        if (engine != null) {
+                            disconnect(engine, token)
+                        } else {
+                            releaseTun(token)
+                        }
+                    },
+                    disarm = { RestoreReceiver.disarm(applicationContext) },
+                    stopSelf = { stopSelf(revoke.startId) },
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "revoke cleanup failed", e)
             }
         }
     }
 
     override fun onDestroy() {
+        val token = token
+        val engine = engine
+        var wasOwner = false
+        ownership.withOwner(token) {
+            if (ownership.stop(token) != null) {
+                if (engine != null) engine.vpnActive.value = false
+                wasOwner = true
+            }
+        }
         foreground = false
         shownNotificationKey = null
         scope.cancel()
-        notificationManager().cancel(NOTIFICATION_ID)
+        if (wasOwner) {
+            runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+            processScope.launch(processWorker) { cleanupDestroyed(engine, token) }
+        }
         super.onDestroy()
     }
 
@@ -342,6 +523,10 @@ class Po0VpnService : VpnService() {
         private const val NOTIFICATION_ID = 1
         private const val FAILURE_ID = 2
         private const val EXTRA_FROM_APP = "from_app"
+
+        private val ownership = VpnLifecycleState()
+        private val processScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val processWorker = Dispatchers.IO.limitedParallelism(1)
 
         fun start(context: Context, fromApp: Boolean = false) {
             val intent = Intent(context, Po0VpnService::class.java).putExtra(EXTRA_FROM_APP, fromApp)

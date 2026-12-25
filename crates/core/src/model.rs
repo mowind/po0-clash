@@ -263,6 +263,25 @@ pub struct TrafficOverview {
     pub request_count: u32,
 }
 
+/// A small, log-free telemetry sample for display at about one per second.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySnapshot {
+    pub at: i64,
+    pub active: bool,
+    pub suspended: bool,
+    pub memory: u64,
+    pub traffic: Traffic,
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub active_count: u32,
+    pub tcp_count: u32,
+    pub udp_count: u32,
+    pub request_count: u32,
+    pub log_count: u32,
+    pub log_cap: u32,
+}
+
 /// Desktop wire format matches Clash Verge Rev / mihomo: `type` + `payload`, plus our `at` timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

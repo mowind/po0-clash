@@ -1,0 +1,29 @@
+name: repo-hygiene
+
+on:
+  pull_request:
+  push:
+    branches: ["main", "native*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-license:
+    name: Script and license hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bash tool/check_repo_hygiene.sh
+      - run: bash tool/check_repo_hygiene_test.sh
+      - run: bash tool/verify_macos_native_test.sh
+      - run: bash tool/native_release_version_test.sh

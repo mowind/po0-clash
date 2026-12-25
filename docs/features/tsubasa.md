@@ -125,6 +125,50 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 `?dns=1.1.1.1&dns=`）也会跳过整条链接，不会静默回退到默认值；`dns` 逗号分隔出的空段（如
 `dns=1.1.1.1,,8.8.8.8`）同样跳过整条链接；`dns` 的重复非空值全部保留，`via` 只拒绝真正
 空串，纯空白仍是密码。`ip` 兼容 `tsubasa-tun -link` 生成的格式：支持单个 IPv4/IPv6、逗号分隔的双栈 `ip=10.9.0.5/24,fd00:9::5/64`（自动拆分到 `ip`/`ipv6`）及 `-multi` 网段前缀 `ip=10.9.0.0/24`；含空段、非法地址、重复族或与 `ipv6` 冲突时跳过整条链接。
+`links::names` 与 mihomo 的 `ConvertsV2Ray` 用同一套规则判定链接是否有效及显示名：无效链接返回 `None`，不占用重名编号；
+显示名取 `#` 片段的百分号解码结果（空则 `host:port`），重名依次加 `-01`、`-02`。`links::ignored_parameters`
+返回 mihomo 不识别（不生效）的查询参数名（只返回名称，不含值），如 `faketcp`、`hop`、`pq`。
+
+宿主的分享链接预览（`crates/core/src/share_link_preview.rs`）按真实出站与 mihomo 的解析结果展示，不显示凭据：
+
+- `obfs` 归一为 `plain`/`tls`/`quic`/`dtls`，只表示混淆层；`obfs=true`/`plain` 取 `obfs-prefix`（缺省或 `none` 时取 `plain`），
+  `obfs=tls`/`quic`/`dtls` 取模式本身。
+- `look` 归一为 `quic`/`tls`（空或 `none` 为空），只表示伪装握手；有 `look` 时 `sni` 只用于伪装，`insecure` 不影响外层 TLS。
+- `tls` 只表示外层 TLS：`transport=tcp` 以及 `auto` 的 TCP 回退路径在 `sni` 非空且 `look` 为空时为 true；
+  UDP、fake-TCP 路径即使带 `sni`、`obfs` 或 `look` 也为 false。
+- 有效项风险：外层 TLS 关闭记 `NO_TLS`；外层 TLS 且 `insecure` 记 `SKIPPED_CERT_CHECK`；通用 `NO_SNI` 用于外层 TLS 但无 `sni` 的协议，
+  tsubasa 外层 TLS 以 `sni` 非空为前提，因此 tsubasa 链接不会出现 `NO_SNI`。无效项记 `UNPARSED`，不填传输字段。
+
+`Hysteria2`/`hy2` 分享链接按 mihomo 的 `splitHysteria2Ports` 拆分第一跳：`443-445`、`443,5000-6000` 等端口范围/列表保留在出站的 `ports`，
+预览的 `host`/`port` 取首端口（链接未写端口时取 `443`），端口表达式按 `NewUnsignedRanges[uint16]` 校验；无范围的 `0` 端口、
+多连字符、尾/首连字符、`*` 与列表并列会判为无效；host:ports 段含 `]` 时不做拆分（如 `hy2://pw@[::1]:443-445` 因此无效）。
+
+## 测试与基准
+
+分享链接的名称、有效性与预览的 TLS/obfs 语义由 `crates/core/src/links.rs` 与 `crates/core/src/share_link_preview.rs` 决定，
+并与 mihomo `ConvertsV2Ray` 共用 `crates/core/tests/tsubasa_share_links.json` 的 23 个名称样例、3 个预览样例与 2 组 Hysteria2 端口样例。Rust 的共享 fixture 单测是
+`links::tests::shared_fixture_matches_mihomo_names` 与 `share_link_preview::tests::shared_fixture_matches_go_tls_and_obfs_semantics`（`--lib` 单元测试，不在 `--test tsubasa_share_links` 集成测试里）；
+Go 侧由 `mihomo/upstream/common/convert/tsubasa_share_fixture_test.go` 校验，其 `testdata/tsubasa_share_links.json`
+副本随 `mihomo/patches/0004-tsubasa-share-link-fixture.patch` 交付（与 `crates/core/tests/tsubasa_share_links.json`
+逐字节相同）：
+
+    cargo test -p po0-core --lib links::tests::shared_fixture_matches_mihomo_names -- --exact
+    cargo test -p po0-core --lib share_link_preview::tests::shared_fixture_matches_go_tls_and_obfs_semantics -- --exact
+    cargo test -p po0-core --test tsubasa_share_links
+    cd mihomo/upstream && go test ./common/convert -run '^TestTsubasaShareLinkFixture$' -count=1 -v
+
+`crates/core/tests/tsubasa_live_interop.rs` 用 `MIHOMO_BIN` 指定的真实 mihomo 跑本地 Go interopserver
+（`mihomo/tsubasa/cmd/interopserver`，动态端口，stdout 首行 JSON 公告端口），覆盖 UDP、FEC、丢包、服务端不公告 PQ 时客户端回退和 `transport=tcp`；
+五个节点逐个切换后经 mixed 代理向 `/echo` 发送 0、1、文本、4 KiB、16 KiB 载荷并逐字节校验回显：
+
+    cd mihomo/tsubasa && go run ./cmd/interopserver
+    MIHOMO_BIN=<mihomo> cargo test -p po0-core --test tsubasa_live_interop -- --ignored --nocapture
+
+FEC 固定负载基准：25,000 个 1,200 B 源包、10% 丢包、每 16 源包 3 个修复；`TestFECLossWorkload` 断言
+3 秒内完成、解码峰值 ≤ 4 MiB+64 KiB、编码保留 ≤ 2 MiB 并打印吞吐量，`BenchmarkFECLossWorkload` 给出吞吐与分配：
+
+    cd mihomo/tsubasa && go test ./internal/fec -run '^TestFECLossWorkload$' -v -count=1
+    cd mihomo/tsubasa && go test ./internal/fec -run '^$' -bench '^BenchmarkFECLossWorkload$' -benchtime=1x -count=1 -benchmem
 
 ## 限制
 
@@ -150,6 +194,14 @@ relay 会继续尝试下一个公告端口）；全部不可用时无法重连�
 | `mihomo/upstream/adapter/outbound/tsubasa_power_test.go` | Android 省电回归测试（惰性 watchLink、空闲回收、单包长静默恢复） |
 | `mihomo/upstream/common/convert/converter.go` | `tsubasa://` 分享链接解析（严格 query 解析、重复参数空值检查） |
 | `mihomo/upstream/common/convert/tsubasa.go` | 出站与分享链接共用的 `transport`/`look`（含 `sni`、`obfs` 互斥）/`via`/stream 窗口校验 |
+| `mihomo/upstream/common/convert/tsubasa_share_fixture_test.go` | 读取共享 fixture 校验 `ConvertsV2Ray` 的分享链接名称、预览语义与 Hysteria2 端口样例 |
+| `mihomo/upstream/common/convert/testdata/tsubasa_share_links.json` | 0004 patch 内的共享 fixture 副本，与 crates/core/tests 逐字节相同 |
+| `mihomo/patches/0004-tsubasa-share-link-fixture.patch` | 给 mihomo 上游补上 Go fixture 测试与 fixture 的仓内补丁 |
+| `crates/core/src/share_link_preview.rs` | 分享链接预览：解析、脱敏、外层 TLS/obfs/look、Hysteria2 端口与风险判定 |
+| `crates/core/tests/tsubasa_share_links.json` | Rust 与 mihomo 共用的 23 个名称样例、3 个预览样例与 2 组 Hysteria2 端口样例 |
+| `mihomo/tsubasa/cmd/interopserver/main.go` | 本地互操作服务器：动态端口、stdout 首行 JSON 公告（含 `no_pq_port`）与 `/echo` 原样回显 |
+| `crates/core/tests/tsubasa_live_interop.rs` | 真实 mihomo 的 UDP/FEC/丢包/无 PQ 回退/`transport=tcp` 端到端测试及回显载荷校验（需 `MIHOMO_BIN`） |
+| `mihomo/tsubasa/internal/fec/loss_workload_test.go` | FEC 固定丢包负载测试与基准 |
 | `mihomo/upstream/adapter/tsubasa_test.go` | `ParseProxy` 窗口边界（0 或 8–上限）的回归测试 |
 | `mihomo/patches/0002-tsubasa-outbound.patch` | 对上游 mihomo 的 tsubasa 出站补丁 |
 | `mihomo/patches/0003-android-power-optimization.patch` | 对上游 mihomo 的 Android 省电与挂起补丁 |

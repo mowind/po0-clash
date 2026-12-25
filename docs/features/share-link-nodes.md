@@ -18,6 +18,20 @@
 `hysteria`、`hysteria2` / `hy2`、`tuic`、`anytls`、`mierus`、`socks` / `socks5`。HTTP 代理链接（`http://`、`https://`）
 在分享链接框里可以导入，但单独扫码或从 URL 导入时会被当作订阅地址处理。
 
+### Hysteria2/hy2 端口范围与列表
+
+mihomo `ConvertsV2Ray` 对 `hysteria2://`、`hy2://` 先按 `splitHysteria2Ports`（`mihomo/upstream/common/convert/v.go:391-424`）拆出第一跳的端口表达式：
+`443-445`、`443,445,500-510` 保留为出站的 `ports`，URL 端口取首端口，节点名取 `#` 片段；链接未写端口时默认 `443`。
+Rust 预览与导入（`crates/core/src/share_link_preview.rs` 的 `parse_hysteria2`、`split_hysteria2_ports`、`hysteria2_ports_valid`）沿用同一规则，
+有效/无效判定、名称与 `host`/`port` 与 Go 一致。
+
+- 拆分只看 `://` 后第一个 `/`、`?`、`#` 之前的 `host:ports` 段；片段（`#名称`）仍作节点名，查询串仍作参数，路径不进入端口表达式。
+- 端口表达式必须含 `,` 或 `-` 才拆分；逗号列表的每段为单端口或 `start-end`。按逗号（等价 `/`）切分后最多 28 段（空段也计入），
+  空段跳过（如 `443,,445` 有效），段与端点两侧空白忽略，端点两侧的 `[` `]` 会去掉，反向范围会交换端点。
+- `host:ports` 段含 `]` 时不拆分：IPv6 主机配单个端口（`hy2://pw@[::1]:443`）能正常解析，但 IPv6 主机配端口范围/列表
+  （`hy2://pw@[::1]:443-445`）或带括号的端口列表（`hy2://pw@example.com:443,[445-446]`）会按普通 URL 解析失败，Go 与 Rust 均判无效。
+- 无端口范围/列表时的 `0` 端口无效；`443-`、`-445`、`443--445`、`443-445-446`、`443,-445`、`443,*` 等无效。
+
 ## 生成的配置
 
 - 模板：`assets/data/node_profile_template.yaml`。它就是这份配置的分流规则、DNS、嗅探和规则集。
@@ -35,3 +49,5 @@
 | `lib/providers/node_profile.dart` | `nodeProfileProvider`、`nodeProfileNodesProvider`、`NodeProfileAction`（导入 / 重命名 / 删除） |
 | `lib/views/profiles/nodes.dart` | 节点页与分享链接输入框 |
 | `Config.nodeProfileId` | 「手动节点」配置的 ID |
+| `crates/core/src/share_link_preview.rs` | `parse_hysteria2`、`split_hysteria2_ports`、`hysteria2_ports_valid`：分享链接预览/导入的 Hysteria2 端口拆分与校验 |
+| `mihomo/upstream/common/convert/v.go:391-424` | `splitHysteria2Ports`：Go 分享链接的端口范围/列表拆分 |

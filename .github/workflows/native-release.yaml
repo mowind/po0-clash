@@ -11,26 +11,31 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: native-v<version> tag to publish to (empty only builds)
-        required: false
-        default: ''
+        description: native-v<version> tag to publish; must match versionName and the checked-out commit
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/native-v') }}
 
 jobs:
   version:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.version.outputs.build }}
       tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: version
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -39,21 +44,71 @@ jobs:
           version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' "$gradle")
           build=$(sed -n 's/^val baseVersionCode = \([0-9]*\)/\1/p' "$gradle")
           tag=""
-          if [[ "$GITHUB_REF" == refs/tags/native-v* ]]; then
-            tag=${GITHUB_REF#refs/tags/}
-          elif [[ -n "$INPUT_TAG" ]]; then
-            tag=$INPUT_TAG
-          fi
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              if [[ "$GITHUB_REF" == refs/tags/native-v* ]]; then
+                tag=${GITHUB_REF#refs/tags/}
+              elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+                echo "::error::pushed tag ${GITHUB_REF#refs/tags/} is not native-v<version>"
+                exit 1
+              fi
+              ;;
+            workflow_dispatch)
+              tag=$INPUT_TAG
+              if [[ -z "$tag" ]]; then
+                echo "::error::workflow_dispatch requires a non-empty tag input; push the native branch to build without publishing"
+                exit 1
+              fi
+              if [[ ! "$tag" =~ ^native-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+                echo "::error::tag input $tag is not a native-v<version> tag"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::unsupported event $GITHUB_EVENT_NAME"
+              exit 1
+              ;;
+          esac
           if [[ -n "$tag" && "$tag" != "native-v$version" ]]; then
             echo "::error::tag $tag does not match versionName $version in $gradle"
             exit 1
           fi
+          commit=$(git rev-parse HEAD)
+          if [[ -n "$tag" ]]; then
+            tag_commit=$(git rev-list -n 1 "refs/tags/$tag" 2>/dev/null || true)
+            if [[ -z "$tag_commit" ]]; then
+              echo "::error::tag $tag is not in this checkout; push the tag and select it, or select the tagged commit"
+              exit 1
+            fi
+            if [[ "$tag_commit" != "$commit" ]]; then
+              echo "::error::tag $tag points to $tag_commit, but the checked-out commit is $commit"
+              exit 1
+            fi
+          fi
           [[ -n "$version" && -n "$build" ]] || { echo "::error::cannot read the version from $gradle"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "tag=$tag"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+      - run: bash tool/check_repo_hygiene.sh
+      - run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
+      - run: python3 tool/native_licenses.py --check
 
   ui:
+    needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -61,9 +116,11 @@ jobs:
         working-directory: apps/windows
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 22
           cache: npm
           cache-dependency-path: apps/windows/package-lock.json
       - run: npm ci --no-fund --no-audit
@@ -82,19 +139,23 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - run: git submodule update --init --depth 1 mihomo/upstream
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
-          cache-dependency-path: mihomo/upstream/go.sum
+          go-version-file: mihomo/tsubasa/go.mod
+          cache-dependency-path: |
+            mihomo/tsubasa/go.sum
+            mihomo/upstream/go.sum
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 22
           cache: npm
           cache-dependency-path: apps/windows/package-lock.json
       - run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p po0-core
@@ -104,10 +165,12 @@ jobs:
           WITH_E2E: '1'
           VERSION: ${{ needs.version.outputs.version }}
           BUILD_NUMBER: ${{ needs.version.outputs.build }}
-        run: |
-          apps/macos/scripts/bundle.sh
-          plutil -p apps/macos/dist/po0-clash.app/Contents/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion"
-          lipo -archs apps/macos/dist/po0-clash.app/Contents/MacOS/po0-clash
+        run: apps/macos/scripts/bundle.sh
+      - name: Verify macOS package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+        run: bash scripts/verify-macos-native.sh apps/macos/dist/po0-clash-macos.zip "$VERSION" "$BUILD_NUMBER"
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -127,6 +190,8 @@ jobs:
       NDK_VERSION: 28.2.13676358
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - name: Checkout mihomo
         run: |
           git submodule update --init --depth 1 mihomo/upstream
@@ -137,8 +202,10 @@ jobs:
           java-version: '21'
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
-          cache-dependency-path: mihomo/upstream/go.sum
+          go-version-file: mihomo/tsubasa/go.mod
+          cache-dependency-path: |
+            mihomo/tsubasa/go.sum
+            mihomo/upstream/go.sum
       - name: Android SDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
@@ -146,8 +213,8 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - name: Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           cargo install cargo-ndk --locked
       - uses: Swatinem/rust-cache@v2
@@ -165,6 +232,24 @@ jobs:
           done
           ls -l dist
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "dist/po0-clash-$VERSION-android-arm64-v8a.apk" | grep -E "Signer #1 certificate DN"
+      - name: Verify APKs
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mapfile -t apks < <(find dist -type f -name '*.apk' | sort)
+          test "${#apks[@]}" -eq 3
+          for apk in "${apks[@]}"; do
+            badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk")
+            version_name=$(sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+            if [[ "$version_name" != "$VERSION" ]]; then
+              echo "::error::$apk versionName '$version_name' does not match '$VERSION'"
+              exit 1
+            fi
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+            for legal in LICENSE NOTICE THIRD_PARTY_NOTICES.md mihomo/tsubasa/LICENSE mihomo/tsubasa/NOTICE; do
+              unzip -p "$apk" "assets/licenses/$legal" | cmp -s - "$legal"
+            done
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: android
@@ -190,22 +275,26 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - name: Checkout mihomo
         run: |
           git submodule update --init --depth 1 mihomo/upstream
           git -C mihomo/upstream fetch --depth 1 --tags origin
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
-          cache-dependency-path: mihomo/upstream/go.sum
+          go-version-file: mihomo/tsubasa/go.mod
+          cache-dependency-path: |
+            mihomo/tsubasa/go.sum
+            mihomo/upstream/go.sum
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 22
           cache: npm
           cache-dependency-path: apps/windows/package-lock.json
       - run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
       - uses: Swatinem/rust-cache@v2
       - name: Build
         shell: bash
@@ -220,6 +309,18 @@ jobs:
           mkdir -p ../../dist
           cp ../../target/release/bundle/nsis/*-setup.exe "../../dist/po0-clash-$VERSION-windows-x64-setup.exe"
           ls -l ../../dist
+      - name: Verify installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $installer = Get-ChildItem dist/*-setup.exe | Select-Object -First 1
+          if (-not $installer) { throw 'no installer found' }
+          if ($installer.Length -lt 1MB) { throw "installer is unexpectedly small: $($installer.Length)" }
+          # Tauri NSIS writes the full package version to ProductVersion, so require an exact match.
+          $actual = "$($installer.VersionInfo.ProductVersion)".Trim()
+          node scripts/verify-windows-installer-version.mjs "$actual" "$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -227,14 +328,16 @@ jobs:
           if-no-files-found: error
 
   windows-smoke:
-    needs: windows
+    needs: [windows, version]
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           name: windows
@@ -245,6 +348,12 @@ jobs:
           $installer = Get-ChildItem dist/*-setup.exe | Select-Object -First 1
           $setup = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "installer exited with $($setup.ExitCode)" }
+          if (-not (Test-Path 'C:\Program Files\po0-clash\po0-clash.exe')) { throw 'po0-clash.exe was not installed' }
+          if (-not (Test-Path 'C:\Program Files\po0-clash\mihomo.exe')) { throw 'mihomo.exe was not installed' }
+          foreach ($legal in 'LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','mihomo\tsubasa\LICENSE','mihomo\tsubasa\NOTICE') {
+            $path = Join-Path 'C:\Program Files\po0-clash' $legal
+            if (-not (Test-Path $path -PathType Leaf) -or (Get-Item $path).Length -eq 0) { throw "missing legal file: $path" }
+          }
           $policy = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           New-Item -Path $policy -Force | Out-Null
           New-ItemProperty -Path $policy -Name 'po0-clash.exe' -Value '--remote-debugging-port=9222' -Force | Out-Null
@@ -257,11 +366,17 @@ jobs:
           }
 
   publish:
-    needs: [version, ui, macos, android, android-motion, windows, windows-smoke]
+    needs: [version, checks, ui, macos, android, android-motion, windows, windows-smoke]
     if: needs.version.outputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -275,9 +390,11 @@ jobs:
           assets=(dist/po0-clash-*-android-*.apk dist/po0-clash-*-setup.exe dist/po0-clash-macos.zip)
           cp scripts/install-macos-native.sh dist/install.sh
           cp scripts/install-windows-native.ps1 dist/install.ps1
-          assets+=(dist/install.sh dist/install.ps1 scripts/install-macos-native.sh scripts/install-windows-native.ps1)
-          (cd dist && sha256sum po0-clash-*-android-*.apk po0-clash-*-setup.exe po0-clash-macos.zip) > SHA256SUMS.txt
-          assets+=(SHA256SUMS.txt)
+          assets+=(dist/install.sh dist/install.ps1)
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          (cd dist && sha256sum po0-clash-*-android-*.apk po0-clash-*-setup.exe po0-clash-macos.zip install.sh install.ps1) > dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          assets+=(dist/SHA256SUMS.txt)
           notes=docs/native-release-notes.md
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber

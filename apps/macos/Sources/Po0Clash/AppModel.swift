@@ -101,6 +101,17 @@ final class AppModel: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var acceptsLinks = false
     private var pendingLinks: [URL] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private let primarySystemDNS = PrimarySystemDNSController(
+        storePath: AppPaths.primarySystemDNSRecordPath,
+        serviceNameResolver: { NetworkServiceProbe.serviceName(forID: $0) }
+    )
+    private lazy var systemDNSAutoSwitch = SystemDNSAutoSwitch(
+        serviceProvider: { NetworkServiceProbe.primary() },
+        reconcile: { [weak self] active, service in
+            self?.primarySystemDNS.reconcile(active: active, service: service)
+        }
+    )
 
     private static let tunDenied = String(
         localized: "TUN was not authorized, so po0-clash keeps using the system proxy."
@@ -119,6 +130,7 @@ final class AppModel: ObservableObject {
     }
 
     func launch(atLogin: Bool) {
+        observeWorkspace()
         Task {
             do {
                 let options = try await background { try AppPaths.coreOptions() }
@@ -168,7 +180,12 @@ final class AppModel: ObservableObject {
 
     func shutdown(then done: @escaping () -> Void) {
         logger.notice("shutting down")
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers = []
         network.stop()
+        primarySystemDNS.stop()
         trafficTimer?.invalidate()
         trafficTimer = nil
         refreshTask?.cancel()
@@ -602,18 +619,29 @@ final class AppModel: ObservableObject {
     private func saveAppSettings() async {
         defer { settingsSaveTask = nil }
         guard let client else { return }
-        while let next = pendingSettings {
-            pendingSettings = nil
-            let revision = settingsRevision
-            do {
-                try await client.setAppSettings(next)
-            } catch {
-                notice = describe(error)
-            }
-            if pendingSettings == nil, let actual = try? await client.appSettings(), revision == settingsRevision {
-                if appSettings != actual { appSettings = actual }
-            }
-        }
+        await SettingsSaveDrainer.drain(
+            takePending: { () -> AppSettings? in
+                guard let next = pendingSettings else { return nil }
+                pendingSettings = nil
+                return next
+            },
+            save: { (next: AppSettings) async in
+                let revision = settingsRevision
+                do {
+                    try await client.setAppSettings(next)
+                } catch {
+                    notice = describe(error)
+                }
+                if pendingSettings == nil, let actual = try? await client.appSettings(), revision == settingsRevision {
+                    if appSettings != actual { appSettings = actual }
+                }
+            },
+            afterDrain: {
+                updatePrimarySystemDNS()
+                _ = try? await background { AppPaths.tightenPrivatePermissions() }
+            },
+            hasPending: { pendingSettings != nil }
+        )
     }
 
     /// macOS reads an app's language at launch, so one saved by the page reaches the menu on the next start.
@@ -625,6 +653,8 @@ final class AppModel: ObservableObject {
         if settings.language != appSettings?.language { AppLanguage.store(settings.language) }
         let next = (try? await client.appSettings()) ?? settings
         if appSettings != next { appSettings = next }
+        updatePrimarySystemDNS()
+        _ = try? await background { AppPaths.tightenPrivatePermissions() }
     }
 
     private func refreshAppSettings() async {
@@ -673,6 +703,10 @@ final class AppModel: ObservableObject {
     }
 
     private func handleNetworkChange(_ client: CoreClient) {
+        if let service = NetworkServiceProbe.primary() {
+            logger.notice("network change on \(service.interfaceName, privacy: .public)")
+        }
+        updatePrimarySystemDNS()
         invalidateExitIp()
         if menuVisible {
             refreshExitIp()
@@ -680,6 +714,39 @@ final class AppModel: ObservableObject {
             exitIpDirty = true
         }
         Task { try? await client.networkChanged() }
+    }
+
+    private func updatePrimarySystemDNS() {
+        guard let client else {
+            systemDNSAutoSwitch.deactivate()
+            return
+        }
+        let running = isRunning
+        let usesTun = status?.routeMode == .tun
+        systemDNSAutoSwitch.refresh(running: running, usesTun: usesTun) {
+            let options = try await client.engineOptions()
+            return options.autoSetSystemDns
+        }
+    }
+
+    func engineOptionsDidChange() {
+        statusEpoch &+= 1
+        statusDirty = true
+        scheduleRefresh()
+        updatePrimarySystemDNS()
+    }
+
+    private func observeWorkspace() {
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.network.suspend() }
+        })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.network.resume()
+            }
+        })
     }
 
     private func updateMonitorActiveState() {
@@ -749,6 +816,7 @@ final class AppModel: ObservableObject {
 
     func refreshAll() async {
         await refreshAppSettings()
+        _ = try? await background { AppPaths.tightenPrivatePermissions() }
         guard client != nil else { return }
         forceFullRefresh = true
         statusEpoch &+= 1
@@ -844,6 +912,7 @@ final class AppModel: ObservableObject {
         if status != next { status = next }
         updateTrafficActiveState()
         updateTrafficTimer()
+        updatePrimarySystemDNS()
         if changed || proxyPort == nil || lastPortRevision != settingsRevision || lastPortGroupsEpoch != groupsEpoch {
             let revision = settingsRevision
             let groupsAtStart = groupsEpoch

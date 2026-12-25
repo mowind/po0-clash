@@ -20,6 +20,7 @@ mod profiles;
 mod resources;
 mod script;
 mod settings;
+mod share_link_preview;
 mod update;
 mod util;
 mod webdav;
@@ -42,9 +43,10 @@ pub use error::{CoreError, Result};
 pub use ip_quality::{IpQuality, IpQualityLevel, IpQualitySource, IpType};
 pub use model::*;
 pub use options::*;
+pub use share_link_preview::*;
 
 use backup::Backup;
-use engine::{Engine, Runtime, Session, sysdns, sysproxy};
+use engine::{Engine, Runtime, Session};
 use logfile::LogFile;
 use profiles::Content;
 use settings::{EntryRecord, ProfileRecord, Settings, Store};
@@ -135,6 +137,7 @@ pub struct Core {
     delays: delay::Delays,
     content_revisions: Mutex<BTreeMap<String, u64>>,
     whitelist_ops: Mutex<()>,
+    geo_ops: Mutex<()>,
     config_generation: AtomicU64,
     network_generation: AtomicU64,
 }
@@ -159,7 +162,10 @@ impl Core {
         let paths = Paths::new(&data_dir);
         for dir in [&data_dir, &paths.profiles, &paths.home, &paths.run] {
             fs::create_dir_all(dir)?;
+            util::tighten_dir(dir)?;
         }
+        fs::create_dir_all(data_dir.join("logs"))?;
+        util::tighten_dir(&data_dir.join("logs"))?;
         logfile::init(data_dir.join("logs").join("core.log"));
         logfile::info(format!(
             "core {} starting, app {} on {:?}",
@@ -233,6 +239,7 @@ impl Core {
                 delays: delay::Delays::new(),
                 content_revisions: Mutex::new(BTreeMap::new()),
                 whitelist_ops: Mutex::new(()),
+                geo_ops: Mutex::new(()),
                 config_generation: AtomicU64::new(0),
                 network_generation: AtomicU64::new(0),
                 paths,
@@ -468,27 +475,33 @@ impl Core {
         let ready = engine::wait_ready(&session, &rendered, &self.mihomo_log).and_then(|()| {
             self.apply_selections(&session, &profile.selections);
             if self.platform != Platform::Android && settings.route_mode == RouteMode::SystemProxy {
-                sysproxy::set(session.runtime.mixed_port, &settings.options.bypass_domains)
-                    .map_err(|error| {
-                        CoreError::Engine(format!("cannot set the system proxy: {error}"))
-                    })?;
-                session.system_proxy.store(true, Ordering::SeqCst);
-            }
-            if self.patches_system_dns(&settings) {
-                *lock(&session.system_dns) = sysdns::apply();
+                engine::start_system_proxy(
+                    &session,
+                    &self.paths.run,
+                    session.runtime.mixed_port,
+                    &settings.options.bypass_domains,
+                )?;
             }
             Ok(())
         });
         if let Err(error) = ready {
             if let Err(stop_error) = session.runner.stop() {
-                engine::save_record(&self.paths.run, &session);
+                let save_error = engine::save_record(&self.paths.run, &session).err();
                 self.engine.install(session);
-                return Err(CoreError::Engine(format!("{error}; {stop_error}")));
+                let mut detail = format!("{error}; {stop_error}");
+                if let Some(save_error) = save_error {
+                    detail.push_str(&format!("; {save_error}"));
+                }
+                return Err(CoreError::Engine(detail));
             }
-            session.release(&self.paths.run);
+            if let Err(restore_error) = session.release(&self.paths.run) {
+                return Err(CoreError::Engine(format!("{error}; {restore_error}")));
+            }
             return Err(error);
         }
-        engine::save_record(&self.paths.run, &session);
+        if let Err(error) = engine::save_record(&self.paths.run, &session) {
+            logfile::warn(format!("cannot save the session record: {error}"));
+        }
         self.apply_settings(&settings);
         session.watch(&self.engine.monitor);
         self.engine.install(session.clone());
@@ -612,7 +625,7 @@ impl Core {
             self.engine
                 .set_state(EngineState::Failed(error.to_string()));
         })?;
-        session.release(&self.paths.run);
+        session.release(&self.paths.run)?;
         self.engine.take();
         Ok(())
     }
@@ -1040,12 +1053,6 @@ impl Core {
         }
         *revisions.entry(id.to_owned()).or_default() += 1;
         Ok(true)
-    }
-
-    fn patches_system_dns(&self, settings: &Settings) -> bool {
-        self.platform == Platform::MacOs
-            && settings.route_mode == RouteMode::Tun
-            && settings.options.auto_set_system_dns
     }
 
     fn reload_if_current(&self, id: &str) -> Result<bool> {
@@ -1516,7 +1523,7 @@ impl Core {
     }
 
     pub fn import_links(&self, text: String) -> Result<ImportResult> {
-        let links = profiles::extract_links(&text);
+        let links = share_link_preview::valid_share_links(&text);
         if links.is_empty() {
             return Err(CoreError::Invalid("no share links found".into()));
         }
@@ -2069,6 +2076,13 @@ impl Core {
             .unwrap_or_default()
     }
 
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        self.engine
+            .session()
+            .map(|_| self.engine.monitor.telemetry_snapshot())
+            .unwrap_or_default()
+    }
+
     pub fn traffic_history(&self) -> Vec<Traffic> {
         self.engine
             .session()
@@ -2226,6 +2240,15 @@ impl Core {
     /// A running engine updates the databases it uses and reloads them; otherwise all four are downloaded for the
     /// next start.
     pub fn update_geo(&self) -> Result<()> {
+        let _ops = match self.geo_ops.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(CoreError::Invalid(
+                    "a geo database update is already running".into(),
+                ));
+            }
+            Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+        };
         if let Some(session) = self.engine.session() {
             session
                 .controller()
@@ -2234,8 +2257,14 @@ impl Core {
         }
         let home = self.mihomo_home();
         let urls = self.store.read(|s| s.options.geox_url.clone());
+        let mut downloads = Vec::new();
         for (name, url) in resources::geo_targets(&home, &urls) {
-            let bytes = profiles::download(&url, None)?;
+            let bytes = profiles::download(&url, None)
+                .map_err(|error| CoreError::Network(format!("Geo database {name}: {error}")))?;
+            profiles::validate_geo_file(&name, &bytes)?;
+            downloads.push((name, bytes));
+        }
+        for (name, bytes) in downloads {
             util::write_atomic(&home.join(&name), &bytes)?;
             logfile::info(format!("downloaded {name}"));
         }
@@ -2401,15 +2430,9 @@ impl Core {
         self.network_generation.fetch_add(1, Ordering::SeqCst);
         let controller = {
             let _ops = lock(&self.engine.ops);
-            self.engine.session().map(|session| {
-                if self.patches_system_dns(&self.store.get()) {
-                    let mut saved = lock(&session.system_dns);
-                    *saved = sysdns::refresh(saved.take());
-                    drop(saved);
-                    engine::save_record(&self.paths.run, &session);
-                }
-                session.controller().clone()
-            })
+            self.engine
+                .session()
+                .map(|session| session.controller().clone())
         };
         if let Some(controller) = controller
             && let Err(error) = controller.json("POST", "/network", None)

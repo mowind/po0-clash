@@ -159,4 +159,37 @@ mod tests {
             assert_eq!(parse(route), Err(InvalidRoute), "{route:?}");
         }
     }
+
+    #[test]
+    fn po0_fallback_is_direct_except_windows_tun_and_never_for_other_hosts() {
+        let proxy = "PROXY u:p@127.0.0.1:1";
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Android] {
+            for mode in [RouteMode::SystemProxy, RouteMode::Tun] {
+                let route = RequestRoute::listener(proxy.into(), platform, mode);
+                let expected = if platform == Platform::Windows && mode == RouteMode::Tun {
+                    proxy.to_string()
+                } else {
+                    format!("{proxy}; DIRECT")
+                };
+                for host in PO0_HOSTS {
+                    let url = format!("https://{host}/api/firewall/pgnfw_x");
+                    assert_eq!(
+                        route.for_url(&url),
+                        expected,
+                        "{platform:?} {mode:?} {host}"
+                    );
+                }
+            }
+        }
+        let route = RequestRoute::listener(proxy.into(), Platform::MacOs, RouteMode::SystemProxy);
+        assert_eq!(route.for_url("https://www.guguyun.com/f/whitelist"), proxy);
+        assert_eq!(
+            route.for_url("https://example.com/api/firewall/pgnfw_x"),
+            proxy
+        );
+        assert_eq!(
+            RequestRoute::Direct.for_url("https://example.com"),
+            "DIRECT"
+        );
+    }
 }

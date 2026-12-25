@@ -351,6 +351,19 @@
         <item quantity="many">Импортировано %d узлов</item>
         <item quantity="other">Импортировано %d узла</item>
     </plurals>
+    <string name="share_link_preview_title">Проверить ссылки</string>
+    <string name="share_link_preview_summary">Найдено ссылок: %1$d. Проверьте их перед импортом.</string>
+    <string name="share_link_preview_warnings">Требуют внимания: %1$d</string>
+    <string name="share_link_preview_from_base64">Декодировано из base64-подписки.</string>
+    <string name="share_link_preview_none">Ссылки не найдены</string>
+    <string name="share_link_preview_secret_notice">Пароли и ключи не показываются.</string>
+    <string name="share_link_preview_import">Импортировать ссылки</string>
+    <string name="share_link_preview_unnamed">Узел без названия</string>
+    <string name="share_link_preview_unknown">Неизвестно</string>
+    <string name="share_link_preview_no_tls">Без TLS</string>
+    <string name="share_link_preview_skip_verify">Проверка сертификата отключена</string>
+    <string name="share_link_preview_no_sni">SNI не задан</string>
+    <string name="share_link_preview_unparsed">Не удалось прочитать поля</string>
     <plurals name="whitelist_summary">
         <item quantity="one">%1$d из %2$d в белом списке</item>
         <item quantity="few">%1$d из %2$d в белом списке</item>

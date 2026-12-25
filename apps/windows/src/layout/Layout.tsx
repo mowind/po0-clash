@@ -33,7 +33,9 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { useSnapshot } from 'valtio';
 import { BaseDialog } from '../base';
 import { invoke, os, win } from '../ipc';
-import { formatBytes, t } from '../lib/i18n.js';
+import { formatBytes, formatElapsed, t } from '../lib/i18n.js';
+import { connectionPhase } from '../lib/connection-status';
+import { useNow } from '../lib/use-now';
 import { app, dismissNotice, type PageId } from '../state/core';
 import { settings, updateSettings } from '../state/settings';
 import { update } from '../state/update';
@@ -128,18 +130,37 @@ function NavItem({ id, icon, selected }: { id: PageId; icon: ReactNode; selected
 }
 
 function SidebarTelemetry() {
-  const { traffic, status } = useSnapshot(app);
+  const { traffic, status, busy, connectedAt } = useSnapshot(app);
   const up = formatBytes(traffic.up);
   const down = formatBytes(traffic.down);
   const nodeName = status?.currentNode || 'po0-clash';
+  const phase = connectionPhase(status, !!busy.engine);
+  const now = useNow(phase === 'connected');
+  const stateLabel = phase === 'connected' ? t('status.running') : phase === 'connecting' ? t('status.starting') : t('status.stopped');
   return (
     <Box sx={{ px: 1.5, py: 1, display: 'flex', flexDirection: 'column', gap: 0.25 }}>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0, px: 0.75, py: 0.25, borderRadius: 99, border: 1, borderColor: 'divider', bgcolor: 'action.hover' }}>
+        <Box sx={{ width: 6, height: 6, borderRadius: '50%', flexShrink: 0, bgcolor: phase === 'connected' ? 'success.main' : phase === 'connecting' ? 'warning.main' : 'text.disabled' }} />
+        <Typography noWrap sx={{ fontSize: 11, lineHeight: '17px', fontWeight: 500, flex: 1 }}>
+          {stateLabel}
+        </Typography>
+        {phase === 'connected' && (
+          <Typography noWrap sx={{ fontSize: 11, lineHeight: '17px', color: 'text.secondary', fontVariantNumeric: 'tabular-nums' }}>
+            {formatElapsed(now - (connectedAt ?? now))}
+          </Typography>
+        )}
+      </Box>
       <Typography noWrap sx={{ fontSize: 11, lineHeight: '17px', fontWeight: 500, color: 'text.secondary' }}>
         {nodeName}
       </Typography>
-      <Typography noWrap sx={{ fontSize: 11, lineHeight: '17px', color: 'text.secondary', opacity: 0.8 }}>
-        {`↑ ${up}/s  ↓ ${down}/s`}
-      </Typography>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+        <Typography noWrap sx={{ fontSize: 11, lineHeight: '17px', color: 'text.secondary', opacity: 0.8 }}>
+          {'↑ ' + up + '/s'}
+        </Typography>
+        <Typography noWrap sx={{ fontSize: 11, lineHeight: '17px', color: 'text.secondary', opacity: 0.8 }}>
+          {'↓ ' + down + '/s'}
+        </Typography>
+      </Box>
     </Box>
   );
 }

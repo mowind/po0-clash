@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -33,14 +34,30 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (it.resultCode == RESULT_OK) startVpn()
+    private var pendingConnectAfterConsent = false
+    private var pendingConnectAt = 0L
+    private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val outcome = classifyVpnConsent(
+            result.resultCode,
+            pendingConnectAfterConsent,
+            SystemClock.elapsedRealtime() - pendingConnectAt,
+        )
+        pendingConnectAfterConsent = false
+        pendingConnectAt = 0L
+        when (outcome) {
+            VpnConsentOutcome.START -> startVpn()
+            VpnConsentOutcome.REPORT_DENIED -> (application as Po0App).engine?.vpnError?.value =
+                getString(R.string.error_vpn_permission)
+            VpnConsentOutcome.IGNORE -> Unit
+        }
     }
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        pendingConnectAfterConsent = savedInstanceState?.getBoolean(PENDING_CONNECT) == true
+        pendingConnectAt = savedInstanceState?.getLong(PENDING_CONNECT_AT) ?: 0L
         val app = application as Po0App
         setContent {
             val settings = app.engine?.appSettings?.collectAsStateWithLifecycle()
@@ -53,8 +70,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (savedInstanceState == null) {
-            handle(intent)
-            if (app.engine?.mayAutoConnect() == true) connect()
+            if (intent?.action == ACTION_CONNECT) {
+                connect()
+            } else if (app.engine?.mayAutoConnect() == true) {
+                connect()
+            }
         }
         app.engine?.let { engine ->
             lifecycleScope.launch {
@@ -69,6 +89,12 @@ class MainActivity : ComponentActivity() {
         super.attachBaseContext(Language.wrap(newBase, newBase.engine?.appSettings?.value?.language))
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(PENDING_CONNECT, pendingConnectAfterConsent)
+        outState.putLong(PENDING_CONNECT_AT, pendingConnectAt)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handle(intent)
@@ -79,8 +105,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connect() {
+        if (pendingConnectAfterConsent) {
+            if (isVpnConsentFresh(true, SystemClock.elapsedRealtime() - pendingConnectAt)) return
+            pendingConnectAfterConsent = false
+            pendingConnectAt = 0L
+        }
+        (application as Po0App).engine?.vpnError?.value = null
         val request = VpnService.prepare(this)
-        if (request != null) vpnPermission.launch(request) else startVpn()
+        if (request != null) {
+            pendingConnectAfterConsent = true
+            pendingConnectAt = SystemClock.elapsedRealtime()
+            vpnPermission.launch(request)
+        } else {
+            startVpn()
+        }
     }
 
     private fun startVpn() {
@@ -94,6 +132,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val PENDING_CONNECT = "pending_connect_after_consent"
+        private const val PENDING_CONNECT_AT = "pending_connect_at"
         const val ACTION_CONNECT = "io.github.yuuukicreation.po0clash.CONNECT"
     }
 }

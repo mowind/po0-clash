@@ -1,0 +1,1177 @@
+{
+  "version": 1,
+  "description": "Shared tsubasa share-link naming fixture: Rust links::names and Go convert.ConvertsV2Ray must produce exactly these names per input line (null = link skipped).",
+  "preview_cases": [
+    {
+      "id": "tls-layer-semantics",
+      "links": [
+        "tsubasa://pw@example.com:15300#defaults",
+        "tsubasa://pw@example.com:15300?transport=tcp&sni=edge.example#tcp-sni",
+        "tsubasa://pw@example.com:15300?transport=tcp&sni=edge.example&insecure=1#tcp-insecure",
+        "tsubasa://pw@example.com:15300?transport=tcp#tcp-no-sni",
+        "tsubasa://pw@example.com:15300?sni=edge.example&insecure=1#udp-sni",
+        "tsubasa://pw@example.com:15300?transport=auto&sni=edge.example#auto-sni",
+        "tsubasa://pw@example.com:15300?transport=faketcp&sni=edge.example&look=tls#faketcp-look",
+        "tsubasa://pw@example.com:15300?transport=tcp&sni=edge.example&look=tls#tcp-look",
+        "tsubasa://pw@example.com:15300?look=quic&sni=edge.example#udp-look",
+        "tsubasa://pw@example.com:15300?transport=auto&look=quic&sni=edge.example#auto-look",
+        "tsubasa://pw@example.com:15300?transport=faketcp-auto&sni=edge.example#faketcp-auto-sni",
+        "tsubasa://pw@example.com:15300?transport=tcp&sni=edge.example&obfs=quic#tcp-obfs-sni"
+      ],
+      "items": [
+        {
+          "valid": true,
+          "name": "defaults",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "tcp-sni",
+          "transport": "tcp",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "",
+          "tls": true,
+          "risks": []
+        },
+        {
+          "valid": true,
+          "name": "tcp-insecure",
+          "transport": "tcp",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "",
+          "tls": true,
+          "risks": [
+            "SKIPPED_CERT_CHECK"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "tcp-no-sni",
+          "transport": "tcp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "udp-sni",
+          "transport": "udp",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "auto-sni",
+          "transport": "auto",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "",
+          "tls": true,
+          "risks": []
+        },
+        {
+          "valid": true,
+          "name": "faketcp-look",
+          "transport": "faketcp",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "tls",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "tcp-look",
+          "transport": "tcp",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "tls",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "udp-look",
+          "transport": "udp",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "quic",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "auto-look",
+          "transport": "auto",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "quic",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "faketcp-auto-sni",
+          "transport": "faketcp-auto",
+          "sni": "edge.example",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "tcp-obfs-sni",
+          "transport": "tcp",
+          "sni": "edge.example",
+          "obfs": "quic",
+          "look": "",
+          "tls": true,
+          "risks": []
+        }
+      ]
+    },
+    {
+      "id": "obfs-layer-semantics",
+      "links": [
+        "tsubasa://pw@example.com:15300?obfs=plain#obfs-plain",
+        "tsubasa://pw@example.com:15300?obfs=true#obfs-true",
+        "tsubasa://pw@example.com:15300?obfs=1#obfs-one",
+        "tsubasa://pw@example.com:15300?obfs=tls#obfs-tls",
+        "tsubasa://pw@example.com:15300?obfs=quic&obfs-prefix=quic#obfs-quic",
+        "tsubasa://pw@example.com:15300?obfs=dtls#obfs-dtls",
+        "tsubasa://pw@example.com:15300?obfs=plain&obfs-prefix=tls#obfs-plain-prefix-tls",
+        "tsubasa://pw@example.com:15300?obfs=true&obfs-prefix=quic#obfs-true-prefix-quic",
+        "tsubasa://pw@example.com:15300?obfs-prefix=quic#obfs-prefix-only",
+        "tsubasa://pw@example.com:15300?obfs=none&obfs-prefix=tls#obfs-none-prefix-tls",
+        "tsubasa://pw@example.com:15300?obfs=false#obfs-false",
+        "tsubasa://pw@example.com:15300?transport=tcp&sni=edge.example&obfs=plain&insecure=1#tcp-obfs-insecure"
+      ],
+      "items": [
+        {
+          "valid": true,
+          "name": "obfs-plain",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "plain",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-true",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "plain",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-one",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "plain",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-tls",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "tls",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-quic",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "quic",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-dtls",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "dtls",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-plain-prefix-tls",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "tls",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-true-prefix-quic",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "quic",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-prefix-only",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-none-prefix-tls",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "obfs-false",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "tcp-obfs-insecure",
+          "transport": "tcp",
+          "sni": "edge.example",
+          "obfs": "plain",
+          "look": "",
+          "tls": true,
+          "risks": [
+            "SKIPPED_CERT_CHECK"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "invalid-and-name-consistency",
+      "links": [
+        "tsubasa://pw@h:1?transport=udp#A",
+        "tsubasa://pw@h:1?transport=quic#A",
+        "tsubasa://pw@h:1?transport=tcp#A",
+        "tsubasa://pw@h:1?transport=nope#A",
+        "tsubasa://pw@h:1?transport=auto#A",
+        "tsubasa://pw@h:1?look=quic#badlook",
+        "tsubasa://pw@h:1?obfs=xor#badobfs",
+        "tsubasa://pw@h:1#%E6%9D%B1%E4%BA%AC",
+        "tsubasa://pw@h:1?transport=tcp&sni=a&look=quic#oops"
+      ],
+      "items": [
+        {
+          "valid": true,
+          "name": "A",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": false,
+          "name": "",
+          "transport": "",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "UNPARSED"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "A-01",
+          "transport": "tcp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": false,
+          "name": "",
+          "transport": "",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "UNPARSED"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "A-02",
+          "transport": "auto",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": false,
+          "name": "",
+          "transport": "",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "UNPARSED"
+          ]
+        },
+        {
+          "valid": false,
+          "name": "",
+          "transport": "",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "UNPARSED"
+          ]
+        },
+        {
+          "valid": true,
+          "name": "東京",
+          "transport": "udp",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "NO_TLS"
+          ]
+        },
+        {
+          "valid": false,
+          "name": "",
+          "transport": "",
+          "sni": "",
+          "obfs": "",
+          "look": "",
+          "tls": false,
+          "risks": [
+            "UNPARSED"
+          ]
+        }
+      ]
+    }
+  ],
+  "hysteria2_port_cases": [
+    {
+      "id": "ranges-and-lists",
+      "links": [
+        "hysteria2://pw@example.com:443-445#hop-range",
+        "hy2://pw@example.com:443,5000-6000/path?insecure=1#hop-list",
+        "hy2://pw@example.com:5000-6000?x=1#range-first",
+        "hy2://pw@example.com:443,,445#empty-segments",
+        "hy2://pw@example.com:443, 445#space-list",
+        "hy2://pw@example.com#default-port",
+        "hy2://pw@example.com:443-445#dup",
+        "hysteria2://pw@example.com:5000-6000#dup"
+      ],
+      "items": [
+        {
+          "valid": true,
+          "name": "hop-range",
+          "host": "example.com",
+          "port": "443",
+          "ports": "443-445"
+        },
+        {
+          "valid": true,
+          "name": "hop-list",
+          "host": "example.com",
+          "port": "443",
+          "ports": "443,5000-6000"
+        },
+        {
+          "valid": true,
+          "name": "range-first",
+          "host": "example.com",
+          "port": "5000",
+          "ports": "5000-6000"
+        },
+        {
+          "valid": true,
+          "name": "empty-segments",
+          "host": "example.com",
+          "port": "443",
+          "ports": "443,,445"
+        },
+        {
+          "valid": true,
+          "name": "space-list",
+          "host": "example.com",
+          "port": "443",
+          "ports": "443, 445"
+        },
+        {
+          "valid": true,
+          "name": "default-port",
+          "host": "example.com",
+          "port": "443",
+          "ports": ""
+        },
+        {
+          "valid": true,
+          "name": "dup",
+          "host": "example.com",
+          "port": "443",
+          "ports": "443-445"
+        },
+        {
+          "valid": true,
+          "name": "dup-01",
+          "host": "example.com",
+          "port": "5000",
+          "ports": "5000-6000"
+        }
+      ]
+    },
+    {
+      "id": "invalid-ranges-and-ports",
+      "links": [
+        "hy2://pw@example.com:443-445-446#triple-dash",
+        "hy2://pw@example.com:443-#trailing-dash",
+        "hy2://pw@example.com:-445#leading-dash",
+        "hy2://pw@example.com:443,-445#list-dash",
+        "hy2://pw@example.com:443,*#list-star",
+        "hy2://pw@example.com:abc#nonnumeric",
+        "hy2://pw@example.com:0#zero-port",
+        "hy2://pw@[::1]:443-445#ipv6-range",
+        "hy2://pw@example.com:443-445-?x=1#bad-run",
+        "hy2://pw@example.com:443,[445-446]#bracket-range"
+      ],
+      "items": [
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        },
+        {
+          "valid": false,
+          "name": "",
+          "host": "",
+          "port": "",
+          "ports": ""
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "basic-defaults",
+      "links": [
+        "tsubasa://pw@example.com:15300#Tokyo",
+        "tsubasa://pw@1.2.3.4:15300",
+        "tsubasa://pw@[::1]:15300",
+        "tsubasa://pw@example.com:15300#",
+        "tsubasa://pw@example.com:15300#Tokyo"
+      ],
+      "names": [
+        "Tokyo",
+        "1.2.3.4:15300",
+        "::1:15300",
+        "example.com:15300",
+        "Tokyo-01"
+      ]
+    },
+    {
+      "id": "invalid-transport-does-not-reserve-a-name",
+      "links": [
+        "tsubasa://pw@example.com:15300?transport=quic#A",
+        "tsubasa://pw@example.com:15300#A",
+        "tsubasa://pw@example.com:15300#A",
+        "tsubasa://pw@example.com:15300?transport=nope#A",
+        "tsubasa://pw@example.com:15300#A"
+      ],
+      "names": [
+        null,
+        "A",
+        "A-01",
+        null,
+        "A-02"
+      ]
+    },
+    {
+      "id": "transports-valid",
+      "links": [
+        "tsubasa://pw@h.example:1?transport=udp#t-udp",
+        "tsubasa://pw@h.example:1?transport=tcp#t-tcp",
+        "tsubasa://pw@h.example:1?transport=auto#t-auto",
+        "tsubasa://pw@h.example:1?transport=faketcp#t-faketcp",
+        "tsubasa://pw@h.example:1?transport=faketcp-auto#t-faketcp-auto",
+        "tsubasa://pw@h.example:1?transport=TCP#t-upper"
+      ],
+      "names": [
+        "t-udp",
+        "t-tcp",
+        "t-auto",
+        "t-faketcp",
+        "t-faketcp-auto",
+        "t-upper"
+      ]
+    },
+    {
+      "id": "transports-invalid",
+      "links": [
+        "tsubasa://pw@h.example:1?transport=quic#bad1",
+        "tsubasa://pw@h.example:1?transport=foo#bad2",
+        "tsubasa://pw@h.example:1?transport=#bad3",
+        "tsubasa://pw@h.example:1?transport=%20#bad4"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "look-valid",
+      "links": [
+        "tsubasa://pw@h.example:1?transport=tcp&look=tls&sni=a#look1",
+        "tsubasa://pw@h.example:1?transport=faketcp&look=tls&sni=a#look2",
+        "tsubasa://pw@h.example:1?transport=udp&look=quic&sni=a#look3",
+        "tsubasa://pw@h.example:1?transport=auto&look=quic&sni=a#look4",
+        "tsubasa://pw@h.example:1?transport=faketcp-auto&look=quic&sni=a#look5",
+        "tsubasa://pw@h.example:1?look=quic&sni=a#look6",
+        "tsubasa://pw@h.example:1?look=none#look7"
+      ],
+      "names": [
+        "look1",
+        "look2",
+        "look3",
+        "look4",
+        "look5",
+        "look6",
+        "look7"
+      ]
+    },
+    {
+      "id": "look-invalid",
+      "links": [
+        "tsubasa://pw@h.example:1?transport=tcp&look=quic&sni=a#badlook1",
+        "tsubasa://pw@h.example:1?transport=udp&look=tls&sni=a#badlook2",
+        "tsubasa://pw@h.example:1?transport=udp&look=quic#badlook3",
+        "tsubasa://pw@h.example:1?transport=udp&look=quic&sni=%20#badlook4",
+        "tsubasa://pw@h.example:1?transport=udp&look=quic&sni=a&obfs=tls#badlook5",
+        "tsubasa://pw@h.example:1?look=bogus&sni=a#badlook6"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "obfs-valid",
+      "links": [
+        "tsubasa://pw@h.example:1?obfs=tls#o1",
+        "tsubasa://pw@h.example:1?obfs=quic#o2",
+        "tsubasa://pw@h.example:1?obfs=dtls#o3",
+        "tsubasa://pw@h.example:1?obfs=plain#o4",
+        "tsubasa://pw@h.example:1?obfs=true#o5",
+        "tsubasa://pw@h.example:1?obfs=1#o6",
+        "tsubasa://pw@h.example:1?obfs=plain&obfs-prefix=quic#o7",
+        "tsubasa://pw@h.example:1?obfs=tls&obfs-prefix=tls#o8",
+        "tsubasa://pw@h.example:1?obfs=quic&obfs-prefix=quic#o9",
+        "tsubasa://pw@h.example:1?obfs=dtls&obfs-prefix=dtls#o10",
+        "tsubasa://pw@h.example:1?obfs-prefix=quic#o11",
+        "tsubasa://pw@h.example:1?obfs=none#o12",
+        "tsubasa://pw@h.example:1?obfs=0#o13",
+        "tsubasa://pw@h.example:1?obfs=false#o14"
+      ],
+      "names": [
+        "o1",
+        "o2",
+        "o3",
+        "o4",
+        "o5",
+        "o6",
+        "o7",
+        "o8",
+        "o9",
+        "o10",
+        "o11",
+        "o12",
+        "o13",
+        "o14"
+      ]
+    },
+    {
+      "id": "obfs-invalid",
+      "links": [
+        "tsubasa://pw@h.example:1?obfs=xor#ob1",
+        "tsubasa://pw@h.example:1?obfs=tls&obfs-prefix=none#ob2",
+        "tsubasa://pw@h.example:1?obfs=quic&obfs-prefix=tls#ob3",
+        "tsubasa://pw@h.example:1?obfs=plain&obfs-prefix=foo#ob4",
+        "tsubasa://pw@h.example:1?obfs-prefix=foo#ob5"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "via-rules",
+      "links": [
+        "tsubasa://pw@h.example:1?transport=udp&via=x:1#v1",
+        "tsubasa://pw@h.example:1?transport=faketcp-auto&via=x:1#v2",
+        "tsubasa://pw@h.example:1?transport=faketcp&via=x:1#v3",
+        "tsubasa://pw@h.example:1?via=%20#v4",
+        "tsubasa://pw@h.example:1?transport=tcp&via=x:1#v5",
+        "tsubasa://pw@h.example:1?transport=auto&via=x:1#v6",
+        "tsubasa://pw@h.example:1?via=#v7"
+      ],
+      "names": [
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "window-valid",
+      "links": [
+        "tsubasa://pw@h:1?stream-window=0#w1",
+        "tsubasa://pw@h:1?stream-window=8#w2",
+        "tsubasa://pw@h:1?stream-window=8k#w3",
+        "tsubasa://pw@h:1?stream-window=1K#w4",
+        "tsubasa://pw@h:1?stream-window=1M#w5",
+        "tsubasa://pw@h:1?stream-window=512M#w6",
+        "tsubasa://pw@h:1?conn-window=536870912#w7",
+        "tsubasa://pw@h:1?conn-window=512m#w8",
+        "tsubasa://pw@h:1?stream-window=0k#w9"
+      ],
+      "names": [
+        "w1",
+        "w2",
+        "w3",
+        "w4",
+        "w5",
+        "w6",
+        "w7",
+        "w8",
+        "w9"
+      ]
+    },
+    {
+      "id": "window-invalid",
+      "links": [
+        "tsubasa://pw@h:1?stream-window=7#bw1",
+        "tsubasa://pw@h:1?stream-window=1#bw2",
+        "tsubasa://pw@h:1?stream-window=536870913#bw3",
+        "tsubasa://pw@h:1?stream-window=1G#bw4",
+        "tsubasa://pw@h:1?stream-window=-1#bw5",
+        "tsubasa://pw@h:1?stream-window=abc#bw6",
+        "tsubasa://pw@h:1?stream-window=8x#bw7",
+        "tsubasa://pw@h:1?stream-window=8.5#bw8",
+        "tsubasa://pw@h:1?stream-window=#bw9",
+        "tsubasa://pw@h:1?stream-window=%20#bw10",
+        "tsubasa://pw@h:1?conn-window=4#bw11"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "numeric-invalid",
+      "links": [
+        "tsubasa://pw@h:1?tcp-port=0#n1",
+        "tsubasa://pw@h:1?tcp-port=65536#n2",
+        "tsubasa://pw@h:1?tcp-port=abc#n3",
+        "tsubasa://pw@h:1?paths=0#n4",
+        "tsubasa://pw@h:1?failover=0#n5",
+        "tsubasa://pw@h:1?reorder-hold=-1#n6",
+        "tsubasa://pw@h:1?mtu=65536#n7",
+        "tsubasa://pw@h:1?max-wire=0#n8",
+        "tsubasa://pw@h:1?keepalive=1048577#n9",
+        "tsubasa://pw@h:1?reorder-depth=-1#n10",
+        "tsubasa://pw@h:1?fec-gen=-1#n11",
+        "tsubasa://pw@h:1?fec-min=-1#n12",
+        "tsubasa://pw@h:1?fec-max=1048577#n13",
+        "tsubasa://pw@h:1?handshake-timeout=1048577#n14",
+        "tsubasa://pw@h:1?report=1048577#n15",
+        "tsubasa://pw@h:1?autotune=1048577#n16",
+        "tsubasa://pw@h:1?fec-target=1#n17",
+        "tsubasa://pw@h:1?fec-target=-0.1#n18",
+        "tsubasa://pw@h:1?fec-target=NaN#n19"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "numeric-valid",
+      "links": [
+        "tsubasa://pw@h:1?tcp-port=1#nv1",
+        "tsubasa://pw@h:1?tcp-port=65535#nv2",
+        "tsubasa://pw@h:1?paths=1#nv3",
+        "tsubasa://pw@h:1?failover=1#nv4",
+        "tsubasa://pw@h:1?reorder-hold=0#nv5",
+        "tsubasa://pw@h:1?mtu=0#nv6",
+        "tsubasa://pw@h:1?mtu=65535#nv7",
+        "tsubasa://pw@h:1?max-wire=1#nv8",
+        "tsubasa://pw@h:1?keepalive=1048576#nv9",
+        "tsubasa://pw@h:1?fec-max=0#nv10",
+        "tsubasa://pw@h:1?fec-min=0#nv11",
+        "tsubasa://pw@h:1?fec-target=0#nv12",
+        "tsubasa://pw@h:1?fec-target=0.5#nv13"
+      ],
+      "names": [
+        "nv1",
+        "nv2",
+        "nv3",
+        "nv4",
+        "nv5",
+        "nv6",
+        "nv7",
+        "nv8",
+        "nv9",
+        "nv10",
+        "nv11",
+        "nv12",
+        "nv13"
+      ]
+    },
+    {
+      "id": "toggle-invalid",
+      "links": [
+        "tsubasa://pw@h:1?fec=maybe#t1",
+        "tsubasa://pw@h:1?fec-harq=maybe#t2",
+        "tsubasa://pw@h:1?calibrate=maybe#t3",
+        "tsubasa://pw@h:1?pmtu=maybe#t4",
+        "tsubasa://pw@h:1?reorder=maybe#t5",
+        "tsubasa://pw@h:1?tail-repair=maybe#t6",
+        "tsubasa://pw@h:1?udp=maybe#t7",
+        "tsubasa://pw@h:1?cc=maybe#t8",
+        "tsubasa://pw@h:1?cc-compete=maybe#t9",
+        "tsubasa://pw@h:1?remote-dns-resolve=maybe#t10",
+        "tsubasa://pw@h:1?insecure=maybe#t11",
+        "tsubasa://pw@h:1?streams-tcp=maybe#t12",
+        "tsubasa://pw@h:1?streams-udp=maybe#t13"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "toggle-valid",
+      "links": [
+        "tsubasa://pw@h:1?fec=true#tv1",
+        "tsubasa://pw@h:1?fec-harq=1#tv2",
+        "tsubasa://pw@h:1?calibrate=0#tv3",
+        "tsubasa://pw@h:1?pmtu=TRUE#tv4",
+        "tsubasa://pw@h:1?reorder=1#tv5",
+        "tsubasa://pw@h:1?tail-repair=0#tv6",
+        "tsubasa://pw@h:1?udp=1#tv7",
+        "tsubasa://pw@h:1?cc=0#tv8",
+        "tsubasa://pw@h:1?cc-compete=true#tv9",
+        "tsubasa://pw@h:1?remote-dns-resolve=false#tv10",
+        "tsubasa://pw@h:1?insecure=1#tv11",
+        "tsubasa://pw@h:1?streams-tcp=0#tv12",
+        "tsubasa://pw@h:1?streams-udp=1#tv13"
+      ],
+      "names": [
+        "tv1",
+        "tv2",
+        "tv3",
+        "tv4",
+        "tv5",
+        "tv6",
+        "tv7",
+        "tv8",
+        "tv9",
+        "tv10",
+        "tv11",
+        "tv12",
+        "tv13"
+      ]
+    },
+    {
+      "id": "ips-valid",
+      "links": [
+        "tsubasa://pw@h:1?ip=10.9.0.5/24,fd00:9::5/64#i1",
+        "tsubasa://pw@h:1?ip=10.9.0.0/24#i2",
+        "tsubasa://pw@h:1?ip=10.9.0.5&ipv6=fd00::5#i3",
+        "tsubasa://pw@h:1?ip=::ffff:10.9.0.5#i4",
+        "tsubasa://pw@h:1?ip=fd00::5#i5"
+      ],
+      "names": [
+        "i1",
+        "i2",
+        "i3",
+        "i4",
+        "i5"
+      ]
+    },
+    {
+      "id": "ips-invalid",
+      "links": [
+        "tsubasa://pw@h:1?ip=10.9.0.5,10.9.0.6#bi1",
+        "tsubasa://pw@h:1?ip=fd00::1,fd00::2#bi2",
+        "tsubasa://pw@h:1?ip=10.9.0.5&ipv6=10.9.0.5#bi3",
+        "tsubasa://pw@h:1?ip=10.9.0.5/33#bi4",
+        "tsubasa://pw@h:1?ip=10.9.0.5,#bi5",
+        "tsubasa://pw@h:1?ip=,10.9.0.5#bi6",
+        "tsubasa://pw@h:1?ip=not-an-ip#bi7",
+        "tsubasa://pw@h:1?ipv6=10.9.0.5#bi8",
+        "tsubasa://pw@h:1?ip=fd00::1&ipv6=fd00::2#bi9"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "empty-values",
+      "links": [
+        "tsubasa://pw@h:1?transport=#e1",
+        "tsubasa://pw@h:1?sni=#e2",
+        "tsubasa://pw@h:1?obfs=#e3",
+        "tsubasa://pw@h:1?dns=1.1.1.1&dns=#e4",
+        "tsubasa://pw@h:1?dns=1.1.1.1,,8.8.8.8#e5",
+        "tsubasa://pw@h:1?dns=,#e6",
+        "tsubasa://pw@h:1?dns=#e7",
+        "tsubasa://pw@h:1?dns=1.1.1.1&dns=%20#e8"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "dns-valid-and-duplicates",
+      "links": [
+        "tsubasa://pw@h:1?dns=1.1.1.1&dns=8.8.8.8#d1",
+        "tsubasa://pw@h:1?dns=1.1.1.1,%208.8.8.8#d2",
+        "tsubasa://pw@h:1?transport=udp&transport=quic#d3",
+        "tsubasa://pw@h:1?transport=quic&transport=udp#d4"
+      ],
+      "names": [
+        "d1",
+        "d2",
+        "d3",
+        null
+      ]
+    },
+    {
+      "id": "encoding-invalid",
+      "links": [
+        "tsubasa://pw@h:1?transport=udp#bad%E0%A",
+        "tsubasa://pw@h:1?sni=%zz&look=quic&transport=udp#be2",
+        "tsubasa://pw@h:1?via=a;b#be3",
+        "tsubasa://pw@h:1?x=1%2#be4",
+        "tsubasa://pw@h:1?x=ok#n%ZZ"
+      ],
+      "names": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": "name-encoding",
+      "links": [
+        "tsubasa://pw@h:1#Tokyo%2001",
+        "tsubasa://pw@h:1#%E6%9D%B1%E4%BA%AC",
+        "tsubasa://pw@h:1#a+b",
+        "tsubasa://pw@h:1#a%23b",
+        "tsubasa://pw@h:1#Tokyo%2001",
+        "hy2://pw@example.com:443-445#hop-range",
+        "hy2://pw@example.com:443-445-446#triple-dash",
+        "hy2://pw@example.com:-445#leading-dash",
+        "hy2://pw@example.com:443-445#bad%zz",
+        "hy2://pw@example.com:443,[445-446]#bracket-range",
+        "hy2://pw@example.com:443?x=%zz#query-percent",
+        "hy2://pw@example.com:443/path%zz#path-percent",
+        "hy2://pw@example.com:99999#bigport",
+        "hy2://pw@[::1]:443-445#ipv6-range",
+        "hysteria2://pw@example.com:443-445#Tokyo%2001",
+        "hy2://pw@example.com:443-445#%E4%B8%9C",
+        "hy2://pw@example.com:443-445#a%20b",
+        "hy2://pw@example.com:443-445#a+b",
+        "hy2://pw@[127.0.0.1]:443#ipv4-literal",
+        "hy2://pw@exa%41mple.com:443#ascii-percent-host"
+      ],
+      "names": [
+        "Tokyo 01",
+        "東京",
+        "a+b",
+        "a#b",
+        "Tokyo 01-01",
+        "hop-range",
+        "triple-dash",
+        null,
+        null,
+        null,
+        "query-percent",
+        null,
+        "bigport",
+        null,
+        "Tokyo 01-02",
+        "东",
+        "a b",
+        "a+b-01",
+        null,
+        null
+      ]
+    },
+    {
+      "id": "unsupported-parameters-are-ignored",
+      "links": [
+        "tsubasa://pw@h:1?faketcp=443#u1",
+        "tsubasa://pw@h:1?pq=0#u2",
+        "tsubasa://pw@h:1?hop=1000-2000#u3",
+        "tsubasa://pw@h:1?transport=faketcp&faketcp=443&pq=0&hop=1000-2000#u4"
+      ],
+      "names": [
+        "u1",
+        "u2",
+        "u3",
+        "u4"
+      ]
+    },
+    {
+      "id": "credentials",
+      "links": [
+        "tsubasa://example.com:15300#c1",
+        "tsubasa://@example.com:15300#c2",
+        "tsubasa://:pw@example.com:15300#c3",
+        "tsubasa://user@example.com:15300#c4",
+        "tsubasa://user:@example.com:15300#c5",
+        "tsubasa://:@example.com:15300#c6",
+        "tsubasa://p%77@example.com:15300#c7",
+        "tsubasa://pw@example.com#c8",
+        "tsubasa://pw@example.com:0#c9",
+        "tsubasa://pw@example.com:65536#c10"
+      ],
+      "names": [
+        null,
+        null,
+        "c3",
+        "c4",
+        "c5",
+        "c6",
+        "c7",
+        null,
+        null,
+        null
+      ]
+    }
+  ]
+}

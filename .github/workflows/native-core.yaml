@@ -17,28 +17,47 @@ on:
       - "Cargo.lock"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   core:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0 && rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
-          cache-dependency-path: mihomo/upstream/go.sum
+          go-version-file: mihomo/tsubasa/go.mod
+          cache: true
+          cache-dependency-path: |
+            mihomo/tsubasa/go.sum
+            mihomo/upstream/go.sum
       - run: cargo fmt --all --check
       # The Windows shell in the workspace builds only for Windows (native-windows.yaml).
-      - run: cargo clippy -p po0-core -p po0-ffi --all-targets -- -D warnings
-      - run: cargo test -p po0-core -p po0-ffi
+      - run: cargo clippy --locked -p po0-core -p po0-ffi --all-targets -- -D warnings
+      - run: cargo test --locked -p po0-core -p po0-ffi
       - run: python3 tool/native_licenses.py --check
       - name: Patch mihomo
         run: bash mihomo/patches/apply.sh mihomo/upstream
+      - name: Go protocol and outbound tests
+        working-directory: mihomo/upstream
+        run: go test -count=1 ./common/convert/... ./adapter/outbound/...
       - name: Build mihomo
         working-directory: mihomo/upstream
         run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -tags with_gvisor -o "$RUNNER_TEMP/mihomo" .
       - name: Real engine
-        run: MIHOMO_BIN="$RUNNER_TEMP/mihomo" cargo test -p po0-core -- --ignored engine
+        env:
+          MIHOMO_BIN: ${{ runner.temp }}/mihomo
+        run: |
+          test -x "$MIHOMO_BIN" || { echo "::error::missing mihomo binary at $MIHOMO_BIN"; exit 1; }
+          command -v go >/dev/null || { echo "::error::go is required for the real-engine tests"; exit 1; }
+          cargo test -p po0-core -- --ignored engine

@@ -7,6 +7,7 @@ import {
   SpeedOutlined,
 } from '@mui/icons-material';
 import {
+  Alert,
   alpha,
   Box,
   Button,
@@ -31,32 +32,41 @@ import { BaseDialog, BaseEmpty, BasePage, DialogPresence, EnhancedCard, Switch }
 import { invoke } from '../ipc';
 import { HOME_CARDS, saveHomeCards, shownHomeCards } from '../lib/home-cards.js';
 import { formatAgo, formatBytes, formatDate, formatDelay, formatElapsed, formatRate, formatUsage, t } from '../lib/i18n.js';
+import { TRAFFIC_SLOTS, niceCeiling, trafficTicks } from '../lib/chart-scale';
+import { currentProxyView } from '../lib/connection-status';
+import { classifyEngineError, engineErrorViews } from '../lib/engine-error';
+import { useNow } from '../lib/use-now';
 import { act, app, cancelDelay, refreshExitIp, resolvedDelay, setMode, setRouteMode, testDelay, toggleEngine } from '../state/core';
 import { engine, loadOptions, settings, updateSettings } from '../state/settings';
 
 const delayColor = (delay: number | null) =>
   delay == null ? 'text.secondary' : delay === 0 ? 'error.main' : delay < 300 ? 'success.main' : delay < 800 ? 'warning.main' : 'error.main';
 
-function useNow(active: boolean) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!active) return;
-    let timer: ReturnType<typeof setInterval> | undefined;
-    const sync = () => {
-      clearInterval(timer);
-      timer = undefined;
-      if (document.hidden) return;
-      setNow(Date.now());
-      timer = setInterval(() => setNow(Date.now()), 1000);
-    };
-    sync();
-    document.addEventListener('visibilitychange', sync);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', sync);
-    };
-  }, [active]);
-  return now;
+function ConnectionErrorBanner() {
+  const { status } = useSnapshot(app);
+  if (status?.engine.state !== 'failed') return null;
+  const message = status.engine.message ?? '';
+  const kind = classifyEngineError(message);
+  const view = engineErrorViews[kind];
+  return (
+    <Alert
+      severity="error"
+      sx={{ mb: 1.5, alignItems: 'flex-start' }}
+      action={
+        <Button
+          color="inherit"
+          size="small"
+          onClick={() => (app.page = view.page)}
+        >
+          {t(view.label)}
+        </Button>
+      }
+    >
+      <Typography sx={{ fontSize: 13, lineHeight: '19px', fontWeight: 600 }}>{t('status.failed')}</Typography>
+      <Typography sx={{ fontSize: 13, lineHeight: '19px' }}>{t(view.hint)}</Typography>
+      {message && <Typography className="selectable" sx={{ mt: 0.25, fontSize: 12, lineHeight: '17px', opacity: 0.8, wordBreak: 'break-word' }}>{message}</Typography>}
+    </Alert>
+  );
 }
 
 function ProfileCard() {
@@ -123,10 +133,10 @@ let chosenGroup: string | null = null;
 function CurrentProxyCard() {
   const { groups, status, busy } = useSnapshot(app);
   const [, redraw] = useState(0);
-  const running = status?.engine.state === 'running';
   const selectable = groups.filter((g) => g.selectable);
   const group = selectable.find((g) => g.name === chosenGroup) ?? selectable.find((g) => g.now === status?.currentNode) ?? selectable[0];
   const node = group?.nodes.find((n: any) => n.name === group.now);
+  const view = currentProxyView(status, !!group);
   const delay = node ? resolvedDelay(node, groups) : null;
   const testing = !!group && !!busy[`delay:${group.name}`];
   const fieldSx = { '& .MuiInputBase-root': { borderRadius: 1.5 } };
@@ -148,8 +158,20 @@ function CurrentProxyCard() {
         </Stack>
       }
     >
-      {!running || !group ? (
-        <BaseEmpty text={running ? t('proxies.empty') : t('status.stopped')} />
+      {view !== 'ready' ? (
+        <BaseEmpty
+          text={view === 'stopped' ? t('status.stopped') : view === 'direct' ? t('proxies.direct') : t('home.empty.noGroup')}
+          extra={
+            view === 'direct' ? undefined : (
+              <Stack spacing={0.75} sx={{ alignItems: 'center', px: 2 }}>
+                <Typography sx={{ fontSize: 12, lineHeight: '18px', color: 'text.secondary', textAlign: 'center' }}>
+                  {view === 'stopped' ? t('home.empty.notConnectedHint') : t('home.empty.noGroupHint')}
+                </Typography>
+                <Button size="small" variant="text" onClick={() => (app.page = 'profiles')}>{t('home.empty.openProfiles')}</Button>
+              </Stack>
+            )
+          }
+        />
       ) : (
         <Stack spacing={1.5}>
           <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5 }}>
@@ -341,8 +363,6 @@ function StatBox({ label, value, unit, onClick }: { label: string; value: string
   );
 }
 
-const CHART_POINTS = 60;
-
 function TrafficChart() {
   const { history } = useSnapshot(app);
   const theme = useTheme();
@@ -367,46 +387,62 @@ function TrafficChart() {
       if (el.height !== pixelHeight) el.height = pixelHeight;
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, width, height);
-      const points = latest.current.slice(-CHART_POINTS);
-      const peak = Math.max(64 * 1024, ...points.map((p) => Math.max(p.up, p.down))) * 1.15;
+      const points = latest.current.slice(-TRAFFIC_SLOTS);
+      const peak = Math.max(0, ...points.map((p) => Math.max(p.up, p.down)));
+      const yMax = niceCeiling(peak);
+      const plotRight = Math.max(1, width - 56);
+      const plotTop = 8;
+      const plotBottom = height - 8;
       ctx.strokeStyle = theme.palette.divider;
       ctx.lineWidth = 1;
-      for (let i = 1; i < 4; i++) {
-        const y = Math.round((height * i) / 4) + 0.5;
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(width, y);
-        ctx.stroke();
-      }
       ctx.fillStyle = theme.palette.text.secondary;
       ctx.font = `11px ${theme.typography.fontFamily}`;
-      ctx.fillText(formatRate(peak), 6, 13);
-      const drawSeries = (key: 'up' | 'down', color: string) => {
-        const at = (i: number) => {
-          const value = points[i - (CHART_POINTS - points.length)]?.[key] ?? 0;
-          return [(i / (CHART_POINTS - 1)) * width, height - 1 - (value / peak) * (height - 4)] as const;
-        };
+      ctx.textBaseline = 'middle';
+      for (const tick of trafficTicks(yMax)) {
+        const y = Math.round(plotBottom - (tick / yMax) * (plotBottom - plotTop)) + 0.5;
         ctx.beginPath();
-        for (let i = 0; i < CHART_POINTS; i++) {
-          const [x, y] = at(i);
+        ctx.moveTo(0, y);
+        ctx.lineTo(plotRight, y);
+        ctx.stroke();
+        ctx.fillText(formatRate(tick), plotRight + 6, y);
+      }
+      if (!points.length) {
+        ctx.textAlign = 'center';
+        ctx.fillText(t('common.empty'), plotRight / 2, height / 2);
+        ctx.textAlign = 'start';
+        return;
+      }
+      const at = (key: 'up' | 'down', i: number) => {
+        const value = points[i - (TRAFFIC_SLOTS - points.length)]?.[key] ?? 0;
+        return [(i / (TRAFFIC_SLOTS - 1)) * plotRight, plotBottom - (value / yMax) * (plotBottom - plotTop)] as const;
+      };
+      const trace = (key: 'up' | 'down') => {
+        ctx.beginPath();
+        for (let i = 0; i < TRAFFIC_SLOTS; i++) {
+          const [x, y] = at(key, i);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
-        ctx.lineWidth = 2;
-        ctx.lineJoin = 'round';
-        ctx.strokeStyle = color;
-        ctx.stroke();
-        ctx.lineTo(width, height);
-        ctx.lineTo(0, height);
-        ctx.closePath();
-        const fill = ctx.createLinearGradient(0, 0, 0, height);
-        fill.addColorStop(0, alpha(color, 0.3));
-        fill.addColorStop(1, alpha(color, 0.02));
-        ctx.fillStyle = fill;
-        ctx.fill();
       };
-      drawSeries('up', theme.palette.secondary.main);
-      drawSeries('down', theme.palette.primary.main);
+      trace('down');
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = theme.palette.primary.main;
+      ctx.stroke();
+      ctx.lineTo(plotRight, plotBottom);
+      ctx.lineTo(0, plotBottom);
+      ctx.closePath();
+      const fill = ctx.createLinearGradient(0, plotTop, 0, plotBottom);
+      fill.addColorStop(0, alpha(theme.palette.primary.main, 0.3));
+      fill.addColorStop(1, alpha(theme.palette.primary.main, 0.02));
+      ctx.fillStyle = fill;
+      ctx.fill();
+      trace('up');
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = theme.palette.secondary.main;
+      ctx.stroke();
+      ctx.setLineDash([]);
     };
     redraw.current = draw;
     draw();
@@ -418,7 +454,7 @@ function TrafficChart() {
     };
   }, [theme]);
   return (
-    <Box className="traffic-graph" sx={{ height: 130, borderRadius: 2, border: 1, borderColor: 'divider', overflow: 'hidden', bgcolor: 'surface.card' }}>
+    <Box className="traffic-graph" sx={{ height: 88, borderRadius: 2, border: 1, borderColor: 'divider', overflow: 'hidden', bgcolor: 'surface.card' }}>
       <canvas ref={canvas} style={{ width: '100%', height: '100%', display: 'block' }} />
     </Box>
   );
@@ -607,6 +643,7 @@ export default function Home() {
         <Tooltip title={t('home.cards')}><IconButton size="small" color="inherit" aria-label={t('home.cards')} onClick={() => setEditing(true)}><SettingsOutlined /></IconButton></Tooltip>
       </Box>
     }>
+      <ConnectionErrorBanner />
       <Grid container spacing={1.5} columns={12}>
         {cards.map((id) => {
           const Card = homeCardViews[HOME_CARDS.find((card) => card.id === id)!.view];

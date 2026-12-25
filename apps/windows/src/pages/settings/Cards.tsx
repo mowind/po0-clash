@@ -7,6 +7,7 @@ import { useSnapshot } from 'valtio';
 import { Switch } from '../../base';
 import { invoke, os } from '../../ipc';
 import { t } from '../../lib/i18n.js';
+import { runtimeFacts } from '../../lib/connection-status';
 import { act, app, applyLanguage, isRunning, notify, toggleRoute } from '../../state/core';
 import { patchOptions, updateSettings } from '../../state/settings';
 import { checkUpdate, update } from '../../state/update';
@@ -54,6 +55,35 @@ export function SystemCard() {
         <Switch edge="end" checked={autostart} disabled={!!busy.autostart} onChange={(_, on) => toggleAutostart(on)} />
       </SettingItem>
       <AppSwitchItem label={t('app.silentLaunch')} name="silentLaunch" />
+    </SettingList>
+  );
+}
+
+export function RuntimeCard() {
+  const { status } = useSnapshot(app);
+  const facts = runtimeFacts(status);
+  const coreLabel =
+    facts.engineState === 'running'
+      ? t('status.running')
+      : facts.engineState === 'starting'
+        ? t('status.starting')
+        : facts.engineState === 'failed'
+          ? t('status.failed')
+          : t('status.stopped');
+  return (
+    <SettingList title={t('settings.runtime')}>
+      <SettingItem label={t('settings.runtimeCore')}>
+        <Typography variant="body2" color="text.secondary">{coreLabel}</Typography>
+      </SettingItem>
+      <SettingItem label={t('settings.runtimeTun')}>
+        <Typography variant="body2" color="text.secondary">{facts.tunActive ? t('settings.runtimeOn') : t('settings.runtimeOff')}</Typography>
+      </SettingItem>
+      <SettingItem label={t('settings.runtimeRoute')}>
+        <Typography variant="body2" color="text.secondary">{facts.routeMode === 'tun' ? t('route.tun') : t('route.systemProxy')}</Typography>
+      </SettingItem>
+      <SettingItem label={t('settings.runtimeNode')}>
+        <Typography variant="body2" color="text.secondary" className="selectable" noWrap>{facts.currentNode || '—'}</Typography>
+      </SettingItem>
     </SettingList>
   );
 }

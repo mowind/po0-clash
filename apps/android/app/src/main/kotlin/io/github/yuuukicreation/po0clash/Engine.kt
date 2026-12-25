@@ -112,10 +112,10 @@ class Engine(private val app: Application) {
     private val physical = mutableSetOf<Network>()
     private val physicalValidated = mutableMapOf<Network, Boolean>()
     private val physicalLinks = mutableMapOf<Network, LinkFingerprint>()
+    private val physicalTransports = mutableMapOf<Network, NetworkTransport>()
     private var defaultNetwork: Network? = null
     private var defaultValidated = false
-    private var lastNetworkState: NetworkState? = null
-    private var reportedNetworkState: NetworkState? = null
+    private val networkGate = NetworkChangeGate()
 
     private val _status = MutableStateFlow(core.status())
     val status = _status.asStateFlow()
@@ -159,6 +159,21 @@ class Engine(private val app: Application) {
     private var wifi: Network? = null
     val onExcludedWifi: Boolean
         get() = shouldPauseForWifi(_wifiPresent.value, _ssid.value, appSettings.value.excludedSsids)
+    private val autoStart = AutoStart(
+        state = {
+            AutoStartState(
+                autoConnect = appSettings.value.autoConnect,
+                lastIntent = core.wasConnected(),
+                launchBlocked = autoConnectBlocked,
+                vpnActive = vpnActive.value,
+                hasSelectedProfile = profiles.value.any { it.selected },
+                consentRequired = VpnService.prepare(app) != null,
+            )
+        },
+        restore = { restoring = runCatching { Po0VpnService.start(app) }.isSuccess },
+        idle = { !restoring && !vpnActive.value },
+        settle = { finishLaunch() },
+    )
 
     /** Reads [read] once a second while collected; the engine's monitor refreshes at that pace while the screen is on. */
     fun <T> poll(read: Po0Core.() -> T): Flow<T> = flow {
@@ -183,14 +198,10 @@ class Engine(private val app: Application) {
         watchWifi()
         watchScreen()
         watchLaunch()
-        restoreConnection()
         scheduleExitIp(0)
     }
 
-    fun restoreConnection() {
-        if (autoConnectBlocked || vpnActive.value || !core.wasConnected() || VpnService.prepare(app) != null) return
-        restoring = runCatching { Po0VpnService.start(app) }.isSuccess
-    }
+    internal fun restoreConnection(trigger: StartupTrigger) = autoStart.background(trigger)
 
     /** The launch has finished once the engine comes up or gives up, or once the app decides not to connect. */
     private fun watchLaunch() {
@@ -208,11 +219,7 @@ class Engine(private val app: Application) {
     }
 
     /** Whether the app opening may connect by itself; false also settles the launch when nothing else is starting. */
-    fun mayAutoConnect(): Boolean {
-        if (!autoConnectBlocked && appSettings.value.autoConnect && !vpnActive.value && profiles.value.any { it.selected }) return true
-        if (!restoring && !vpnActive.value) finishLaunch()
-        return false
-    }
+    fun mayAutoConnect(): Boolean = autoStart.foreground()
 
     fun dismissLaunchNotice() {
         _launchNotice.value = null
@@ -399,26 +406,40 @@ class Engine(private val app: Application) {
             physicalRequest,
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val validated = connectivity.getNetworkCapabilities(network)
-                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    val caps = connectivity.getNetworkCapabilities(network) ?: return
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
+                    val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    val transport = networkTransportOf(
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                    )
                     val link = connectivity.getLinkProperties(network)?.let(::linkFingerprint)
                     networkStateChanged {
                         physical.add(network)
                         if (network !in physicalValidated) physicalValidated[network] = validated
+                        if (network !in physicalTransports) physicalTransports[network] = transport
                         if (link != null && network !in physicalLinks) physicalLinks[network] = link
                     }
                 }
 
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = networkStateChanged {
-                    physical.add(network)
-                    physicalValidated[network] = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
+                    networkStateChanged {
+                        physical.add(network)
+                        physicalValidated[network] = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        physicalTransports[network] = networkTransportOf(
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                        )
+                    }
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                     val link = linkFingerprint(linkProperties)
                     networkStateChanged {
-                        physical.add(network)
-                        physicalLinks[network] = link
+                        if (network in physical) physicalLinks[network] = link
                     }
                 }
 
@@ -426,6 +447,7 @@ class Engine(private val app: Application) {
                     physical.remove(network)
                     physicalValidated.remove(network)
                     physicalLinks.remove(network)
+                    physicalTransports.remove(network)
                 }
             },
         )
@@ -558,26 +580,30 @@ class Engine(private val app: Application) {
     private fun networkStateChanged(edit: () -> Unit) {
         synchronized(networkLock) {
             edit()
-            val current = NetworkState(
-                physical.toSet(),
-                physicalValidated.toMap(),
-                physicalLinks.toMap(),
-                defaultNetwork,
-                defaultValidated,
+            val candidates = physical.map { network ->
+                NetworkCandidate(
+                    key = network.toString(),
+                    validated = physicalValidated[network] == true,
+                    transport = physicalTransports[network] ?: NetworkTransport.OTHER,
+                    link = physicalLinks[network],
+                )
+            }
+            val current = effectiveNetwork(
+                candidates,
+                defaultNetwork?.toString()?.takeIf { defaultValidated },
             )
-            if (current == lastNetworkState) return
-            lastNetworkState = current
+            val generation = networkGate.offer(current) ?: return
             networkJob?.cancel()
             networkJob = scope.launch(serial) {
                 delay(1000)
-                val previous = synchronized(networkLock) {
-                    if (lastNetworkState != current) return@launch
-                    val previous = reportedNetworkState
-                    reportedNetworkState = current
-                    previous
+                when (synchronized(networkLock) { networkGate.settle(generation, _suspended.value) }) {
+                    NetworkChangeDecision.FIRST -> _networkRevision.update { it + 1 }
+                    NetworkChangeDecision.CHANGED -> networkChanged()
+                    NetworkChangeDecision.UNCHANGED,
+                    NetworkChangeDecision.DEFERRED,
+                    NetworkChangeDecision.STALE,
+                    -> Unit
                 }
-                if (previous == null) _networkRevision.update { it + 1 }
-                if (previous != null && previous != current) networkChanged()
             }
         }
     }
@@ -586,6 +612,11 @@ class Engine(private val app: Application) {
         _networkRevision.update { it + 1 }
         scope.launch { core.networkChanged() }
         scheduleExitIp()
+    }
+
+    private fun flushNetworkChange() {
+        val pending = synchronized(networkLock) { networkGate.takePending(_suspended.value) }
+        if (pending) networkChanged()
     }
 
     private fun watchForeground() {
@@ -627,6 +658,7 @@ class Engine(private val app: Application) {
                     PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> _suspended.value = power.isDeviceIdleMode
                 }
                 syncPowerState()
+                flushNetworkChange()
                 if (_screenOn.value && _inForeground.value && !_suspended.value && exitIpStale) {
                     scheduleExitIp(0)
                 }
@@ -641,6 +673,7 @@ class Engine(private val app: Application) {
         _screenOn.value = power.isInteractive
         _suspended.value = power.isDeviceIdleMode
         syncPowerState()
+        flushNetworkChange()
     }
 
     private fun syncPowerState() {
@@ -683,11 +716,6 @@ private const val REFRESH_GROUPS = 4
 private const val REFRESH_WHITELIST = 8
 private const val REFRESH_PROVIDERS = 16
 
-private data class LinkFingerprint(
-    val interfaceName: String?,
-    val addresses: Set<String>,
-)
-
 private fun linkFingerprint(props: LinkProperties): LinkFingerprint = LinkFingerprint(
     interfaceName = props.interfaceName,
     addresses = props.linkAddresses
@@ -695,14 +723,6 @@ private fun linkFingerprint(props: LinkProperties): LinkFingerprint = LinkFinger
         .filter { !it.isLinkLocalAddress && !it.isLoopbackAddress }
         .mapNotNull { it.hostAddress }
         .toSet(),
-)
-
-private data class NetworkState(
-    val physical: Set<Network>,
-    val validated: Map<Network, Boolean>,
-    val links: Map<Network, LinkFingerprint>,
-    val defaultNetwork: Network?,
-    val defaultValidated: Boolean,
 )
 
 fun Throwable.userMessage(): String = message?.takeIf(String::isNotBlank) ?: toString()

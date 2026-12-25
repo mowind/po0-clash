@@ -1271,7 +1271,7 @@ mod tests {
             Runner::Controlled(confirmed.clone()),
             1,
         ));
-        engine::save_record(&core.paths.run, &session);
+        engine::save_record(&core.paths.run, &session).unwrap();
         core.engine.install(session);
         core.engine.set_state(EngineState::Running);
         events.clear();
@@ -1302,7 +1302,7 @@ mod tests {
             Runner::Controlled(Arc::new(AtomicBool::new(true))),
             generation,
         ));
-        engine::save_record(&core.paths.run, &session);
+        engine::save_record(&core.paths.run, &session).unwrap();
         core.engine.install(session.clone());
         core.engine.set_state(EngineState::Running);
         session

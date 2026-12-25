@@ -63,6 +63,129 @@ fn imports_links_into_one_profile() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn import_links_does_not_count_links_mihomo_skips() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let imported = core
+        .import_links(
+            "vless://u@h:1#a\nwireguard://whatever#bad\ntsubasa://pw@example.com:15300?transport=quic#bad2\nvless://u@h:2#b\ntrojan://p@h:2#c"
+                .into(),
+        )
+        .unwrap();
+    assert_eq!(imported.added, 3);
+    assert_eq!(
+        core.share_nodes(imported.profile.id.clone()).unwrap().len(),
+        3
+    );
+    let again = core.import_links("wireguard://whatever#bad".into());
+    assert!(again.is_err());
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn appending_links_keeps_existing_links_that_rust_cannot_parse() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let imported = core.import_links("trojan://p@h:2#two".into()).unwrap();
+    let id = imported.profile.id.clone();
+    let existing =
+        "hy2://test@example.org:443-445#hop\nwireguard://whatever#bad\ntrojan://p@h:2#two";
+    core.save_profile_content(id.clone(), existing.into())
+        .unwrap();
+    let appended = core.import_links("vless://u@h:1#new".into()).unwrap();
+    assert_eq!(appended.added, 1);
+    let content = core.profile_content(id.clone()).unwrap();
+    assert_eq!(
+        content.lines().collect::<Vec<_>>(),
+        [
+            "hy2://test@example.org:443-445#hop",
+            "wireguard://whatever#bad",
+            "trojan://p@h:2#two",
+            "vless://u@h:1#new",
+        ]
+    );
+    let names = |core: &Core| {
+        core.share_nodes(id.clone())
+            .unwrap()
+            .into_iter()
+            .map(|node| node.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&core), ["hop", "two", "new"]);
+    core.rename_share_node(id.clone(), "hop".into(), "Hop".into())
+        .unwrap();
+    let content = core.profile_content(id.clone()).unwrap();
+    assert!(content.contains("hy2://test@example.org:443-445#Hop"));
+    assert!(content.contains("wireguard://whatever#bad"));
+    assert!(content.contains("trojan://p@h:2#two"));
+    assert!(content.contains("vless://u@h:1#new"));
+    core.remove_share_node(id.clone(), "new".into()).unwrap();
+    let content = core.profile_content(id.clone()).unwrap();
+    assert_eq!(
+        content.lines().collect::<Vec<_>>(),
+        [
+            "hy2://test@example.org:443-445#Hop",
+            "wireguard://whatever#bad",
+            "trojan://p@h:2#two",
+        ]
+    );
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_corrupt_session_record_blocks_startup_and_is_left_alone() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let run_dir = core.paths.run.clone();
+    core.shutdown();
+    drop(core);
+    fs::create_dir_all(&run_dir).unwrap();
+    let record = run_dir.join("session.json");
+    fs::write(&record, b"{not json").unwrap();
+    let error = match Core::new(options(&dir)) {
+        Ok(_) => panic!("a corrupt session record must block startup"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("cannot parse the previous session record"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&record).unwrap(), b"{not json");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_and_import_agree_on_validity_and_names() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let text = "vless://u@example.com#A\nvless://u@example.com:443#A\nvless://u@h:1#A";
+    let review = share_link_preview::preview_share_links(text);
+    assert_eq!(review.valid_count, 2);
+    assert_eq!(review.invalid_count, 1);
+    assert_eq!(
+        review
+            .items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        ["", "A", "A-01"]
+    );
+    let imported = core.import_links(text.into()).unwrap();
+    assert_eq!(imported.added, 2);
+    let nodes: Vec<String> = core
+        .share_nodes(imported.profile.id.clone())
+        .unwrap()
+        .into_iter()
+        .map(|node| node.name)
+        .collect();
+    assert_eq!(nodes, ["A", "A-01"]);
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn provider_update_does_not_block_stop_and_is_discarded_after() {
@@ -429,7 +552,7 @@ fn install_mock_session(core: &Arc<Core>, mock: &MockController) -> Arc<Session>
         engine::Runner::Controlled(Arc::new(AtomicBool::new(true))),
         1,
     ));
-    engine::save_record(&core.paths.run, &session);
+    engine::save_record(&core.paths.run, &session).unwrap();
     core.engine.install(session.clone());
     core.engine.set_state(EngineState::Running);
     session
@@ -1437,7 +1560,7 @@ fn an_unconfirmed_stop_keeps_the_session_and_recovery_record() {
         engine::Runner::Controlled(confirmed.clone()),
         1,
     ));
-    engine::save_record(&core.paths.run, &session);
+    engine::save_record(&core.paths.run, &session).unwrap();
     core.engine.install(session.clone());
     core.engine.set_state(EngineState::Running);
     core.stop();
@@ -2391,7 +2514,7 @@ fn failed_capture_logs_reload_restores_previous_settings() {
         engine::Runner::Controlled(Arc::new(std::sync::atomic::AtomicBool::new(true))),
         1,
     ));
-    engine::save_record(&core.paths.run, &session);
+    engine::save_record(&core.paths.run, &session).unwrap();
     core.engine.install(session.clone());
     core.engine.set_state(EngineState::Running);
 
@@ -2441,7 +2564,7 @@ fn install_controlled_session(
         engine::Runner::Controlled(confirmed),
         1,
     ));
-    engine::save_record(&core.paths.run, &session);
+    engine::save_record(&core.paths.run, &session).unwrap();
     core.engine.install(session.clone());
     core.engine.set_state(EngineState::Running);
     session
@@ -3129,6 +3252,142 @@ fn capture_logs_change_reload_emits_status_and_groups() {
     assert_eq!(recorder.take(), [Change::Status, Change::Groups]);
     assert!(core.app_settings().capture_logs);
 
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn serve_geo(payloads: Vec<Vec<u8>>) -> Vec<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let urls = (0..payloads.len())
+        .map(|index| format!("http://{address}/{index}"))
+        .collect();
+    thread::spawn(move || {
+        for payload in payloads {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&payload).unwrap();
+        }
+    });
+    urls
+}
+
+fn geo_asset(name: &str) -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/data");
+    fs::read(root.join(name)).unwrap()
+}
+
+#[test]
+fn offline_geo_update_keeps_old_files_when_a_download_is_not_a_database() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let old = b"old GeoIP database";
+    fs::write(core.paths.home.join("GeoIP.dat"), old).unwrap();
+    let html = "<html>blocked</html>";
+    let url = serve_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    ));
+    core.store
+        .update(|settings| {
+            settings.options.geox_url = GeoxUrl {
+                geoip: url.clone(),
+                geosite: url.clone(),
+                mmdb: url.clone(),
+                asn: url,
+            };
+            Ok(())
+        })
+        .unwrap();
+    let error = core.update_geo().unwrap_err().to_string();
+    assert!(error.contains("GeoIP.dat"), "{error}");
+    assert_eq!(fs::read(core.paths.home.join("GeoIP.dat")).unwrap(), old);
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn offline_geo_update_replaces_all_databases_after_validation() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let payloads = vec![
+        geo_asset("GEOIP.dat"),
+        geo_asset("GEOSITE.dat"),
+        geo_asset("GEOIP.metadb"),
+        geo_asset("ASN.mmdb"),
+    ];
+    let urls = serve_geo(payloads.clone());
+    core.store
+        .update(|settings| {
+            settings.options.geox_url = GeoxUrl {
+                geoip: urls[0].clone(),
+                geosite: urls[1].clone(),
+                mmdb: urls[2].clone(),
+                asn: urls[3].clone(),
+            };
+            Ok(())
+        })
+        .unwrap();
+    core.update_geo().unwrap();
+    assert_eq!(
+        fs::read(core.paths.home.join("GeoIP.dat")).unwrap(),
+        payloads[0]
+    );
+    assert_eq!(
+        fs::read(core.paths.home.join("GeoSite.dat")).unwrap(),
+        payloads[1]
+    );
+    assert_eq!(
+        fs::read(core.paths.home.join("geoip.metadb")).unwrap(),
+        payloads[2]
+    );
+    assert_eq!(
+        fs::read(core.paths.home.join("ASN.mmdb")).unwrap(),
+        payloads[3]
+    );
+    core.shutdown();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn offline_geo_update_rejects_a_database_of_the_wrong_purpose() {
+    let dir = temp_dir();
+    let core = Core::new(options(&dir)).unwrap();
+    let names = ["GeoIP.dat", "GeoSite.dat", "geoip.metadb", "ASN.mmdb"];
+    for name in names {
+        fs::write(core.paths.home.join(name), format!("old {name}")).unwrap();
+    }
+    let urls = serve_geo(vec![
+        geo_asset("GEOIP.dat"),
+        geo_asset("GEOSITE.dat"),
+        geo_asset("ASN.mmdb"),
+    ]);
+    core.store
+        .update(|settings| {
+            settings.options.geox_url = GeoxUrl {
+                geoip: urls[0].clone(),
+                geosite: urls[1].clone(),
+                mmdb: urls[2].clone(),
+                asn: urls[0].clone(),
+            };
+            Ok(())
+        })
+        .unwrap();
+    let error = core.update_geo().unwrap_err().to_string();
+    assert!(error.contains("geoip.metadb"), "{error}");
+    for name in names {
+        assert_eq!(
+            fs::read(core.paths.home.join(name)).unwrap(),
+            format!("old {name}").into_bytes(),
+            "{name}"
+        );
+    }
     core.shutdown();
     fs::remove_dir_all(dir).unwrap();
 }

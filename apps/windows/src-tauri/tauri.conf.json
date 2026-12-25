@@ -43,7 +43,12 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/mihomo.exe": "mihomo.exe"
+      "resources/mihomo.exe": "mihomo.exe",
+      "../../../LICENSE": "LICENSE",
+      "../../../NOTICE": "NOTICE",
+      "../../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../../../mihomo/tsubasa/LICENSE": "mihomo/tsubasa/LICENSE",
+      "../../../mihomo/tsubasa/NOTICE": "mihomo/tsubasa/NOTICE"
     },
     "windows": {
       "nsis": {

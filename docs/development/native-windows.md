@@ -33,7 +33,8 @@ Tauri 2 应用，代码在 `apps/windows`：`src/` 是界面，`src-tauri/` 是 
 - 程序清单要求管理员权限（`requireAdministrator`），每次手动启动都弹 UAC。只允许一个实例；再次启动会唤出已有窗口。
 - 托盘常驻，作为快捷入口；左键单击或菜单里的「打开」显示主窗口。关闭按钮默认只隐藏窗口，应用设置里关掉「关闭时最小化到托盘」
   后会退出应用。「静默启动」时手动打开也不显示窗口，「自动连接」时手动打开后立即连接；界面和托盘的语言跟随应用设置，没设置时
-  跟随系统。托盘菜单：连接开关、打开、退出。退出时调用内核的 `launch_finished()` 和 `shutdown()`，清除系统代理。
+  跟随系统。托盘菜单文字由 `tray_text.rs` 的四语文案生成，`set_app_settings` 改语言时经 `tray::refresh` 立即更新。托盘菜单：
+  连接开关、打开、退出。退出时调用内核的 `launch_finished()` 和 `shutdown()`，清除系统代理。
 - 全局快捷键（`src-tauri/src/shell/hotkeys.rs`）：一个专用线程按内核 `AppSettings.hotkeys` 调用 `RegisterHotKey`，同一线程的
   消息循环收 `WM_HOTKEY`；改设置或恢复备份后重新注册，注册失败（被别的程序占用）的动作在快捷键页标红。录制时暂停全部注册，
   让按键进入窗口。动作与 macOS 相同：连接开关、显示 / 隐藏窗口、切换模式（规则 → 全局 → 直连）、切换到系统代理、开关虚拟网卡。
@@ -41,9 +42,14 @@ Tauri 2 应用，代码在 `apps/windows`：`src/` 是界面，`src-tauri/` 是 
   连续两次还会由内核取消选中当时的配置；窗口第一次打开时用对话框说明。连接结束（或决定不连）后调用 `launch_finished()`。
 - 内核数据目录 `%APPDATA%\io.github.yuuukicreation.po0clash\core`。首次启动时，如果存在 Flutter 版的
   `%APPDATA%\io.github.yuuukicreation\po0-clash\shared_preferences.json` 与 `database.sqlite`，交给内核导入。
-- `mihomo.exe` 随安装包放在安装目录，由内核启动。sing-tun 自带 wintun，虚拟网卡不需要额外驱动。
-- 每 5 秒检查一次到 po0 接口地址的最佳路由（网卡、网关、源地址），变化时调用 `network_changed()`。
-  该地址不走虚拟网卡，所以路由反映的总是物理出口。
+- `mihomo.exe` 随安装包放在安装目录，由内核启动。sing-tun 用 `go:embed` 内嵌 wintun.dll 并在内存加载，不读安装目录或 PATH，虚拟网卡不需要额外驱动。
+- 控制面命名管道：`controller_acl.rs` 在 `shell::run()` 开头读取当前用户 SID 并设置 `LISTEN_NAMEDPIPE_SDDL`，ACL 只留 SYSTEM 和当前用户 SID
+  （mihomo 默认 ACL 的 Users 组被去掉），其它普通用户不能读写。每次启动都覆盖继承的同名变量，设置后读回校验；
+  取不到 SID 或设置失败即退出。
+- 网络监测每 5 秒用 `GetIpForwardTable2` 枚举 IPv4 默认路由，按接口别名 `po0-clash` 的 LUID 排除 TUN，取 metric 最小的
+  物理默认路由，再以该接口调用 `GetBestRoute2` 取源地址；接口、下一跳或源地址变化时调用 `network_changed()`。没有物理默认
+  路由时同样按上行变化通知。轮询间隔超过两倍 5 秒（睡眠唤醒）也强制通知一次。TUN 的 auto-route 会装 0.0.0.0/0 且没有
+  route-exclude，po0 的 DIRECT 规则只是规则层直连，不能把到 po0 接口地址的路由当作物理出口的判据（`netwatch_route.rs`）。
 - 开机自启是计划任务 `po0-clash`：登录时以最高权限运行，带 `--autostart` 参数，启动后不显示窗口；内核的
   `was_connected()` 为真（上次没有手动断开）时自动连接。任务用 XML 创建，去掉 `schtasks /SC ONLOGON` 默认的
   72 小时运行上限、电池限制和低优先级。卸载时删除这个任务。

@@ -27,6 +27,7 @@ pub struct Client<'a> {
     pub request: &'a InFlight<'a>,
 }
 
+#[derive(Clone)]
 pub struct Polled {
     pub result: WhitelistResult,
     pub added: bool,

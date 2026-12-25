@@ -5,6 +5,9 @@ name: build
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -19,6 +22,7 @@ jobs:
   dart:
     name: Dart
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -64,6 +68,7 @@ jobs:
   plugins:
     name: Plugins
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -88,6 +93,7 @@ jobs:
   go:
     name: Go core
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -139,6 +145,7 @@ jobs:
   android:
     name: Android unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -189,6 +196,7 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -213,6 +221,7 @@ jobs:
   windows-helper-test:
     name: Windows helper test
     runs-on: windows-2022
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -232,6 +241,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [ dart, plugins, go, android, rust, windows-helper-test ]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       matrix:
         include:
@@ -262,7 +272,9 @@ jobs:
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://win.rustup.rs/aarch64" -OutFile rustup-init.exe
-          .\rustup-init.exe -y --default-toolchain stable
+          $expected = '0d1c9c7694cc96d5d578fbc014b0dad3ee9672759a8647e2db36198ba9fa8297'
+          if ((Get-FileHash rustup-init.exe -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw 'rustup-init.exe SHA-256 mismatch' }
+          .\rustup-init.exe -y --default-toolchain 1.95.0
           $cargoPath = "$env:USERPROFILE\.cargo\bin"
           Add-Content $env:GITHUB_PATH $cargoPath
 
@@ -349,6 +361,7 @@ jobs:
       contents: write
     needs: [ build ]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       telegram-bot-api:
         image: aiogram/telegram-bot-api:latest

@@ -23,6 +23,10 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: native-android-motion-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   motion:
     if: github.event_name != 'push' || github.ref_type == 'tag'
@@ -67,7 +71,7 @@ jobs:
           adb install -r release/*-android-x86_64.apk
           adb shell pm grant io.github.yuuukicreation.po0clash android.permission.POST_NOTIFICATIONS
           adb shell am start -W -n io.github.yuuukicreation.po0clash/.MainActivity
-          for attempt in 1 2 3 4 5 6; do
+          for _ in 1 2 3 4 5 6; do
             sleep 3
             adb shell pidof io.github.yuuukicreation.po0clash > release-process.txt
             adb shell uiautomator dump /sdcard/release-home.xml || true

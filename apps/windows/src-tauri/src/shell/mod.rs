@@ -132,6 +132,11 @@ fn fatal(message: &str) -> ! {
 }
 
 pub fn run() {
+    if let Err(error) = crate::controller_acl::restrict_controller_pipe() {
+        fatal(&format!(
+            "failed to secure the local controller pipe: {error}"
+        ));
+    }
     let autostarted = std::env::args().any(|a| a == autostart::ARG);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

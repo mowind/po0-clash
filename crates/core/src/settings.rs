@@ -201,6 +201,9 @@ impl Store {
             Err(error) => return Err(error.into()),
         };
         let existed = loaded.is_some();
+        if existed {
+            util::tighten_file(&path)?;
+        }
         let store = Self {
             path,
             data: Mutex::new(loaded.unwrap_or_default()),
@@ -318,5 +321,25 @@ mod tests {
         assert_eq!(settings.effective_log_level(), LogLevel::Silent);
         settings.app.capture_logs = true;
         assert_eq!(settings.effective_log_level(), LogLevel::Debug);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_an_old_settings_file_tightens_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("po0-settings-{}", util::random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, b"{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let (store, existed) = Store::open(path.clone()).unwrap();
+        assert!(existed);
+        assert_eq!(store.get(), Settings::default());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

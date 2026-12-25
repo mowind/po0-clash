@@ -57,19 +57,28 @@ pub fn mixed_port(preferred: u16) -> u16 {
     }
 }
 
-fn socket_path(run_dir: &Path) -> PathBuf {
+fn socket_path(run_dir: &Path) -> io::Result<PathBuf> {
     let path = run_dir.join("ctl.sock");
     // sun_path holds 104 bytes on macOS.
     if path.as_os_str().len() < 100 {
-        return path;
+        return Ok(path);
     }
     #[cfg(unix)]
     {
-        PathBuf::from(format!("/tmp/po0clash-{}.sock", unsafe { libc::getuid() }))
+        let dir = std::env::temp_dir().join(format!("po0clash-{}", unsafe { libc::geteuid() }));
+        util::ensure_private_dir(&dir)?;
+        let path = dir.join("ctl.sock");
+        if path.as_os_str().len() < 100 {
+            return Ok(path);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the controller socket path is too long",
+        ))
     }
     #[cfg(not(unix))]
     {
-        path
+        Ok(path)
     }
 }
 
@@ -84,9 +93,11 @@ impl Runtime {
     ) -> io::Result<Self> {
         fs::create_dir_all(run_dir)?;
         fs::create_dir_all(&home)?;
+        util::tighten_dir(run_dir)?;
+        util::tighten_dir(&home)?;
         let endpoint = match platform {
             Platform::Windows => Endpoint::Pipe(format!(r"\\.\pipe\po0clash-{}", random_id())),
-            Platform::MacOs | Platform::Android => Endpoint::Unix(socket_path(run_dir)),
+            Platform::MacOs | Platform::Android => Endpoint::Unix(socket_path(run_dir)?),
         };
         let mixed_port = mixed_port(preferred_port);
         let port_check = TcpListener::bind(("127.0.0.1", mixed_port)).map_err(|error| {
@@ -276,7 +287,7 @@ pub struct Session {
     pub runtime: Runtime,
     pub runner: Runner,
     stopped: Arc<AtomicBool>,
-    pub system_proxy: AtomicBool,
+    pub system_proxy: Mutex<Option<sysproxy::Saved>>,
     pub system_dns: Mutex<Option<sysdns::Saved>>,
     pub current_node: Mutex<Option<String>>,
     pub generation: u64,
@@ -288,7 +299,7 @@ impl Session {
             runtime,
             runner,
             stopped: Arc::default(),
-            system_proxy: AtomicBool::new(false),
+            system_proxy: Mutex::new(None),
             system_dns: Mutex::new(None),
             current_node: Mutex::new(None),
             generation,
@@ -316,15 +327,32 @@ impl Session {
     }
 
     /// Everything but the runner's own shutdown, which differs between a stop and a crash.
-    pub fn release(&self, run_dir: &Path) {
+    pub fn release(&self, run_dir: &Path) -> Result<()> {
         self.stopped.store(true, Ordering::SeqCst);
-        if self.system_proxy.swap(false, Ordering::SeqCst) {
-            sysproxy::clear(self.runtime.mixed_port);
+        let mut errors = Vec::new();
+        let proxy = lock(&self.system_proxy).clone();
+        if let Some(saved) = proxy.as_ref() {
+            match sysproxy::restore(saved) {
+                Ok(()) => *lock(&self.system_proxy) = None,
+                Err(error) => errors.push(format!("system proxy: {error}")),
+            }
         }
-        if let Some(saved) = lock(&self.system_dns).take() {
-            sysdns::restore(&saved);
+        let dns = lock(&self.system_dns).clone();
+        if let Some(saved) = dns.as_ref() {
+            match sysdns::restore(saved) {
+                Ok(()) => *lock(&self.system_dns) = None,
+                Err(error) => errors.push(format!("system DNS: {error}")),
+            }
         }
-        clear_record(run_dir);
+        if errors.is_empty() {
+            clear_record(run_dir);
+            Ok(())
+        } else {
+            Err(CoreError::Engine(format!(
+                "cannot restore the previous system settings: {}",
+                errors.join("; ")
+            )))
+        }
     }
 }
 
@@ -373,6 +401,8 @@ struct Record {
     mixed_port: u16,
     system_proxy: bool,
     #[serde(default)]
+    system_proxy_saved: Option<sysproxy::Saved>,
+    #[serde(default)]
     system_dns: Option<sysdns::Saved>,
 }
 
@@ -380,30 +410,113 @@ fn record_path(run_dir: &Path) -> PathBuf {
     run_dir.join("session.json")
 }
 
-pub fn save_record(run_dir: &Path, session: &Session) {
+pub fn save_record(run_dir: &Path, session: &Session) -> Result<()> {
+    let system_proxy = lock(&session.system_proxy).clone();
     let record = Record {
         pid: session.runner.pid(),
         endpoint: session.runtime.controller.endpoint.describe(),
         mixed_port: session.runtime.mixed_port,
-        system_proxy: session.system_proxy.load(Ordering::SeqCst),
+        system_proxy: system_proxy.is_some(),
+        system_proxy_saved: system_proxy,
         system_dns: lock(&session.system_dns).clone(),
     };
-    if let Ok(json) = serde_json::to_vec(&record) {
-        let _ = util::write_atomic(&record_path(run_dir), &json);
+    let json = serde_json::to_vec(&record)
+        .map_err(|error| CoreError::Engine(format!("cannot encode the session record: {error}")))?;
+    util::write_atomic(&record_path(run_dir), &json)
+        .map_err(|error| CoreError::Engine(format!("cannot write the session record: {error}")))
+}
+
+fn engage_system_proxy(
+    session: &Session,
+    run_dir: &Path,
+    saved: sysproxy::Saved,
+    apply: impl FnOnce(&sysproxy::Saved) -> std::result::Result<(), String>,
+) -> Result<()> {
+    *lock(&session.system_proxy) = Some(saved.clone());
+    if let Err(error) = save_record(run_dir, session) {
+        *lock(&session.system_proxy) = None;
+        return Err(error);
     }
+    apply(&saved)
+        .map_err(|error| CoreError::Engine(format!("cannot set the system proxy: {error}")))
+}
+
+pub fn start_system_proxy(
+    session: &Session,
+    run_dir: &Path,
+    port: u16,
+    bypass: &[String],
+) -> Result<()> {
+    let saved = sysproxy::prepare(port, bypass)
+        .map_err(|error| CoreError::Engine(format!("cannot read the system proxy: {error}")))?;
+    engage_system_proxy(session, run_dir, saved, sysproxy::apply)
 }
 
 pub fn clear_record(run_dir: &Path) {
     let _ = fs::remove_file(record_path(run_dir));
 }
 
+fn restore_system_settings(record: &Record) -> std::result::Result<(), String> {
+    restore_system_settings_with(
+        record,
+        sysproxy::restore,
+        sysproxy::restore_port,
+        sysdns::restore,
+    )
+}
+
+fn restore_system_settings_with(
+    record: &Record,
+    restore_proxy: fn(&sysproxy::Saved) -> std::result::Result<(), String>,
+    restore_port: fn(u16) -> std::result::Result<(), String>,
+    restore_dns: fn(&sysdns::Saved) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let mut errors = Vec::new();
+    if let Some(saved) = &record.system_proxy_saved {
+        if let Err(error) = restore_proxy(saved) {
+            errors.push(format!("system proxy: {error}"));
+        }
+    } else if record.system_proxy
+        && let Err(error) = restore_port(record.mixed_port)
+    {
+        errors.push(format!("system proxy: {error}"));
+    }
+    if let Some(saved) = &record.system_dns
+        && let Err(error) = restore_dns(saved)
+    {
+        errors.push(format!("system DNS: {error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn finish_recovery(run_dir: &Path, restored: std::result::Result<(), String>) -> Result<()> {
+    if let Err(error) = restored {
+        return Err(CoreError::Engine(format!(
+            "cannot restore the previous system settings: {error}"
+        )));
+    }
+    clear_record(run_dir);
+    Ok(())
+}
+
 pub fn recover(run_dir: &Path) -> Result<()> {
-    let Some(record) = fs::read(record_path(run_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
-    else {
-        return Ok(());
+    let path = record_path(run_dir);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(CoreError::Engine(format!(
+                "cannot read the previous session record: {error}"
+            )));
+        }
     };
+    let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
+        CoreError::Engine(format!("cannot parse the previous session record: {error}"))
+    })?;
     #[cfg(not(target_os = "android"))]
     if let Some(pid) = record.pid {
         let probe = Controller::new(Endpoint::parse(&record.endpoint), String::new());
@@ -424,14 +537,7 @@ pub fn recover(run_dir: &Path) -> Result<()> {
             }
         }
     }
-    if record.system_proxy && sysproxy::points_at(record.mixed_port) {
-        sysproxy::clear(record.mixed_port);
-    }
-    if let Some(saved) = &record.system_dns {
-        sysdns::restore(saved);
-    }
-    clear_record(run_dir);
-    Ok(())
+    finish_recovery(run_dir, restore_system_settings(&record))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -509,6 +615,7 @@ mod tests {
             endpoint: socket.to_string_lossy().into_owned(),
             mixed_port: 1,
             system_proxy: false,
+            system_proxy_saved: None,
             system_dns: None,
         };
         let saved = serde_json::to_vec(&record).unwrap();
@@ -519,6 +626,162 @@ mod tests {
         server.join().unwrap();
         recover(&dir).unwrap();
         assert!(!record_path(&dir).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_record_for_retry() {
+        let dir = std::env::temp_dir().join(format!("po0-recovery-{}", random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let record = Record {
+            pid: None,
+            endpoint: String::new(),
+            mixed_port: 1,
+            system_proxy: false,
+            system_proxy_saved: None,
+            system_dns: None,
+        };
+        let saved = serde_json::to_vec(&record).unwrap();
+        fs::write(record_path(&dir), &saved).unwrap();
+        assert!(finish_recovery(&dir, Err("networksetup failed".into())).is_err());
+        assert_eq!(fs::read(record_path(&dir)).unwrap(), saved);
+        finish_recovery(&dir, Ok(())).unwrap();
+        assert!(!record_path(&dir).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_or_unreadable_record_is_not_treated_as_absent() {
+        let dir = std::env::temp_dir().join(format!("po0-recovery-{}", random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let corrupt = b"{not a session record";
+        fs::write(record_path(&dir), corrupt).unwrap();
+        let error = recover(&dir).unwrap_err().to_string();
+        assert!(
+            error.contains("cannot parse the previous session record"),
+            "{error}"
+        );
+        assert_eq!(fs::read(record_path(&dir)).unwrap(), corrupt);
+        fs::remove_file(record_path(&dir)).unwrap();
+        recover(&dir).unwrap();
+        fs::create_dir_all(record_path(&dir)).unwrap();
+        let error = recover(&dir).unwrap_err().to_string();
+        assert!(
+            error.contains("cannot read the previous session record"),
+            "{error}"
+        );
+        assert!(record_path(&dir).is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_session(dir: &Path) -> Session {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let runtime = Runtime::new(
+            Platform::MacOs,
+            &dir.join("run"),
+            dir.join("home"),
+            RouteMode::SystemProxy,
+            None,
+            port,
+        )
+        .unwrap();
+        Session::new(
+            runtime,
+            Runner::Controlled(Arc::new(AtomicBool::new(true))),
+            1,
+        )
+    }
+
+    #[test]
+    fn proxy_persistence_failure_does_not_touch_system_settings() {
+        let dir = std::env::temp_dir().join(format!("po0-proxy-{}", random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let session = test_session(&dir);
+        fs::create_dir_all(record_path(&dir)).unwrap();
+        let applied = Arc::new(AtomicBool::new(false));
+        let applied_inner = applied.clone();
+        let result = engage_system_proxy(&session, &dir, sysproxy::Saved::default(), move |_| {
+            applied_inner.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!applied.load(Ordering::SeqCst));
+        assert!(lock(&session.system_proxy).is_none());
+        assert!(record_path(&dir).is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_proxy_apply_keeps_the_record_and_saved_state_for_retry() {
+        let dir = std::env::temp_dir().join(format!("po0-proxy-{}", random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let session = test_session(&dir);
+        let result = engage_system_proxy(&session, &dir, sysproxy::Saved::default(), |_| {
+            Err("the system proxy refused the change".into())
+        });
+        assert!(result.is_err());
+        assert!(lock(&session.system_proxy).is_some());
+        let record: Record = serde_json::from_slice(&fs::read(record_path(&dir)).unwrap()).unwrap();
+        assert!(record.system_proxy);
+        assert!(record.system_proxy_saved.is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_proxy_restore_failure_keeps_the_record_for_retry() {
+        let dir = std::env::temp_dir().join(format!("po0-recovery-{}", random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let record = Record {
+            pid: None,
+            endpoint: String::new(),
+            mixed_port: 1,
+            system_proxy: true,
+            system_proxy_saved: None,
+            system_dns: None,
+        };
+        let saved = serde_json::to_vec(&record).unwrap();
+        fs::write(record_path(&dir), &saved).unwrap();
+        let failed = restore_system_settings_with(
+            &record,
+            sysproxy::restore,
+            |_: u16| Err("proxy restore failed".to_owned()),
+            sysdns::restore,
+        );
+        let error = finish_recovery(&dir, failed).unwrap_err();
+        assert!(error.to_string().contains("proxy restore failed"));
+        assert_eq!(fs::read(record_path(&dir)).unwrap(), saved);
+        let retried = restore_system_settings_with(
+            &record,
+            sysproxy::restore,
+            |_: u16| Ok(()),
+            sysdns::restore,
+        );
+        finish_recovery(&dir, retried).unwrap();
+        assert!(!record_path(&dir).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_socket_paths_use_a_private_fallback_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("po0-socket-{}", random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let long = dir.join("x".repeat(120));
+        let path = socket_path(&long).unwrap();
+        let parent = path.parent().unwrap();
+        let expected = format!("po0clash-{}", unsafe { libc::geteuid() });
+        assert_eq!(
+            parent.file_name().unwrap().to_str(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(path.file_name().unwrap(), "ctl.sock");
         fs::remove_dir_all(dir).unwrap();
     }
 }

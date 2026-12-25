@@ -19,6 +19,10 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     if: github.event_name == 'workflow_dispatch' && inputs.platform != 'android'
@@ -28,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           name: windows
@@ -40,7 +44,9 @@ jobs:
         run: |
           $url = 'https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.5.10/Clash.Verge_2.5.10_x64-setup.exe'
           Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\official-verge.exe"
-          Get-FileHash "$env:RUNNER_TEMP\official-verge.exe" -Algorithm SHA256
+          $hash = (Get-FileHash "$env:RUNNER_TEMP\official-verge.exe" -Algorithm SHA256).Hash
+          if ($hash -ne '929da9303b643b80ce309ab29f618e37a5562f515d1fa55ebf5b86c822504450') { throw 'official Verge installer SHA-256 mismatch' }
+          Write-Host $hash
           $policy = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           New-Item -Path $policy -Force | Out-Null
           New-ItemProperty -Path $policy -Name 'clash-verge.exe' -Value '--remote-debugging-port=9223' -Force | Out-Null

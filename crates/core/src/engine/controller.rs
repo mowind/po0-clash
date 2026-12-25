@@ -15,6 +15,10 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_READ: usize = 64 * 1024;
 // Bounds the pending buffer when a peer streams without a newline.
 const STREAM_LINE_LIMIT: usize = 1024 * 1024;
+const HEAD_LIMIT: usize = 64 * 1024;
+const LINE_LIMIT: usize = 8 * 1024;
+const REQUEST_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const RESPONSE_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum Timeout {
@@ -105,10 +109,19 @@ trait Conn: Read + Write + Send {}
 impl<T: Read + Write + Send> Conn for T {}
 
 /// A minimal HTTP/1.1 client for mihomo's external-controller over a Unix socket or named pipe.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Controller {
     pub endpoint: Endpoint,
     secret: String,
+}
+
+impl std::fmt::Debug for Controller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Controller")
+            .field("endpoint", &self.endpoint)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Controller {
@@ -147,8 +160,25 @@ impl Controller {
         body: Option<&Value>,
         timeout: Timeout,
     ) -> io::Result<BufReader<Box<dyn Conn>>> {
-        let mut conn = self.connect(timeout)?;
         let body = body.map(Value::to_string).unwrap_or_default();
+        if body.len() > REQUEST_BODY_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "controller request body too large",
+            ));
+        }
+        if path.bytes().any(|byte| byte == b'\r' || byte == b'\n')
+            || self
+                .secret
+                .bytes()
+                .any(|byte| byte == b'\r' || byte == b'\n')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "controller request contains a newline",
+            ));
+        }
+        let mut conn = self.connect(timeout)?;
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: mihomo\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             self.secret,
@@ -183,14 +213,26 @@ impl Controller {
         let (status, chunked, length) = read_head(&mut reader)?;
         let mut bytes = Vec::new();
         if chunked {
-            while let Some(chunk) = read_chunk(&mut reader)? {
+            while let Some(chunk) = read_chunk(&mut reader, RESPONSE_BODY_LIMIT - bytes.len())? {
+                if bytes.len() + chunk.len() > RESPONSE_BODY_LIMIT {
+                    return Err(response_too_large());
+                }
                 bytes.extend_from_slice(&chunk);
             }
         } else if let Some(length) = length {
+            if length > RESPONSE_BODY_LIMIT {
+                return Err(response_too_large());
+            }
             bytes.resize(length, 0);
             reader.read_exact(&mut bytes)?;
         } else {
-            reader.read_to_end(&mut bytes)?;
+            reader
+                .by_ref()
+                .take(RESPONSE_BODY_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > RESPONSE_BODY_LIMIT {
+                return Err(response_too_large());
+            }
         }
         Ok((status, bytes))
     }
@@ -327,13 +369,40 @@ fn emit_line(bytes: &[u8], on_line: &mut impl FnMut(&str)) {
     }
 }
 
+fn response_too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "controller response too large")
+}
+
 fn read_header_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<()> {
-    line.clear();
-    if reader.read_until(b'\n', line)? == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "connection closed",
-        ));
+    *line = read_line_bytes(reader, LINE_LIMIT)?;
+    Ok(())
+}
+
+fn read_line_bytes(reader: &mut impl BufRead, limit: usize) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        let take = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |offset| offset + 1);
+        if line.len() + take > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "controller line too long",
+            ));
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if line.last() == Some(&b'\n') {
+            break;
+        }
     }
     while line
         .last()
@@ -341,22 +410,17 @@ fn read_header_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result
     {
         line.pop();
     }
-    Ok(())
+    Ok(line)
 }
 
 fn read_line(reader: &mut impl BufRead) -> io::Result<String> {
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "connection closed",
-        ));
-    }
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+    String::from_utf8(read_line_bytes(reader, LINE_LIMIT)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "controller line is not UTF-8"))
 }
 
 fn read_head(reader: &mut impl BufRead) -> io::Result<(u16, bool, Option<usize>)> {
     let status_line = read_line(reader)?;
+    let mut total = status_line.len();
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -365,6 +429,13 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<(u16, bool, Option<usize>)
     let (mut chunked, mut length) = (false, None);
     loop {
         let line = read_line(reader)?;
+        total = total.saturating_add(line.len());
+        if total > HEAD_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "controller response headers too large",
+            ));
+        }
         if line.is_empty() {
             return Ok((status, chunked, length));
         }
@@ -375,18 +446,24 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<(u16, bool, Option<usize>)
         if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
             chunked = true;
         } else if name == "content-length" {
-            length = value.parse().ok();
+            length =
+                Some(value.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "bad content-length")
+                })?);
         }
     }
 }
 
-fn read_chunk(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+fn read_chunk(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let size_line = read_line(reader)?;
     let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
     if size == 0 {
         let _ = read_line(reader);
         return Ok(None);
+    }
+    if size > limit {
+        return Err(response_too_large());
     }
     let mut chunk = vec![0; size];
     reader.read_exact(&mut chunk)?;
@@ -590,5 +667,71 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "stream line too long");
+    }
+
+    #[test]
+    fn rejects_oversized_header_lines() {
+        let mut reader = io::Cursor::new(vec![b'x'; LINE_LIMIT + 1]);
+        let error = read_head(&mut reader).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "controller line too long");
+    }
+
+    #[test]
+    fn rejects_oversized_response_bodies() {
+        let error = read_chunk(&mut io::Cursor::new(b"10\r\n"), 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "controller response too large");
+        let mut reader =
+            io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\n\r\n".to_vec());
+        assert!(read_head(&mut reader).is_ok());
+
+        let declared = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            RESPONSE_BODY_LIMIT + 1
+        );
+        let (controller, server) = serve(Box::leak(declared.into_boxed_str()));
+        let error = controller
+            .request_bytes_within("GET", "/version", None, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "controller response too large");
+        server.join().unwrap();
+
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            RESPONSE_BODY_LIMIT + 1
+        );
+        let (controller, server) = serve(Box::leak(chunked.into_boxed_str()));
+        let error = controller
+            .request_bytes_within("GET", "/version", None, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "controller response too large");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_requests_before_connecting() {
+        let controller = Controller::new(Endpoint::Unix(PathBuf::new()), String::new());
+        let body = Value::String("x".repeat(REQUEST_BODY_LIMIT + 1));
+        let error = match controller.send(
+            "PUT",
+            "/configs",
+            Some(&body),
+            Timeout::Idle(Duration::from_secs(1)),
+        ) {
+            Ok(_) => panic!("oversized request was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn debug_does_not_print_the_secret() {
+        let controller = Controller::new(Endpoint::Unix("/tmp/x".into()), "s3cret".into());
+        let formatted = format!("{controller:?}");
+        assert!(!formatted.contains("s3cret"));
+        assert!(formatted.contains("<redacted>"));
     }
 }

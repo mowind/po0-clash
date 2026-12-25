@@ -87,7 +87,23 @@ impl Secret {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        text.replace(&self.value, &self.label())
+        let label = self.label();
+        let encoded = crate::util::encode_component(&self.value);
+        let mut lowercase_hex = String::with_capacity(encoded.len());
+        let mut chars = encoded.chars();
+        while let Some(ch) = chars.next() {
+            lowercase_hex.push(ch);
+            if ch == '%' {
+                for _ in 0..2 {
+                    if let Some(digit) = chars.next() {
+                        lowercase_hex.push(digit.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        text.replace(&encoded, &label)
+            .replace(&lowercase_hex, &label)
+            .replace(&self.value, &label)
     }
 }
 
@@ -629,15 +645,24 @@ impl Whitelist {
     }
 
     pub fn update(&self, settings: WhitelistSettings) {
+        let mut current = lock(&self.shared.settings);
+        let previous = current.clone();
         {
             let mut results = lock(&self.shared.results);
             let before = results.len();
-            results.retain(|id, _| settings.entries.iter().any(|entry| &entry.id == id));
+            results.retain(|id, _| {
+                let old = previous.entries.iter().find(|entry| &entry.id == id);
+                let new = settings.entries.iter().find(|entry| &entry.id == id);
+                old.zip(new).is_some_and(|(old, new)| {
+                    old.kind == new.kind && old.value == new.value && old.slot == new.slot
+                })
+            });
             if results.len() != before {
                 save_results(&self.shared.results_path, &results);
             }
         }
-        *lock(&self.shared.settings) = settings;
+        *current = settings;
+        drop(current);
         self.kick(false);
     }
 
@@ -760,6 +785,13 @@ fn describe(entry: &EntryRecord) -> Option<Secret> {
 
 fn configured_entries(shared: &Shared, kind: WhitelistKind) -> Option<Vec<(EntryRecord, Secret)>> {
     let settings = lock(&shared.settings);
+    configured_entries_from(&settings, kind)
+}
+
+fn configured_entries_from(
+    settings: &WhitelistSettings,
+    kind: WhitelistKind,
+) -> Option<Vec<(EntryRecord, Secret)>> {
     if !settings.enabled {
         return None;
     }
@@ -825,13 +857,25 @@ fn poll_all(
             route,
             request,
         };
-        let polled = if entries.len() == 1 {
-            vec![client.poll(&entries[0].1)]
+        let mut unique: Vec<&Secret> = Vec::new();
+        let mut owners: Vec<usize> = Vec::with_capacity(entries.len());
+        for (_, secret) in entries {
+            let index = match unique.iter().position(|candidate| *candidate == secret) {
+                Some(index) => index,
+                None => {
+                    unique.push(secret);
+                    unique.len() - 1
+                }
+            };
+            owners.push(index);
+        }
+        let polled = if unique.len() == 1 {
+            vec![client.poll(unique[0])]
         } else {
             thread::scope(|scope| {
-                let handles: Vec<_> = entries
+                let handles: Vec<_> = unique
                     .iter()
-                    .map(|(_, secret)| scope.spawn(|| client.poll(secret)))
+                    .map(|secret| scope.spawn(|| client.poll(secret)))
                     .collect();
                 handles
                     .into_iter()
@@ -840,9 +884,12 @@ fn poll_all(
             })
         };
         if request.cancelled() {
-            return polled.iter().map(|_| None).collect();
+            return entries.iter().map(|_| None).collect();
         }
-        polled
+        owners
+            .into_iter()
+            .map(|index| polled[index].clone())
+            .collect()
     })
 }
 
@@ -853,7 +900,10 @@ fn store_round(
     polled: &[Option<client::Polled>],
     signatures: &mut HashMap<String, String>,
 ) {
-    let current = configured_entries(shared, lane.kind).unwrap_or_default();
+    let settings = lock(&shared.settings);
+    let Some(current) = configured_entries_from(&settings, lane.kind) else {
+        return;
+    };
     let mut recorded = false;
     {
         let mut results = lock(&shared.results);
@@ -862,17 +912,21 @@ fn store_round(
             let Some(polled) = polled else {
                 continue;
             };
-            recorded = true;
-            if current.iter().any(|(still, _)| still.id == entry.id) {
+            if current
+                .iter()
+                .any(|(still, still_secret)| still == entry && still_secret == secret)
+            {
+                recorded = true;
                 let previous = results.insert(entry.id.clone(), polled.result.clone());
                 changed |= previous.is_none_or(|previous| !same_outcome(&previous, &polled.result));
+                log_result(signatures, lane.kind, entry, secret, polled);
             }
-            log_result(signatures, lane.kind, entry, secret, polled);
         }
         if changed {
             save_results(&shared.results_path, &results);
         }
     }
+    drop(settings);
     if recorded {
         (shared.notify)();
     }
@@ -1126,7 +1180,8 @@ fn log_result(
 ) {
     let result = &polled.result;
     let signature = format!("{:?} {:?}", result.outcome, result.ip);
-    let changed = signatures.insert(entry.id.clone(), signature.clone()) != Some(signature);
+    let key = format!("{}:{}", entry.id, secret.value);
+    let changed = signatures.insert(key, signature.clone()) != Some(signature);
     let evicted = result.outcome == WhitelistOutcome::Applied && result.message.is_some();
     if !changed && !evicted && !polled.added {
         return;
@@ -2125,6 +2180,266 @@ mod tests {
         assert_eq!(notified.load(Ordering::SeqCst), 2);
         assert_eq!(lock(&shared.results)["a"].at, 101);
         assert_eq!(fs::read(shared.results_path.clone()).unwrap(), saved);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn redacts_percent_encoded_secrets() {
+        let secret = Secret::new("pgnfw_redact/half+one").unwrap();
+        let encoded = crate::util::encode_component(&secret.value);
+        let lowercase = encoded.replace("%2F", "%2f").replace("%2B", "%2b");
+        let text = format!("{} {encoded} {lowercase}", secret.value);
+        assert_eq!(secret.redact(&text), format!("{0} {0} {0}", secret.label()));
+    }
+
+    #[test]
+    fn duplicate_secrets_share_one_request() {
+        let proxy = hanging_proxy();
+        let port = proxy.port;
+        let shared = Arc::new(Shared {
+            settings: Mutex::new(WhitelistSettings {
+                enabled: true,
+                entries: vec![
+                    EntryRecord::new("a", "", "pgnfw_shared001", WhitelistKind::Po0),
+                    EntryRecord::new("b", "", "pgnfw_shared001", WhitelistKind::Po0),
+                ],
+            }),
+            results: Mutex::default(),
+            results_path: PathBuf::new(),
+            smart_power: false,
+            active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
+            transport: Transport::default(),
+            gate: Gate::default(),
+            route: Box::new(move || RequestRoute::Listener {
+                proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                allow_po0_fallback: false,
+            }),
+            notify: Box::new(|| {}),
+        });
+        let entries = configured_entries(&shared, WhitelistKind::Po0).unwrap();
+        assert_eq!(entries.len(), 2);
+        let waiting = shared.clone();
+        let worker = thread::spawn(move || poll_all(&waiting, WhitelistKind::Po0, &entries));
+        proxy
+            .heads
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request reached the proxy");
+        assert!(
+            proxy
+                .heads
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "duplicate secret polled twice"
+        );
+        let guard = shared.begin_transition();
+        let polled = worker.join().unwrap();
+        assert_eq!(polled.len(), 2);
+        assert!(polled.iter().all(Option::is_none));
+        drop(guard);
+        assert!(proxy.heads.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_result_for_a_replaced_secret_is_not_stored() {
+        let current = WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord::new(
+                "a",
+                "",
+                "pgnfw_current001",
+                WhitelistKind::Po0,
+            )],
+        };
+        let seeded = WhitelistResult {
+            outcome: WhitelistOutcome::Applied,
+            ip: Some("1.1.1.0/24".into()),
+            message: None,
+            at: 100,
+        };
+        let mut results = HashMap::new();
+        results.insert("a".to_string(), seeded.clone());
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counted = notified.clone();
+        let shared = Shared {
+            settings: Mutex::new(current),
+            results: Mutex::new(results),
+            results_path: PathBuf::new(),
+            smart_power: false,
+            active: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
+            engine_running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            traffic_until: Mutex::new(None),
+            last_failure_trigger: Mutex::new(None),
+            transport: Transport::default(),
+            gate: Gate::default(),
+            route: Box::new(|| RequestRoute::Direct),
+            notify: Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let lane = Lane {
+            kind: WhitelistKind::Po0,
+            interval: PO0_INTERVAL,
+            wake: Mutex::default(),
+            signal: Condvar::new(),
+        };
+        let old_entry = EntryRecord::new("a", "", "pgnfw_oldvalue01", WhitelistKind::Po0);
+        let old_secret = Secret::new(&old_entry.value).unwrap();
+        let entries = vec![(old_entry, old_secret)];
+        let polled = vec![Some(client::Polled {
+            result: WhitelistResult {
+                outcome: WhitelistOutcome::Applied,
+                ip: Some("2.2.2.0/24".into()),
+                message: None,
+                at: 200,
+            },
+            added: false,
+        })];
+        let mut signatures = HashMap::new();
+        store_round(&shared, &lane, &entries, &polled, &mut signatures);
+        assert_eq!(lock(&shared.results)["a"], seeded);
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        assert!(signatures.is_empty());
+    }
+
+    #[test]
+    fn a_concurrent_secret_change_never_leaves_its_old_result() {
+        for _ in 0..500 {
+            let old = WhitelistSettings {
+                enabled: true,
+                entries: vec![EntryRecord::new(
+                    "a",
+                    "",
+                    "pgnfw_oldvalue01",
+                    WhitelistKind::Po0,
+                )],
+            };
+            let new = WhitelistSettings {
+                enabled: true,
+                entries: vec![EntryRecord::new(
+                    "a",
+                    "",
+                    "pgnfw_current001",
+                    WhitelistKind::Po0,
+                )],
+            };
+            let shared = Arc::new(Shared {
+                settings: Mutex::new(old),
+                results: Mutex::default(),
+                results_path: PathBuf::new(),
+                smart_power: false,
+                active: AtomicBool::new(true),
+                suspended: AtomicBool::new(false),
+                engine_running: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                traffic_until: Mutex::new(None),
+                last_failure_trigger: Mutex::new(None),
+                transport: Transport::default(),
+                gate: Gate::default(),
+                route: Box::new(|| RequestRoute::Direct),
+                notify: Box::new(|| {}),
+            });
+            let lane = |kind| {
+                Arc::new(Lane {
+                    kind,
+                    interval: PO0_INTERVAL,
+                    wake: Mutex::default(),
+                    signal: Condvar::new(),
+                })
+            };
+            let whitelist = Whitelist {
+                shared: shared.clone(),
+                lanes: [lane(WhitelistKind::Po0), lane(WhitelistKind::Ggy)],
+            };
+            let entries = configured_entries(&shared, WhitelistKind::Po0).unwrap();
+            let polled = vec![Some(client::Polled {
+                result: WhitelistResult {
+                    outcome: WhitelistOutcome::Applied,
+                    ip: Some("2.2.2.0/24".into()),
+                    message: None,
+                    at: 200,
+                },
+                added: false,
+            })];
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            thread::scope(|scope| {
+                let waiter = barrier.clone();
+                let worker_shared = &shared;
+                let worker_entries = &entries;
+                let worker_polled = &polled;
+                let worker_lane = &whitelist.lanes[0];
+                scope.spawn(move || {
+                    waiter.wait();
+                    let mut signatures = HashMap::new();
+                    store_round(
+                        worker_shared,
+                        worker_lane,
+                        worker_entries,
+                        worker_polled,
+                        &mut signatures,
+                    );
+                });
+                barrier.wait();
+                whitelist.update(new);
+            });
+            assert!(
+                lock(&shared.results).is_empty(),
+                "a result for the replaced secret survived the concurrent update"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_an_entry_secret_drops_its_old_result() {
+        let dir = std::env::temp_dir().join(format!("po0-wl-change-{}", util::random_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("results.json");
+        let seeded = WhitelistResult {
+            outcome: WhitelistOutcome::Applied,
+            ip: Some("1.1.1.0/24".into()),
+            message: None,
+            at: 100,
+        };
+        let mut results = HashMap::new();
+        results.insert("a".to_string(), seeded.clone());
+        save_results(&path, &results);
+        let proxy = hanging_proxy();
+        let port = proxy.port;
+        let whitelist = Whitelist::start(
+            WhitelistSettings {
+                enabled: true,
+                entries: vec![EntryRecord::new(
+                    "a",
+                    "",
+                    "pgnfw_oldvalue01",
+                    WhitelistKind::Po0,
+                )],
+            },
+            path,
+            Box::new(move || RequestRoute::Listener {
+                proxy: format!("PROXY user:pass@127.0.0.1:{port}"),
+                allow_po0_fallback: false,
+            }),
+            Box::new(|| {}),
+        );
+        assert_eq!(whitelist.state().entries[0].result, Some(seeded));
+        whitelist.update(WhitelistSettings {
+            enabled: true,
+            entries: vec![EntryRecord::new(
+                "a",
+                "",
+                "pgnfw_newvalue01",
+                WhitelistKind::Po0,
+            )],
+        });
+        assert_eq!(whitelist.state().entries[0].result, None);
+        whitelist.stop();
         let _ = fs::remove_dir_all(dir);
     }
 }

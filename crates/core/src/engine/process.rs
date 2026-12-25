@@ -153,10 +153,50 @@ fn stop_tun_runner(child: &mut Child, signal: i32) -> std::io::Result<()> {
 
 fn pipe_lines(stream: impl Read + Send + 'static, log: Arc<LogFile>) {
     thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stream);
+        while let Ok(Some(line)) = read_line_limited(&mut reader) {
             log.line(&line);
         }
     });
+}
+
+fn read_line_limited(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        any = true;
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let body = newline.unwrap_or(available.len());
+        if bytes.len() < crate::logfile::MAX_LINE_BYTES {
+            let take = body.min(crate::logfile::MAX_LINE_BYTES - bytes.len());
+            bytes.extend_from_slice(&available[..take]);
+            if take < body {
+                truncated = true;
+            }
+        } else if body > 0 {
+            truncated = true;
+        }
+        reader.consume(newline.map_or(body, |index| index + 1));
+        if newline.is_some() {
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        return Ok(Some(crate::logfile::clip_line(&text)));
+    }
+    if text.ends_with('\r') {
+        text.pop();
+    }
+    Ok(Some(text))
 }
 
 /// Best effort for a process left behind by a crashed app: only a pid that still serves our
@@ -225,5 +265,26 @@ mod job {
                 unsafe { CloseHandle(self.0) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn reads_an_overlong_line_without_losing_the_next_one() {
+        let mut input = vec![b'x'; crate::logfile::MAX_LINE_BYTES * 3];
+        input.extend_from_slice("\n中文下一行\n".as_bytes());
+        let mut reader = BufReader::new(Cursor::new(input));
+        let first = read_line_limited(&mut reader).unwrap().unwrap();
+        assert!(first.ends_with("[truncated]"));
+        assert!(first.len() <= crate::logfile::MAX_LINE_BYTES);
+        assert_eq!(
+            read_line_limited(&mut reader).unwrap().unwrap(),
+            "中文下一行"
+        );
+        assert!(read_line_limited(&mut reader).unwrap().is_none());
     }
 }

@@ -99,6 +99,24 @@ make_icon() {
   iconutil -c icns "$set" -o "$1"
 }
 
+copy_licenses() {
+  local dest="$app/Contents/Resources/licenses"
+  local files=(LICENSE NOTICE THIRD_PARTY_NOTICES.md mihomo/tsubasa/LICENSE mihomo/tsubasa/NOTICE) file
+  mkdir -p "$dest/mihomo/tsubasa"
+  for file in "${files[@]}"; do
+    cp "$root/$file" "$dest/$file"
+    if [[ ! -s "$dest/$file" ]]; then
+      echo "missing license resource: $dest/$file" >&2
+      exit 1
+    fi
+    chmod 644 "$dest/$file"
+    if ! cmp -s "$root/$file" "$dest/$file"; then
+      echo "license resource content mismatch: $dest/$file" >&2
+      exit 1
+    fi
+  done
+}
+
 build_app() {
   local bins=() e2e=() arch bin_dir
   for arch in $archs; do
@@ -127,6 +145,7 @@ build_app() {
   cp "$app_dir"/Resources/MenuBarIcon*.png "$app/Contents/Resources/"
   cp -R "$root/apps/windows/dist" "$app/Contents/Resources/web"
   make_icon "$app/Contents/Resources/AppIcon.icns"
+  copy_licenses
 
   codesign --force --sign - "$app/Contents/MacOS/mihomo"
   codesign --force --sign - --identifier "$bundle_id" "$app"
@@ -137,6 +156,7 @@ build_app() {
 
 mkdir -p "$work" "$dist"
 build_core
+swift test --package-path "$app_dir"
 build_mihomo
 build_web
 build_app

@@ -275,7 +275,7 @@ fun ShareNodesScreen(vm: AppViewModel, profile: Profile, onBack: () -> Unit) {
         onBack,
         actions = listOf(
             PageAction(LineIcons.Plus, importTitle, busy = AppViewModel.busyProfile(profile.id) in busy) {
-                sheets.show { TextSheet(importTitle, linksHint, multiline = true, confirm = add) { text, _ -> vm.importLinks(text) } }
+                showShareLinkImport(sheets, vm, importTitle, linksHint, add)
             },
         ),
     ) {

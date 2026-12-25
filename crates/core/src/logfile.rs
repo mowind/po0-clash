@@ -4,6 +4,22 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 const LIMIT: u64 = 2 << 20;
+pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024;
+const TRUNCATED: &str = " [truncated]";
+
+pub(crate) fn clip_line(text: &str) -> String {
+    if text.len() <= MAX_LINE_BYTES - TRUNCATED.len() {
+        return text.to_owned();
+    }
+    let mut end = MAX_LINE_BYTES - TRUNCATED.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut clipped = String::with_capacity(end + TRUNCATED.len());
+    clipped.push_str(&text[..end]);
+    clipped.push_str(TRUNCATED);
+    clipped
+}
 
 /// Appends lines to `path`, moving it to `path.1` once it passes 2 MiB.
 pub struct LogFile {
@@ -25,6 +41,7 @@ impl LogFile {
     }
 
     pub fn line(&self, text: &str) {
+        let text = clip_line(text);
         let mut guard = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.as_ref().is_some_and(|(_, size)| *size > LIMIT) {
             *guard = None;
@@ -127,6 +144,19 @@ mod tests {
         assert!(dir.join("core.log.1").exists());
         assert!(fs::metadata(dir.join("core.log")).unwrap().len() < LIMIT);
         assert!(log.read_all().len() > LIMIT as usize);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clips_an_overlong_line_and_marks_the_cut() {
+        let dir = std::env::temp_dir().join(format!("po0-log-{}", crate::util::random_id()));
+        let log = LogFile::new(dir.join("core.log"));
+        log.line(&"x".repeat(MAX_LINE_BYTES * 2));
+        let text = log.read_all();
+        let message = text.split_once(' ').unwrap().1.trim_end();
+        assert!(message.ends_with("[truncated]"));
+        assert!(message.len() <= MAX_LINE_BYTES);
+        assert!(message.is_char_boundary(message.len() - 12));
         fs::remove_dir_all(dir).unwrap();
     }
 }

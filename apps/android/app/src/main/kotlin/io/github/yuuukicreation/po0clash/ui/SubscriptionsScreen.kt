@@ -115,7 +115,7 @@ private fun ProfileList(vm: AppViewModel, profiles: List<Profile>, onOpen: (Prof
             )
         },
         PageAction(LineIcons.Link, importNode, enabled = !adding) {
-            sheets.show { TextSheet(importNode, linksHint, multiline = true, confirm = add) { text, _ -> vm.importLinks(text) } }
+            showShareLinkImport(sheets, vm, importNode, linksHint, add)
         },
         PageAction(LineIcons.Plus, addTitle, busy = adding, onClick = addProfile),
     )

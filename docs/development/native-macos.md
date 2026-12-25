@@ -34,6 +34,11 @@ Swift 外壳（主窗口加菜单栏），代码在 `apps/macos`，方案见 [na
 ## 数据与迁移
 
 - 内核数据目录：`~/Library/Application Support/io.github.yuuukicreation.po0clash/core`，与 Flutter 版的文件分开。
+- 应用自有数据目录和 `core` 子目录收紧为 0700，`core/settings.json` 为 0600；启动、设置保存和刷新后检查，遇到符号链接不跟随。
+- 启用内核的自动设置系统 DNS 且虚拟网卡运行时，只给当前物理主网络服务补上备用 DNS，写入前把原值原子写进应用自有目录的
+  `primary-system-dns.json`（0600）；启动、网络变化、休眠唤醒和引擎状态变化后重新核对，每次通知都重新读取引擎选项并丢弃过期结果。
+  记录保存服务的稳定标识和名称，恢复时按当前有效服务定位；用户改过就停止重写，服务消失或更名时隔离失效记录且不阻断其他服务，
+  退出时恢复并清空，控制器停止后迟到的工作不再改动系统 DNS。保存设置后等待权限检查期间的新设置也会继续收敛到最新值。
 - Flutter 版没有启用沙盒，数据就在上一级目录。首次启动时把其中的 `database.sqlite` 交给内核；Flutter 在 macOS 上把
   shared_preferences 存在本应用 ID 的 `UserDefaults` 里（`flutter.*` 键），应用把这些键导出成
   `core/legacy_shared_preferences.json`（与桌面其它平台的 `shared_preferences.json` 同格式）再交给内核。
@@ -43,7 +48,18 @@ Swift 外壳（主窗口加菜单栏），代码在 `apps/macos`，方案见 [na
 不用 Network Extension（ADR 0018）。选择虚拟网卡、或以虚拟网卡模式连接时，如果
 `/Library/Application Support/io.github.yuuukicreation.po0clash/mihomo` 不存在、不是 root 所有的 setuid 文件，或与包内
 mihomo 的 SHA-256 不同，就弹一次管理员授权，复制并设为 `root:wheel 4755`，然后把该路径交给内核。用户取消时退回系统代理。
-系统代理模式始终使用包内的 mihomo。
+系统代理模式始终使用包内的 mihomo。已安装的 root:wheel 单链接副本如果只是模式过期（例如丢失 setuid），仍会经校验后重新暂存和授权安装；
+属主不符、可被组/其他写入、多链接、符号链接等不安全路径继续拒绝，失败保留旧文件。
+
+安装前预检包内 mihomo：lstat 只接受属主可信且组/其他不可写的普通文件（拒符号链接和硬链接），校验 SHA-256，并跑
+`codesign --verify --strict`；ad-hoc 签名只作完整性辅助，不能证明发布者。提权命令在安装目录用 `mktemp` 建独占暂存文件并设
+`trap` 清理，复制后 `chown root:wheel`、`chmod 755`，在 `chmod 4755` 前、后各校验一次 SHA-256，成功才 `mv` 替换；失败保留
+旧文件。安装目录及父目录的属主、可写性先校验；已安装文件还要求 root 属主、setuid、单链接。
+
+网络变化由 `NWPathMonitor` 观察：签名只含 `path.status`、过滤后的物理接口 `name:type`（wifi/wiredEthernet/cellular）、
+网关和 `isExpensive`/`isConstrained` 等，首次事件只建立基线，1 秒防抖后仅在 satisfied 状态通知内核。睡眠前暂停观察，
+唤醒后恢复并通知一次；物理网络服务合并 `SCDynamicStore` 的 ServiceOrder 与已发现的 IPv4 服务并跳过 utun 等虚拟接口，
+优先选 `netstat -rn -f inet` 默认路由对应的接口。
 
 ## 安装
 
@@ -58,10 +74,12 @@ Flutter 版先发正常退出的 Apple 事件，再退回 SIGTERM，并结束它
 
 `build`（macos-26）：
 
-1. `cargo test -p po0-core`；
+1. `cargo test -p po0-core`；`swift test --package-path apps/macos` 跑 Po0System 的 Swift 单元测试；
 2. `WITH_E2E=1 ARCHS="arm64 x86_64" apps/macos/scripts/bundle.sh`：构建 `po0-ffi` 静态库、用宿主 debug 库生成 Swift 绑定、
    构建 darwin 版 mihomo，在 `apps/windows` 里 `npm ci && npm run build` 并把 `dist` 复制为 `Contents/Resources/web`，
    组装通用的 `po0-clash.app` 并 ad-hoc 签名，打包成 `dist/po0-clash-macos.zip`，另外编出通用的检查工具 `dist/po0-e2e`；
+   签名前把根 `LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md` 和 `mihomo/tsubasa/{LICENSE,NOTICE}` 复制到
+   `Contents/Resources/licenses/`；
 3. 用刚构建的 mihomo 跑内核的真实引擎测试，上传应用和检查工具。
 
 `check`（macos-26、macos-14、macos-15-intel 各一份，只下载产物、不编译；GitHub 已不提供 macOS 13）：

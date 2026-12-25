@@ -348,6 +348,19 @@
     <plurals name="imported_links">
         <item quantity="other">%d 件のノードをインポートしました</item>
     </plurals>
+    <string name="share_link_preview_title">共有リンクを確認</string>
+    <string name="share_link_preview_summary">%1$d 件のリンクが見つかりました。インポート前に確認してください。</string>
+    <string name="share_link_preview_warnings">%1$d 件に注意が必要です</string>
+    <string name="share_link_preview_from_base64">base64 サブスクリプションからデコードしました。</string>
+    <string name="share_link_preview_none">共有リンクが見つかりません</string>
+    <string name="share_link_preview_secret_notice">パスワードとキーは表示されません。</string>
+    <string name="share_link_preview_import">リンクをインポート</string>
+    <string name="share_link_preview_unnamed">無名ノード</string>
+    <string name="share_link_preview_unknown">不明</string>
+    <string name="share_link_preview_no_tls">TLS なし</string>
+    <string name="share_link_preview_skip_verify">証明書チェック無効</string>
+    <string name="share_link_preview_no_sni">SNI 未設定</string>
+    <string name="share_link_preview_unparsed">フィールドを読み取れません</string>
     <plurals name="whitelist_summary">
         <item quantity="other">%2$d 件中 %1$d 件を登録済み</item>
     </plurals>

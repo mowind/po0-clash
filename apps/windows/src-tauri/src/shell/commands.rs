@@ -10,7 +10,7 @@ use super::po0::{
     Profile, ProfileEdit, ProfileOverride, Provider, ProviderKind, ProxyGroup, RestoreScope,
     RouteMode, Rule, RuleMatch, Script, Status, Traffic, TrafficOverview, WebDav, WhitelistState,
 };
-use super::{Launch, LaunchNotice, autostart, hotkeys, language, loopback};
+use super::{Launch, LaunchNotice, autostart, hotkeys, language, loopback, tray};
 
 type CoreState<'a> = State<'a, Arc<Core>>;
 type Reply<T> = Result<T, String>;
@@ -328,6 +328,7 @@ pub async fn set_app_settings(
 ) -> Reply<()> {
     blocking(&core, move |c| c.set_app_settings(settings)).await?;
     hotkeys::refresh(&app);
+    tray::refresh(&app);
     Ok(())
 }
 

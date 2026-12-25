@@ -96,6 +96,12 @@ mirror_enum!(Change {
     Whitelist,
     DelayTest
 });
+mirror_enum!(ShareLinkRisk {
+    NoTls,
+    SkippedCertCheck,
+    NoSni,
+    Unparsed
+});
 mirror_enum!(DelayTestState {
     Running,
     Completed,
@@ -813,6 +819,23 @@ pub struct TrafficOverview {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct TelemetrySnapshot {
+    pub at: i64,
+    pub active: bool,
+    pub suspended: bool,
+    pub memory: u64,
+    pub traffic: Traffic,
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub active_count: u32,
+    pub tcp_count: u32,
+    pub udp_count: u32,
+    pub request_count: u32,
+    pub log_count: u32,
+    pub log_cap: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct LogEntry {
     pub level: LogLevel,
     pub message: String,
@@ -961,6 +984,64 @@ mirror_record!(ShareNode {
     name: String,
     kind: String,
 });
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ShareLinkItem {
+    pub index: u32,
+    pub valid: bool,
+    pub name: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: String,
+    pub sni: String,
+    pub transport: String,
+    pub obfs: String,
+    pub look: String,
+    pub tls: bool,
+    pub risks: Vec<ShareLinkRisk>,
+    pub warnings: Vec<String>,
+    pub error: String,
+}
+
+impl From<core::ShareLinkItem> for ShareLinkItem {
+    fn from(value: core::ShareLinkItem) -> Self {
+        Self {
+            index: value.index,
+            valid: value.valid,
+            name: value.name,
+            scheme: value.scheme,
+            host: value.host,
+            port: value.port,
+            sni: value.sni,
+            transport: value.transport,
+            obfs: value.obfs,
+            look: value.look,
+            tls: value.tls,
+            risks: value.risks.into_iter().map(Into::into).collect(),
+            warnings: value.warnings,
+            error: value.error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ShareLinkReview {
+    pub items: Vec<ShareLinkItem>,
+    pub from_base64: bool,
+    pub valid_count: u32,
+    pub invalid_count: u32,
+}
+
+impl From<core::ShareLinkReview> for ShareLinkReview {
+    fn from(value: core::ShareLinkReview) -> Self {
+        Self {
+            items: value.items.into_iter().map(Into::into).collect(),
+            from_base64: value.from_base64,
+            valid_count: value.valid_count,
+            invalid_count: value.invalid_count,
+        }
+    }
+}
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ProfileParts {
@@ -1223,6 +1304,25 @@ impl Po0Core {
         }
     }
 
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let snapshot = self.inner.telemetry_snapshot();
+        TelemetrySnapshot {
+            at: snapshot.at,
+            active: snapshot.active,
+            suspended: snapshot.suspended,
+            memory: snapshot.memory,
+            traffic: snapshot.traffic.into(),
+            upload_total: snapshot.upload_total,
+            download_total: snapshot.download_total,
+            active_count: snapshot.active_count,
+            tcp_count: snapshot.tcp_count,
+            udp_count: snapshot.udp_count,
+            request_count: snapshot.request_count,
+            log_count: snapshot.log_count,
+            log_cap: snapshot.log_cap,
+        }
+    }
+
     pub fn traffic_history(&self) -> Vec<Traffic> {
         convert(self.inner.traffic_history())
     }
@@ -1464,6 +1564,10 @@ impl Po0Core {
         })
     }
 
+    pub fn preview_share_links(&self, text: String) -> ShareLinkReview {
+        core::preview_share_links(&text).into()
+    }
+
     pub fn groups(&self) -> Result<Vec<ProxyGroup>> {
         Ok(self.inner.groups()?.into_iter().map(Into::into).collect())
     }
@@ -1590,5 +1694,22 @@ impl Po0Core {
 
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_link_preview_maps_obfs_and_look() {
+        let review = ShareLinkReview::from(core::preview_share_links(
+            "tsubasa://pw@example.com:15300?obfs=quic&obfs-prefix=quic#O\ntsubasa://pw@example.com:15300?transport=tcp&sni=edge.example&look=tls#L",
+        ));
+        assert_eq!(review.valid_count, 2);
+        assert_eq!(review.items[0].obfs, "quic");
+        assert_eq!(review.items[0].look, "");
+        assert_eq!(review.items[1].obfs, "");
+        assert_eq!(review.items[1].look, "tls");
     }
 }

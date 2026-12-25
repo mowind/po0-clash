@@ -12,7 +12,9 @@ use serde_json::Value;
 use super::controller::parse_json_bytes;
 use super::{Controller, lock};
 use crate::error::Result;
-use crate::model::{Connection, Connections, LogEntry, Traffic, TrafficOverview};
+use crate::model::{
+    Connection, Connections, LogEntry, TelemetrySnapshot, Traffic, TrafficOverview,
+};
 use crate::options::LogLevel;
 use crate::util;
 
@@ -189,12 +191,21 @@ impl Monitor {
         } else {
             (upload_total, download_total)
         };
-        *lock(&self.connections) = Connections {
+        self.replace_connections(upload_total, download_total, items);
+        Ok(())
+    }
+
+    /// A falling cumulative counter means the upstream reset; the old chart window no longer belongs to this run.
+    fn replace_connections(&self, upload_total: u64, download_total: u64, items: Vec<Connection>) {
+        let mut connections = lock(&self.connections);
+        if upload_total < connections.upload_total || download_total < connections.download_total {
+            lock(&self.traffic).clear();
+        }
+        *connections = Connections {
             upload_total,
             download_total,
             items,
         };
-        Ok(())
     }
 
     fn record(&self, traffic: Traffic) {
@@ -286,6 +297,41 @@ impl Monitor {
             tcp_count,
             udp_count,
             request_count,
+        }
+    }
+
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let (upload_total, download_total, active_count, tcp_count, udp_count) = {
+            let connections = lock(&self.connections);
+            let count = |network: &str| {
+                connections
+                    .items
+                    .iter()
+                    .filter(|item| item.network.eq_ignore_ascii_case(network))
+                    .count() as u32
+            };
+            (
+                connections.upload_total,
+                connections.download_total,
+                connections.items.len() as u32,
+                count("tcp"),
+                count("udp"),
+            )
+        };
+        TelemetrySnapshot {
+            at: util::now(),
+            active: !self.inactive.load(Ordering::Relaxed),
+            suspended: self.suspended.load(Ordering::Relaxed),
+            memory: self.memory(),
+            traffic: self.traffic(),
+            upload_total,
+            download_total,
+            active_count,
+            tcp_count,
+            udp_count,
+            request_count: lock(&self.requests).len() as u32,
+            log_count: lock(&self.logs).len() as u32,
+            log_cap: KEPT as u32,
         }
     }
 
@@ -1062,6 +1108,74 @@ mod tests {
                 request_count: KEPT as u32,
             }
         );
+    }
+
+    #[test]
+    fn telemetry_snapshot_is_small_and_current() {
+        let monitor = Monitor::default();
+        monitor.record(Traffic { up: 12, down: 34 });
+        monitor.memory.store(42, Ordering::Relaxed);
+        *lock(&monitor.connections) = Connections {
+            upload_total: 123,
+            download_total: 456,
+            items: vec![
+                Connection {
+                    network: "tcp".into(),
+                    ..Connection::default()
+                },
+                Connection {
+                    network: "udp".into(),
+                    ..Connection::default()
+                },
+                Connection {
+                    network: "udp".into(),
+                    ..Connection::default()
+                },
+            ],
+        };
+        lock(&monitor.requests).record(&Connection::default());
+        lock(&monitor.logs).push_back(LogEntry {
+            level: LogLevel::Info,
+            message: "not in snapshot".into(),
+            at: 0,
+        });
+        monitor.set_active(false);
+        monitor.set_suspended(true);
+
+        let snapshot = monitor.telemetry_snapshot();
+        assert!(snapshot.at > 0);
+        assert!(!snapshot.active);
+        assert!(snapshot.suspended);
+        assert_eq!(snapshot.memory, 42);
+        assert_eq!(snapshot.traffic, Traffic { up: 12, down: 34 });
+        assert_eq!((snapshot.upload_total, snapshot.download_total), (123, 456));
+        assert_eq!(snapshot.active_count, 3);
+        assert_eq!((snapshot.tcp_count, snapshot.udp_count), (1, 2));
+        assert_eq!(snapshot.request_count, 1);
+        assert_eq!(snapshot.log_count, 1);
+        assert_eq!(snapshot.log_cap, KEPT as u32);
+
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert!(value.get("logs").is_none());
+        assert!(value.get("history").is_none());
+        assert!(!monitor.should_poll_connections());
+    }
+
+    #[test]
+    fn telemetry_window_clears_when_totals_fall() {
+        let monitor = Monitor::default();
+        monitor.record(Traffic { up: 1, down: 2 });
+        monitor.replace_connections(100, 200, Vec::new());
+        assert_eq!(monitor.traffic_history().len(), 1);
+
+        monitor.replace_connections(101, 201, Vec::new());
+        assert_eq!(monitor.traffic_history().len(), 1);
+
+        monitor.replace_connections(100, 201, Vec::new());
+        assert!(monitor.traffic_history().is_empty());
+        monitor.record(Traffic { up: 3, down: 4 });
+        monitor.replace_connections(100, 200, Vec::new());
+        assert!(monitor.traffic_history().is_empty());
     }
 
     #[test]

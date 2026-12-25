@@ -14,11 +14,12 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
   FLUTTER_VERSION: '3.47.1'
@@ -29,6 +30,7 @@ jobs:
   build:
     name: ${{ matrix.platform }}${{ matrix.arch && format('-{0}', matrix.arch) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -152,6 +154,10 @@ jobs:
     needs: [ build ]
     if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4

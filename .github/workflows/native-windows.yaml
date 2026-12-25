@@ -60,16 +60,18 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: stable
-          cache-dependency-path: mihomo/upstream/go.sum
+          go-version-file: mihomo/tsubasa/go.mod
+          cache-dependency-path: |
+            mihomo/tsubasa/go.sum
+            mihomo/upstream/go.sum
 
       - uses: actions/setup-node@v5
         with:
-          node-version: lts/*
+          node-version: 22
           cache: npm
           cache-dependency-path: apps/windows/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: Swatinem/rust-cache@v2
         with:

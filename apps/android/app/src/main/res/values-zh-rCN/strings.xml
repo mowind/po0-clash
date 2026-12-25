@@ -32,6 +32,19 @@
     <plurals name="imported_links">
         <item quantity="other">已导入 %d 个节点</item>
     </plurals>
+    <string name="share_link_preview_title">确认分享链接</string>
+    <string name="share_link_preview_summary">发现 %1$d 条链接，导入前请检查。</string>
+    <string name="share_link_preview_warnings">%1$d 条需要注意</string>
+    <string name="share_link_preview_from_base64">已从 base64 订阅解码。</string>
+    <string name="share_link_preview_none">未找到分享链接</string>
+    <string name="share_link_preview_secret_notice">不显示密码和密钥。</string>
+    <string name="share_link_preview_import">导入链接</string>
+    <string name="share_link_preview_unnamed">未命名节点</string>
+    <string name="share_link_preview_unknown">未知</string>
+    <string name="share_link_preview_no_tls">未启用 TLS</string>
+    <string name="share_link_preview_skip_verify">已关闭证书校验</string>
+    <string name="share_link_preview_no_sni">未设置 SNI</string>
+    <string name="share_link_preview_unparsed">无法读取字段</string>
     <string name="usage">已用 %1$s / 共 %2$s</string>
     <string name="updated">上次更新于%s</string>
     <string name="just_now">刚刚</string>

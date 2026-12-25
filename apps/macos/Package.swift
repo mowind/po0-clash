@@ -23,6 +23,7 @@ let package = Package(
             path: "Sources/Po0E2E"
         ),
         .target(name: "Po0System", path: "Sources/Po0System"),
+        .testTarget(name: "Po0SystemTests", dependencies: ["Po0System"], path: "Tests/Po0SystemTests"),
         .systemLibrary(name: "Po0FFIFFI", path: "Sources/Po0FFIFFI"),
         .target(
             name: "Po0FFI",

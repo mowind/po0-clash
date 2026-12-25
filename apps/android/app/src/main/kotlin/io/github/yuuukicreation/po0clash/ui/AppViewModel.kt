@@ -23,6 +23,7 @@ import io.github.yuuukicreation.po0clash.core.ProviderKind
 import io.github.yuuukicreation.po0clash.core.Release
 import io.github.yuuukicreation.po0clash.core.RestoreScope
 import io.github.yuuukicreation.po0clash.core.Script
+import io.github.yuuukicreation.po0clash.core.ShareLinkReview
 import io.github.yuuukicreation.po0clash.core.ShareNode
 import io.github.yuuukicreation.po0clash.engine
 import io.github.yuuukicreation.po0clash.userMessage
@@ -329,6 +330,8 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         if (name.isNotBlank()) core.editProfile(profile.id, ProfileEdit(name.trim(), profile.url, profile.autoUpdate, profile.updateHours))
         null
     }
+
+    fun previewShareLinks(text: String): ShareLinkReview = core.previewShareLinks(text)
 
     fun importLinks(text: String) = launch(BUSY_PROFILES) {
         val result = core.importLinks(text)

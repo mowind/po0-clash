@@ -55,6 +55,7 @@ docs/*
 !docs/design/
 !docs/features/
 !docs/development/
+!docs/research/
 
 
 # Android Studio will place build artifacts here
@@ -89,3 +90,6 @@ devtools_options.yaml
 
 # Native apps (Rust workspace)
 /target/
+
+# Built locally by tsubasa interop tests
+/mihomo/tsubasa/interopserver

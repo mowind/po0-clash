@@ -7,59 +7,9 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use super::po0::{Core, EngineState, RouteMode};
 use super::{language, show_window};
+use crate::tray_text::labels as tray_labels;
 
 const TRAY_ID: &str = "main";
-
-struct Labels {
-    connect: &'static str,
-    open: &'static str,
-    quit: &'static str,
-    stopped: &'static str,
-    starting: &'static str,
-    running: &'static str,
-    failed: &'static str,
-}
-
-fn labels(app: &AppHandle) -> Labels {
-    match language(&app.state::<Arc<Core>>()) {
-        "zh" => Labels {
-            connect: "连接",
-            open: "打开 po0-clash",
-            quit: "退出",
-            stopped: "未连接",
-            starting: "正在连接",
-            running: "已连接",
-            failed: "连接失败",
-        },
-        "ja" => Labels {
-            connect: "接続",
-            open: "po0-clashを開く",
-            quit: "終了",
-            stopped: "未接続",
-            starting: "接続中",
-            running: "接続済み",
-            failed: "接続に失敗しました",
-        },
-        "ru" => Labels {
-            connect: "Подключить",
-            open: "Открыть po0-clash",
-            quit: "Выйти",
-            stopped: "Не подключено",
-            starting: "Подключение",
-            running: "Подключено",
-            failed: "Не удалось подключиться",
-        },
-        _ => Labels {
-            connect: "Connect",
-            open: "Open po0-clash",
-            quit: "Quit",
-            stopped: "Disconnected",
-            starting: "Connecting",
-            running: "Connected",
-            failed: "Connection failed",
-        },
-    }
-}
 
 fn icon(engine: &EngineState, route_mode: RouteMode) -> Image<'static> {
     let bytes: &'static [u8] = match (engine, route_mode) {
@@ -74,11 +24,13 @@ fn icon(engine: &EngineState, route_mode: RouteMode) -> Image<'static> {
 
 struct Tray {
     connect: CheckMenuItem<Wry>,
+    open: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
     refreshing: Mutex<()>,
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let labels = labels(app);
+    let labels = tray_labels(language(&app.state::<Arc<Core>>()));
     let connect =
         CheckMenuItem::with_id(app, "connect", labels.connect, true, false, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", labels.open, true, None::<&str>)?;
@@ -109,6 +61,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
     app.manage(Tray {
         connect,
+        open,
+        quit,
         refreshing: Mutex::new(()),
     });
     refresh(app);
@@ -121,7 +75,7 @@ pub fn refresh(app: &AppHandle) {
         let tray = app.state::<Tray>();
         let _serial = tray.refreshing.lock().unwrap_or_else(|e| e.into_inner());
         let status = app.state::<Arc<Core>>().status();
-        let labels = labels(&app);
+        let labels = tray_labels(language(&app.state::<Arc<Core>>()));
         let state = match &status.engine {
             EngineState::Stopped => labels.stopped,
             EngineState::Starting => labels.starting,
@@ -129,6 +83,9 @@ pub fn refresh(app: &AppHandle) {
             EngineState::Failed(_) => labels.failed,
         };
         let active = matches!(status.engine, EngineState::Running | EngineState::Starting);
+        let _ = tray.connect.set_text(labels.connect);
+        let _ = tray.open.set_text(labels.open);
+        let _ = tray.quit.set_text(labels.quit);
         let _ = tray.connect.set_checked(active);
         if let Some(icon_handle) = app.tray_by_id(TRAY_ID) {
             let _ = icon_handle.set_icon(Some(icon(&status.engine, status.route_mode)));
