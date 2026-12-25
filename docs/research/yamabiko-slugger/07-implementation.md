@@ -269,7 +269,7 @@
 
 ## 6. 修改文件范围
 
-各 owner 改代码、配置、测试与文档；audit 第五轮、audit2 第六轮与第三轮终审只复核并修订 07/08（第六轮与第三轮另修订 `docs/development/release.md`），未改代码；未改版本号。上述工作树已由 coordinator 提交为 `dc358f59a49f22337e4aa3d5195c8ab7e08612b5` 并打 tag `native-v8.9.11-tsu` 发布（release 2026-12-25T10:41:59Z）；本轮发布后验证更新只改 07/08，不 commit。按域（第三轮终审时 `git status --short` 的工作树范围；发布后 HEAD 见下）：
+各 owner 改代码、配置、测试与文档；audit 第五轮、audit2 第六轮与第三轮终审只复核并修订 07/08（第六轮与第三轮另修订 `docs/development/release.md`），未改代码；未改版本号。上述工作树已由 coordinator 提交为 `dc358f59a49f22337e4aa3d5195c8ab7e08612b5` 并打 tag `native-v8.9.11-tsu` 发布（release 2026-12-25T10:41:59Z）；发布后验证更新（`docs/native-release-notes.md`、07/08）由 coordinator 提交为 `627905494d5e64b5021203ef11058835ae77e920`（`docs: record 8.9.11-tsu release verification`）并 push `origin/main`，tag `native-v8.9.11-tsu` 仍指 `dc358f59`。按域（第三轮终审时 `git status --short` 的工作树范围；发布后 HEAD 见下）：
 
 - 共享核心：`crates/core/src/engine/{controller,mod,monitor,process,sysdns,sysproxy}.rs`、`lib.rs`、`links.rs`、`logfile.rs`、`model.rs`、`profiles.rs`、`settings.rs`、`tests.rs`、`util.rs`、`whitelist/{client,mod,route}.rs`、`share_link_preview.rs（新）`、`crates/core/Cargo.toml`、`crates/ffi/src/lib.rs`、`crates/core/tests/{tsubasa_live_interop.rs,tsubasa_share_links.rs,tsubasa_share_links.json}`。
 - macOS：`apps/macos/Sources/Po0Clash/{AppModel.swift,Platform.swift,Bridge.swift}`、`apps/macos/Sources/Po0System/{TunEngine.swift,NetworkPathModel.swift（新）,PrivatePermissions.swift（新）,SystemDNSPlanner.swift（新）,SystemDNSRecordStore.swift（新）,PrimarySystemDNSController.swift（新，在 Po0System 不在 Po0Clash）,SettingsSaveDrainer.swift（新）,SystemDNSAutoSwitch.swift（新）}`、`apps/macos/Tests/Po0SystemTests/{TunEngineTests,NetworkPathModelTests,PrivatePermissionsTests,SystemDNSPlannerTests,SystemDNSRecordStoreTests,PrimarySystemDNSControllerTests,SystemDNSAutoSwitchTests,SettingsSaveDrainerTests,MacOSWiringTests}.swift`（共 81 个 `func test`）、`apps/macos/Package.swift`、`apps/macos/scripts/bundle.sh`、`docs/development/native-macos.md`。
@@ -278,13 +278,13 @@
 - Engineering/docs：`.github/workflows/`（8 个原有 yaml 改动 + 新增 `repo-hygiene.yaml`）、`tool/check_repo_hygiene.sh`、`tool/check_repo_hygiene_test.sh`、`scripts/verify-macos-native.sh（新）`、`scripts/verify-windows-installer-version.mjs（新）`、`tool/verify_macos_native_test.sh（新）`、`tool/native_release_version_test.sh（新）`、`tool/check_comment_density.sh`、`.gitignore`（新增 `/mihomo/tsubasa/interopserver` 忽略项）、`docs/development/release.md`、根 `SECURITY.md`/`CONTRIBUTING.md`/`NOTICE`/`THIRD_PARTY_NOTICES.md`、`docs/features/tsubasa.md`、`docs/features/share-link-nodes.md`、`mihomo/patches/0004-tsubasa-share-link-fixture.patch（新）`、`mihomo/tsubasa/cmd/interopserver/main.go`、`mihomo/tsubasa/internal/fec/loss_workload_test.go`。
 - 研究文档：`docs/research/yamabiko-slugger/07-implementation.md`（本文件）、`08-results.md`。
 
-不属于本轮修改，保留原样：`docs/README.md`、`docs/research/yamabiko-slugger/01–06` 等用户未提交文件，以及 `mihomo/upstream` 子模块的 dirty 状态（21 个 tracked 文件修改 + 多项未跟踪；子模块 HEAD 仍 `3f27ef39f8c96bbfbc8b0b9bb10f5c9ef60149d8`，主仓 gitlink 指针未变）。第三轮复验检查：**`mihomo/tsubasa/interopserver` 已删除，不存在构建产物**；`.gitignore:94-95` 增加 `/mihomo/tsubasa/interopserver` 忽略项；`mihomo/tsubasa/cmd/interopserver/main.go` 7437B；未跟踪最大为 `docs/research` 与 `apps/android/app/src/main/assets` 等目录（不含二进制）。
+不属于本轮修改范围，内容保留不变：`docs/README.md`、`docs/research/yamabiko-slugger/01–06` 等用户文件（第三轮时点未提交，随后随 `dc358f59` 提交），以及 `mihomo/upstream` 子模块的 dirty 状态（21 个 tracked 文件修改 + 多项未跟踪；子模块 HEAD 仍 `3f27ef39f8c96bbfbc8b0b9bb10f5c9ef60149d8`，主仓 gitlink 指针未变）。第三轮复验检查：**`mihomo/tsubasa/interopserver` 已删除，不存在构建产物**；`.gitignore:94-95` 增加 `/mihomo/tsubasa/interopserver` 忽略项；`mihomo/tsubasa/cmd/interopserver/main.go` 7437B；第三轮时点未跟踪最大为 `docs/research` 与 `apps/android/app/src/main/assets` 等目录（不含二进制）。
 
-`git status` 快照（第三轮）：68 个 tracked 条目改动（67 个 tracked 文件修改 + 1 个子模块指针），75 个 untracked 文件（`git status --porcelain -uall`；`--short` 因目录折叠计 119 项），含新测试、新模块、patch、法务文档、研究文档；`git diff --cached` 为空。**发布后当前状态**：HEAD `dc358f59a49f22337e4aa3d5195c8ab7e08612b5`（2026-12-25T17:52:15+08:00，tag `native-v8.9.11-tsu`）；`git status --short --untracked-files=all` 仅 ` M docs/native-release-notes.md`（coordinator）、` M docs/research/yamabiko-slugger/07-implementation.md`（本轮）、` m mihomo/upstream`（既有 dirty，非本轮）；08 在完成本次文档更新前保持 clean。
+`git status` 快照（第三轮）：68 个 tracked 条目改动（67 个 tracked 文件修改 + 1 个子模块指针），75 个 untracked 文件（`git status --porcelain -uall`；`--short` 因目录折叠计 119 项），含新测试、新模块、patch、法务文档、研究文档；`git diff --cached` 为空。**发布后当前状态（文档提交后）**：HEAD `627905494d5e64b5021203ef11058835ae77e920`（`docs: record 8.9.11-tsu release verification`，已 push `origin/main`；tag `native-v8.9.11-tsu` 指 `dc358f59a49f22337e4aa3d5195c8ab7e08612b5`）；`git status --short --untracked-files=all` 仅 ` m mihomo/upstream`（既有 dirty，非本轮）；无 staged、无未跟踪文件。
 
 ## 7. 测试与验证
 
-2026-12-25 第三轮终审复验（audit2）本地执行记录 + 发布后（board #144）native-v8.9.11-tsu release CI 记录；标注「前轮」的为此前轮次记录；未执行者明确标注「未验证」。本轮只改文档，未改代码、未 commit。
+2026-12-25 第三轮终审复验（audit2）本地执行记录 + 发布后（board #144）native-v8.9.11-tsu release CI 记录；标注「前轮」的为此前轮次记录；未执行者明确标注「未验证」。本轮只改文档，未改代码；文档提交 `62790549` 并 push `origin/main`。
 
 | 范围 | 实际执行 | 结果 |
 |---|---|---|
@@ -303,7 +303,7 @@
 | macOS | 本机无 Swift/Xcode（`command -v swift swiftc xcodebuild` 为空）；审计 grep `func test` 共 **81**；`bash -n apps/macos/scripts/bundle.sh`、`bash -n scripts/verify-macos-native.sh` 通过；**发布后 release macOS job（macos-26-intel）**：`bundle.sh` 编译并运行 9 个 XCTest suite 共 **81 tests，0 failures**（MacOSWiring 3、NetworkPathModel 16、PrimarySystemDNSController 21、PrivatePermissions 3、SettingsSaveDrainer 2、SystemDNSAutoSwitch 2、SystemDNSPlanner 7、SystemDNSRecordStore 9、TunEngine 18）；core lib 291 passed/0 failed/6 ignored；tests/tsubasa_share_links 1 passed；tests/tsubasa_live_interop 0 passed/1 ignored；Verify macOS package 通过；po0-e2e artifact 已上传但未启动运行 GUI/E2E | **XCTest 已编译并全部通过**；真实安装脚本/DNS/系统代理切换未实机；native-release 的 macos job 不含 `native-macos.yaml` 的 `Test core with the darwin engine`，ignored 测试未跑 |
 | Android | 发布后 release Android job：`./gradlew testDebugUnitTest assembleRelease assembleDebug assembleDebugAndroidTest --no-daemon` | **BUILD SUCCESSFUL in 4m 2s**；Verify APKs 断言每个 APK versionName == 8.9.11-tsu、apksigner verify、内嵌 assets/licenses/{LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,mihomo/tsubasa/LICENSE,mihomo/tsubasa/NOTICE} 与源文件 cmp 一致；android-motion/motion 模拟器测试 **OK (11 tests)**；临时 JDK 17 下本地 JVM 53 项仍通过；真机 TUN/授权/切网未验证 |
 | Engineering | `bash tool/check_repo_hygiene.sh` exit 0；`bash tool/check_repo_hygiene_test.sh` → 6 cases passed；`bash tool/verify_macos_native_test.sh` → 13 cases passed；`bash tool/native_release_version_test.sh` → 19 cases passed；`CARGO_NET_OFFLINE=true python3 -B tool/native_licenses.py --check` exit 0；`actionlint` exit 0；`shellcheck` 6 脚本 exit 0；`bash -n` 6 脚本无错；`node --check` exit 0；`git diff --check` exit 0；发布后 release run 9 job success；checks job `tool/check_repo_hygiene.sh` 与 `tool/native_licenses.py --check` 通过 | 本地全部通过；**release workflow 已云端运行**；未运行 `build.yaml`（04#9 外部下载 SHA-256 校验仍未验证）；真机 macOS codesign 验包与 Windows 普通用户休眠/切网未验证 |
-| 交付卫生 | `git status --short`、`git status --porcelain -uall`、`git diff --check` | 发布后 4 项：`M docs/native-release-notes.md`、`M docs/research/yamabiko-slugger/07-implementation.md`、`M docs/research/yamabiko-slugger/08-results.md`、`M mihomo/upstream`；`-uall` 无未跟踪文件；`git diff --cached` 0 文件；HEAD `dc358f59`（tag `native-v8.9.11-tsu`，已发布）；本轮 07/08 改动未 commit/push/tag；`mihomo/tsubasa/interopserver` 不存在（已删除，`.gitignore:94-95` 忽略）；`mihomo/upstream` 子模块 dirty（21 M + 14 ??） |
+| 交付卫生 | `git status --short`、`git status --porcelain -uall`、`git diff --check` | 发布后（文档提交后）1 项：` m mihomo/upstream`（既有 dirty，21 M + 14 ??）；`-uall` 无未跟踪文件；`git diff --cached` 0 文件；HEAD `62790549`（`docs: record 8.9.11-tsu release verification`，已 push `origin/main`；tag `native-v8.9.11-tsu` 指 `dc358f59`，已发布）；`docs/native-release-notes.md` 已随 `dc358f59` 提交，07/08 文档提交 `62790549`；`mihomo/tsubasa/interopserver` 不存在（已删除，`.gitignore:94-95` 忽略） |
 
 未做 GUI 视觉截图验证；未跑完整端到端/真机。上表只有实际执行过的结果，未执行者已标注。前轮的 273/60/23 与第六轮的 284/62/26 为当时记录，第三轮实跑为 291/62/29，Android JVM 53 项、macOS grep 81 项、live 1 passed、FEC 30.197605ms。**发布后（board #144）**：release macOS job 81 XCTest 全部通过、core lib 291 passed/6 ignored；Android 完整 Gradle/APK 构建成功、模拟器 11 tests OK；Windows 构建/安装/11 项 smoke 通过；ui job 62 tests + Playwright 36 passed；publish 8 资产发布。
 
@@ -341,7 +341,7 @@
 
 ## 10. 第二轮至第五轮审查发现与修复记录
 
-以下 28 项来自第二轮用户 review（10 P1：S1–S10；12 P2：P11–P22；7 Standards/可维护性：ST1–ST7；ST1 在第二轮 board #40–#45 未出现，第三轮 board #61 指派 Android 修复并在 §10.1 复核；第四轮 board #68 指派跨实例修复、#69 回报并在 §10.2 记录；第五轮 board #76 指派 P23、#77 回报）。所有改动均在当前工作树、**未 commit/push/tag**；每项给出 finding、修复文件/行号与状态、实际验证、剩余风险。
+以下 28 项来自第二轮用户 review（10 P1：S1–S10；12 P2：P11–P22；7 Standards/可维护性：ST1–ST7；ST1 在第二轮 board #40–#45 未出现，第三轮 board #61 指派 Android 修复并在 §10.1 复核；第四轮 board #68 指派跨实例修复、#69 回报并在 §10.2 记录；第五轮 board #76 指派 P23、#77 回报）。以下各轮改动当时均位于工作树、未 commit/push/tag（最终由 coordinator 提交为 `dc358f59` 并打 tag `native-v8.9.11-tsu`；发布后验证文档提交 `62790549`）；表中「未提交/当前工作树」「未云端运行/未编译/未验证」为当时快照，发布后验证见 §14。每项给出 finding、修复文件/行号与状态、实际验证、剩余风险。
 
 | 项 | finding | 修复（文件:行号，未提交） | 验证 | 剩余风险/关联原编号 |
 |---|---|---|---|---|
@@ -422,11 +422,11 @@
 - 本机实测全部通过：core lib 291 passed/11 ignored、share_links 1、ffi 1；Go 干净副本 29/29 subtests；live 1 passed（0.98s）；FEC 30.197605ms/7947.7 Mbps；Windows 前端 62 tests 与 cargo test -p po0-clash 14 passed；Android 临时 JDK 17+Kotlin 2.4.21 下 JVM 53 项；工程自测 6/13/19 cases；fmt/clippy/comment-density/hygiene/licenses/actionlint/shellcheck/bash -n/git diff --check 均 exit 0（§7）。
 - 仍未验证/不能算通过：macOS 无 Swift/Xcode（81 个 XCTest 未编译/未跑，S2 的“运行时”测试亦未运行）、完整 Android Gradle/Android SDK/Compose/APK 未验证（仅临时 JDK JVM 53 项）、Windows 目标缺 x86_64-w64-mingw32-gcc 未编译、Actions 未云端运行、无真机/模拟器/GUI 截图、性能无产品级实测；剩余风险见 §8/§13。
 - 计数：原 131 条与归类不变；本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1；有代码落地 35 条中已验证 7、部分验证 15、未验证 13（02#2/02#4/02#6 由未验证升部分验证；§13.4）。
-- 第三轮未改代码、未 commit/push/tag；当前 mihomo/tsubasa/interopserver 不存在（已删除并加入 .gitignore:94-95），工作树 68 tracked 改动 + 75 untracked（-uall；short 119），git diff --cached 空。
+- 第三轮未改代码、未 commit/push/tag（发布前快照；随后 coordinator 提交 `dc358f59` 并打 tag `native-v8.9.11-tsu`，发布后文档提交 `62790549`；见 §14）；mihomo/tsubasa/interopserver 不存在（已删除并加入 .gitignore:94-95）。
 
 ## 12. 第二轮复审（R1–R22、S1–S8、M1–M6）修复与复验记录（2026-12-25，board #79–#106）
 
-依据：/tmp/po0-rereview-nYxuf7lp/yamabiko-review.md（基线 `567bc17a`；一审结论「建议暂缓合并」；当时快照 64 tracked 改动 + 58 untracked）。各域回报：windows #87、engineering #91、core #99、macos #102、android #96、tsubasa #97；R21 语义由 #89/#90 决定（obfs/look/tls 拆分，sni 保留原 query）。audit2 逐项读源码/回报并以本机命令复验（§7）；未改任何代码。下表「修复落点」为未提交工作树行号。
+依据：/tmp/po0-rereview-nYxuf7lp/yamabiko-review.md（基线 `567bc17a`；一审结论「建议暂缓合并」；当时快照 64 tracked 改动 + 58 untracked）。各域回报：windows #87、engineering #91、core #99、macos #102、android #96、tsubasa #97；R21 语义由 #89/#90 决定（obfs/look/tls 拆分，sni 保留原 query）。audit2 逐项读源码/回报并以本机命令复验（§7）；未改任何代码。下表「修复落点」为当时未提交工作树行号（最终随 `dc358f59` 提交）；表中「workflow 未云端运行」为发布前审计时点，native-release run `51766069179` 已于 2026-12-25 云端通过（见 §14）。
 
 | 项 | 复审 finding/要求 | 修复落点（文件:行号，未提交） | audit2 复验 | 剩余风险/关联 |
 |---|---|---|---|---|
@@ -631,4 +631,4 @@ native-v8.9.11-tsu 已正式发布并验证；本节覆盖此前「81 XCTest 未
 
 - macOS 真机 GUI、特权安装、DNS 与系统代理切换；Android 真机 TUN/授权/切网；Windows 普通用户桌面休眠与切网；GUI 截图；产品级性能对比。
 - release macOS job 不含 `native-macos.yaml` 的 darwin engine 测试；po0-e2e artifact 未运行；`build.yaml` 外部下载 SHA-256 校验未跑（04#9）。
-- 2026-12-25 audit 发布后验证更新只改 07/08，未改代码、未 commit。
+- 2026-12-25 audit 发布后验证更新只改 07/08，未改代码；随后 coordinator 将 07/08 与 `docs/native-release-notes.md` 提交为 `62790549` 并 push `origin/main`（tag/release 未变）。
