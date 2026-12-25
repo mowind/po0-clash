@@ -1,6 +1,6 @@
 # 07 — Yamabiko-slugger 建议复核与实施台账
 
-复核：audit2（第三轮终审复验，board #134）｜日期：2026-12-25｜状态：第三轮终审复验定稿（2026-12-25；第二轮复审 R1–R22、S1–S8、M1–M6 与第三轮终审 F1–F14、S1–S8 修复后复验）｜写入文件：docs/research/yamabiko-slugger/07-implementation.md、08-results.md、docs/development/release.md
+复核：audit2（第三轮终审复验，board #134）与 audit（发布后验证更新，board #144）｜日期：2026-12-25｜状态：发布后验证更新定稿（native-v8.9.11-tsu 已发布）｜写入文件：docs/research/yamabiko-slugger/07-implementation.md、08-results.md
 范围：docs/research/yamabiko-slugger/01-apple.md、02-android-windows.md、03-core.md、04-engineering.md、05-ux.md 的 131 条，及 README.md / 06-review.md 的口径。编号沿用原报告的 NN#m。06-review.md 已纠正的事实优先于 01–05 原报告。
 
 ## 1. 头部统计
@@ -21,18 +21,18 @@
 | 已有实现，无需重复开发 | 2 | 1.5% | 1 | 0 | 1 |
 | **合计** | **131** | **100.0%** | **30** | **77** | **24** |
 
-### 实施结果统计（2026-12-25 第三轮终审复验）
+### 实施结果统计（2026-12-25 发布后验证更新，board #144）
 
 | 实施状态 | 数量 | 占比 | 其中验证状态 |
 |---|---:|---:|---|
-| 本次完成 | 24 | 18.3% | 已验证 5｜部分验证 8｜未验证 11 |
-| 部分完成 | 11 | 8.4% | 已验证 2｜部分验证 7｜未验证 2 |
+| 本次完成 | 24 | 18.3% | 已验证 5｜部分验证 18｜未验证 1 |
+| 部分完成 | 11 | 8.4% | 已验证 2｜部分验证 9｜未验证 0 |
 | 未实施 | 53 | 40.5% | — |
 | 暂缓及不适用（原不适用 23 + 原暂缓 16 + 原架构冲突 3） | 42 | 32.1% | — |
 | 已有实现，无需重复开发 | 1 | 0.8% | — |
-| **合计** | **131** | **100.0%** | 有代码落地 35 条中：已验证 7｜部分验证 15｜未验证 13 |
+| **合计** | **131** | **100.0%** | 有代码落地 35 条中：已验证 7｜部分验证 27｜未验证 1 |
 
-口径：**本次完成**＝已有代码与可运行验收落地的原报告编号；**部分完成**＝只覆盖原条部分验收项或部分平台；**未实施**＝本轮未改；**暂缓及不适用**＝原复核判定的不采纳项（原「收益不足，暂缓」17 中 05#12 经 coordinator 指派改判本次完成，余 16 计暂缓）；**已有实现，无需重复开发**＝只留回归。第二轮复验修正：02#4 原判「已有实现」因 S7 发现 onDestroy 绕过串行 worker 并已修复，改计本次完成；02#6 原判「未实施」因物理网络回调/防抖/generation 已落地（S6 修复），改计部分完成（仍缺 setUnderlyingNetworks）。第三轮复验修正：P16 #62 修复 macOS DNS 服务名来源（从 Setup 读取、不回退 UUID、active=true 缺服务不误恢复）；S8 #63 修复导入按钮 canImport=validCount>0u；ST1/S7 #63 将 Po0VpnService 实例内 start/stop/revoke/destroy/fail 统一到 serial worker+latestStart/startId 校验，但静态审查发现跨实例 onDestroy 清理与共享 vpnActive 仍缺所有权保护，02#4 由「本次完成」改计「部分完成」；01#17/01#19 源码缺陷已修但 Swift 未编译，验证状态不变（01#17 未验证、01#19 部分验证）。第四轮复验：第三轮跨实例竞态由 #69 以进程级 VpnLifecycleState/owner token 与独立 processWorker 修复；audit 复核发现 P23（状态锁内持锁执行 core.start/stop/pause 等阻塞操作，core wait_ready 45s，Android 主线程 claim/recordStart/onDestroy/onRevoke 可取同一锁 → ANR），02#4 保持部分完成。第五轮复验：#77 将状态锁收窄为短状态、阻塞调用移锁外并逐次 owner/generation 复核，补 10 个 JVM 单测，P23 关闭；02#4 恢复「本次完成」，ST1 收口为源码已修复（Android 无 JDK，验证仍为未验证）。**验证状态**：已验证＝本机可运行自动验收通过；部分验证＝辅助单测/静态检查通过但目标平台未编译或未实机；未验证＝无可执行验收或仅读码。有代码落地 35 条 = 本次完成 24 + 部分完成 11；未验证与部分验证不等于通过，逐条见 §2 与 §7。第六轮复验（第二轮复审，board #81–#106）：R1–R22、S1–S8、M1–M6 的源码修复已逐项核对（§12）；受影响原建议的归类、实施状态与验证状态均未变化（macOS 无 Swift/Xcode、Android 无 JDK、Windows 缺 mingw，Go/前端/core 已重跑），计数保持本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1；有代码落地 35 条中已验证 7、部分验证 12、未验证 16。第三轮终审复验（board #134，audit2）：F1–F14 与第三轮 S1–S8 已逐项核对（§13）；本机重跑 core lib 291 passed/11 ignored、Go 干净副本 29/29 subtests、live 1 passed、FEC 30.197605ms/7947.7Mbps、Windows 前端 62 tests、cargo test -p po0-clash 14 passed；Android 用临时 JDK 17+Kotlin 2.4.21 通过 53 项 JVM 单测、macOS grep 81 个 func test（无 Swift/Xcode 未编译）、工程脚本 6/13/19 cases。原 131 条与归类计数不变；实施状态计数保持本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1；有代码落地 35 条中 02#2、02#4、02#6 由未验证升为部分验证，验证状态为已验证 7、部分验证 15、未验证 13。
+口径：**本次完成**＝已有代码与可运行验收落地的原报告编号；**部分完成**＝只覆盖原条部分验收项或部分平台；**未实施**＝本轮未改；**暂缓及不适用**＝原复核判定的不采纳项（原「收益不足，暂缓」17 中 05#12 经 coordinator 指派改判本次完成，余 16 计暂缓）；**已有实现，无需重复开发**＝只留回归。第二轮复验修正：02#4 原判「已有实现」因 S7 发现 onDestroy 绕过串行 worker 并已修复，改计本次完成；02#6 原判「未实施」因物理网络回调/防抖/generation 已落地（S6 修复），改计部分完成（仍缺 setUnderlyingNetworks）。第三轮复验修正：P16 #62 修复 macOS DNS 服务名来源（从 Setup 读取、不回退 UUID、active=true 缺服务不误恢复）；S8 #63 修复导入按钮 canImport=validCount>0u；ST1/S7 #63 将 Po0VpnService 实例内 start/stop/revoke/destroy/fail 统一到 serial worker+latestStart/startId 校验，但静态审查发现跨实例 onDestroy 清理与共享 vpnActive 仍缺所有权保护，02#4 由「本次完成」改计「部分完成」；01#17/01#19 源码缺陷已修但 Swift 未编译，验证状态不变（01#17 未验证、01#19 部分验证）。第四轮复验：第三轮跨实例竞态由 #69 以进程级 VpnLifecycleState/owner token 与独立 processWorker 修复；audit 复核发现 P23（状态锁内持锁执行 core.start/stop/pause 等阻塞操作，core wait_ready 45s，Android 主线程 claim/recordStart/onDestroy/onRevoke 可取同一锁 → ANR），02#4 保持部分完成。第五轮复验：#77 将状态锁收窄为短状态、阻塞调用移锁外并逐次 owner/generation 复核，补 10 个 JVM 单测，P23 关闭；02#4 恢复「本次完成」，ST1 收口为源码已修复（Android 无 JDK，验证仍为未验证）。**验证状态**：已验证＝本机可运行自动验收通过；部分验证＝辅助单测/静态检查通过但目标平台未编译或未实机；未验证＝无可执行验收或仅读码。有代码落地 35 条 = 本次完成 24 + 部分完成 11；未验证与部分验证不等于通过，逐条见 §2 与 §7。第六轮复验（第二轮复审，board #81–#106）：R1–R22、S1–S8、M1–M6 的源码修复已逐项核对（§12）；受影响原建议的归类、实施状态与验证状态均未变化（macOS 无 Swift/Xcode、Android 无 JDK、Windows 缺 mingw，Go/前端/core 已重跑），计数保持本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1；有代码落地 35 条中已验证 7、部分验证 12、未验证 16。第三轮终审复验（board #134，audit2）：F1–F14 与第三轮 S1–S8 已逐项核对（§13）；本机重跑 core lib 291 passed/11 ignored、Go 干净副本 29/29 subtests、live 1 passed、FEC 30.197605ms/7947.7Mbps、Windows 前端 62 tests、cargo test -p po0-clash 14 passed；Android 用临时 JDK 17+Kotlin 2.4.21 通过 53 项 JVM 单测、macOS grep 81 个 func test（无 Swift/Xcode 未编译）、工程脚本 6/13/19 cases。原 131 条与归类计数不变；实施状态计数保持本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1；有代码落地 35 条中 02#2、02#4、02#6 由未验证升为部分验证，验证状态为已验证 7、部分验证 15、未验证 13（第三轮时点历史）。**发布后更新（board #144，native-v8.9.11-tsu，run 51766069179）**：12 条由未验证升为部分验证（01#1、01#2、01#10、01#17、01#20、01#46、04#1、04#2、04#6、04#7、04#10、04#11）；04#9 的 build.yaml:276 rustup-init SHA-256 校验未被 release run 执行，仍未验证。当前验证状态为已验证 7、部分验证 27、未验证 1；详见 §14。
 
 
 归类判据：**可直接落地**＝现状缺口已确认、改动在本仓且可自动验收；**需要适配后落地**＝值得做但要按 po0 架构改造，不能照搬；**需要实验或实机验证**＝收益依赖实测，先 spike；**与当前架构冲突**＝按报告原样做会与 mihomo 路由/现有架构冲突；**收益不足，暂缓**＝成本高或收益不明确；**不适用**＝平台/架构无落点（含 iOS 全量、loopback HTTP）；**已有实现，无需重复开发**＝只留回归。
@@ -53,12 +53,12 @@
 
 ## 2. 总表（131 条）
 
-列：编号｜简称｜归类｜优先级（原报告强/中/弱）｜现状/差距一句｜验收一句｜实施状态｜验证状态。实施状态与验证状态为 2026-12-25 第三轮终审复验修订（第二轮复审 R1–R22、S1–S8、M1–M6 见 §12；第三轮 F1–F14、S1–S8 见 §13），逐条对应 §5、§10、§11、§12 与 `08-results.md`。
+列：编号｜简称｜归类｜优先级（原报告强/中/弱）｜现状/差距一句｜验收一句｜实施状态｜验证状态。实施状态与验证状态为 2026-12-25 发布后验证更新（board #144；第二轮复审 R1–R22、S1–S8、M1–M6 与第三轮 F1–F14、S1–S8 历史见 §12、§13），逐条对应 §5、§10、§11、§12、§13、§14 与 `08-results.md`。
 
 | 编号 | 简称 | 归类 | 优先级 | 现状/差距一句 | 验收一句 | 实施状态 | 验证状态 |
 |---|---|---|---|---|---|---|---|
-| 01#1 | 特权 helper 安装预检 | 可直接落地 | 强 | TunEngine 安装前对包内 mihomo 做 lstat 普通文件、父目录链与属主权限、SHA-256、codesign 预检；第二轮 S1 修正 setuid 校验为 stat -f '%p' & 07777 == 04755，P18 补源父链检查；第三轮 F11 允许已安装 root:wheel 单链接但模式过期（丢 setuid，如 0755）的副本经校验重装，不安全副本仍拒。 | 链接或异常拒绝且不弹授权；安装脚本真实执行后权限 04755、内容一致（无 Swift 工具链，未验证）。 | 本次完成 | 未验证（无 Swift 工具链） |
-| 01#2 | 同目录暂存与二次摘要 | 需要适配后落地 | 中 | 已有暂存替换与 chmod 4755 前二次 SHA-256 比对；第二轮 S1 修复 %Lp 只返回 755 导致 setuid 校验必失败，并加真实脚本执行测试；第三轮 F11 在同一安装脚本内对过期权限副本重暂存/授权，失败不清旧版。 | 受控目录暂存件在 chmod 4755 前重算摘要一致，安装后 stat -f '%p' & 07777 == 04755；失败保留旧版并清理临时文件（无 Swift 工具链，未验证）。 | 本次完成 | 未验证（无 Swift 工具链） |
+| 01#1 | 特权 helper 安装预检 | 可直接落地 | 强 | TunEngine 安装前对包内 mihomo 做 lstat 普通文件、父目录链与属主权限、SHA-256、codesign 预检；第二轮 S1 修正 setuid 校验为 stat -f '%p' & 07777 == 04755，P18 补源父链检查；第三轮 F11 允许已安装 root:wheel 单链接但模式过期（丢 setuid，如 0755）的副本经校验重装，不安全副本仍拒。 | 链接或异常拒绝且不弹授权；安装脚本真实执行后权限 04755、内容一致（CI 81 XCTest 通过；真实安装未验证）。 | 本次完成 | 部分验证（CI XCTest 通过；真机安装未验证） |
+| 01#2 | 同目录暂存与二次摘要 | 需要适配后落地 | 中 | 已有暂存替换与 chmod 4755 前二次 SHA-256 比对；第二轮 S1 修复 %Lp 只返回 755 导致 setuid 校验必失败，并加真实脚本执行测试；第三轮 F11 在同一安装脚本内对过期权限副本重暂存/授权，失败不清旧版。 | 受控目录暂存件在 chmod 4755 前重算摘要一致，安装后 stat -f '%p' & 07777 == 04755；失败保留旧版并清理临时文件（CI 81 XCTest 通过；真实安装未验证）。 | 本次完成 | 部分验证（CI XCTest 通过；真实安装未验证） |
 | 01#3 | 本地 IPC 每启动 Bearer | 不适用 | 中 | po0 无本地 HTTP 控制口（同进程 FFI + mihomo Unix socket），每启动 Bearer token 无落点。 | 不适用；未来若新增本地控制口再按 0600、O_NOFOLLOW、恒时比较验收。 | 不适用 | — |
 | 01#4 | localhost 控制面三道闸 | 不适用 | 中 | 没有 localhost HTTP server；WKWebView 走 message handler。 | 不适用。 | 不适用 | — |
 | 01#5 | 连接参数白名单校验 | 需要适配后落地 | 中 | Wire→CoreClient 的 tunAddr、端口、主机字段无统一白名单校验，网页字符串直达底层命令。 | 非法 IPv4、CIDR、端口、DNS、MTU 在系统调用前被拒并报错，边界值有测试。 | 未实施 | — |
@@ -66,17 +66,17 @@
 | 01#7 | 阻塞 socket 独立线程 | 不适用 | 中 | 没有 Swift 本地 accept/阻塞 read 服务。 | 不适用。 | 不适用 | — |
 | 01#8 | URLSession 关系统代理 | 不适用 | 强 | 06-review：macOS 主窗口 WKWebView，Swift/Rust 同进程，mihomo 走 Unix socket；无 URLSession 本机请求路径。 | 不适用，不改 URLSession。 | 不适用 | — |
 | 01#9 | 状态轮询容错与 401 重试 | 不适用 | 中 | 无 helper 轮询与 token 文件。 | 不适用。 | 不适用 | — |
-| 01#10 | 路径签名按接口类型 | 需要适配后落地 | 中 | NetworkPathSnapshot 已含接口类型、isExpensive/isConstrained、网关与 IPv4/IPv6，1s 去抖且只在 satisfied 触发；第二轮 P15 修 NetworkWatcher 串行队列与 didWake 重复通知。 | 签名变化且 satisfied 时触发一次，重复事件有测试（无 Swift 工具链，未验证）。 | 本次完成 | 未验证（无 Swift 工具链） |
-| 01#11 | 系统代理 bypass 与主服务 | 需要适配后落地 | 中 | core sysproxy 第二轮 S3 改为 networksetup 枚举全部服务，逐服务逐协议+bypass 快照并只恢复仍匹配值；但默认 bypass 仍 7 条（缺 ::1/fe80/169.254/100.64/198.18/captive.apple.com），未用 SCDynamicStore 选主服务。 | 设置含 12 条 bypass，换服务先关旧服务并用 SCDynamicStore 选主服务；macOS 实机验收（未验证）。 | 部分完成 | 部分验证（纯函数单测通过；macOS 未编译） |
+| 01#10 | 路径签名按接口类型 | 需要适配后落地 | 中 | NetworkPathSnapshot 已含接口类型、isExpensive/isConstrained、网关与 IPv4/IPv6，1s 去抖且只在 satisfied 触发；第二轮 P15 修 NetworkWatcher 串行队列与 didWake 重复通知。 | 签名变化且 satisfied 时触发一次，重复事件有测试（CI 81 XCTest 通过；真实路径事件未验证）。 | 本次完成 | 部分验证（CI XCTest 通过；真实路径未验证） |
+| 01#11 | 系统代理 bypass 与主服务 | 需要适配后落地 | 中 | core sysproxy 第二轮 S3 改为 networksetup 枚举全部服务，逐服务逐协议+bypass 快照并只恢复仍匹配值；但默认 bypass 仍 7 条（缺 ::1/fe80/169.254/100.64/198.18/captive.apple.com），未用 SCDynamicStore 选主服务。 | 设置含 12 条 bypass，换服务先关旧服务并用 SCDynamicStore 选主服务；macOS 实机验收（未验证）。 | 部分完成 | 部分验证（纯函数单测与 CI 编译通过；macOS 实机未验证） |
 | 01#12 | PF_SYSTEM utun 控制 socket | 不适用 | 中 | po0 macOS TUN 由 setuid mihomo 创建，无 Swift 自建 utun。 | 不适用。 | 不适用 | — |
 | 01#13 | -ifscope 默认路由 | 不适用 | 中 | mihomo 管理路由，不走自建 Proxy Mode。 | 不适用。 | 不适用 | — |
 | 01#14 | /1 split-default 与防环 host route | 与当前架构冲突 | 中 | 06-review：桌面 TUN 由 mihomo 自动路由，不叠加两条 /1。 | 不按报告新增路由；保持 mihomo 自动路由，回归断言无 /1 路由。 | 与当前架构冲突 | — |
 | 01#15 | PF_ROUTE 批量加路由 | 不适用 | 中 | 路由由 mihomo 管，Swift 层无批量加路由。 | 不适用。 | 不适用 | — |
 | 01#16 | IPv6 sink / Refuser6 | 与当前架构冲突 | 强 | 06-review：mihomo 双栈可启用，不统一拒绝 IPv6、不叠加 ::/1。 | 不按报告全局拒绝 IPv6；保持 mihomo 双栈，回归双栈可达。 | 与当前架构冲突 | — |
-| 01#17 | SCDynamicStore 主服务与网关 | 需要适配后落地 | 中 | NetworkServiceProbe 用 SCDynamicStore ServiceOrder 读物理接口与 Router 并过滤虚拟接口；P16 发现 UserDefinedName 从 State IPv4 读取恒 nil，第三轮 #62 改为从 Setup:/Network/Service/<id> 读取并 trim 非空，Platform.primary 同时读 Setup 传入；第三轮 F9 再加稳定 serviceID，Platform.serviceName(forID:) 按当前服务名解析，更名不丢恢复目标。 | 用 SCDynamicStore ServiceOrder 读物理接口与 Router，过滤虚拟接口；替换失败走 netstat 回退（macOS 未验证）。 | 本次完成 | 未验证（无 Swift 工具链） |
+| 01#17 | SCDynamicStore 主服务与网关 | 需要适配后落地 | 中 | NetworkServiceProbe 用 SCDynamicStore ServiceOrder 读物理接口与 Router 并过滤虚拟接口；P16 发现 UserDefinedName 从 State IPv4 读取恒 nil，第三轮 #62 改为从 Setup:/Network/Service/<id> 读取并 trim 非空，Platform.primary 同时读 Setup 传入；第三轮 F9 再加稳定 serviceID，Platform.serviceName(forID:) 按当前服务名解析，更名不丢恢复目标。 | 用 SCDynamicStore ServiceOrder 读物理接口与 Router，过滤虚拟接口；替换失败走 netstat 回退（CI 81 XCTest 通过；真实 SCDynamicStore 未验证）。 | 本次完成 | 部分验证（CI XCTest 通过；真实系统 API 未验证） |
 | 01#18 | utun 读循环批次与 4 字节头 | 不适用 | 中 | 无 Swift utun 读循环。 | 不适用。 | 不适用 | — |
-| 01#19 | Tunnel DNS 旧值记录与恢复 | 需要适配后落地 | 中 | 第二轮 P16 后 macOS DNS 由 Swift PrimarySystemDNSController 唯一 owner（仅 current==applied 才恢复，stop 还原），core 只留 legacy Saved/restore 供 engine::recover；第三轮 #62 新增 serviceName 只接受可见名不回退 UUID，active=true 且服务缺失/不可见名时保持 idle 不误恢复，换服务 restoreThenApply；第三轮 F9/F10 增加稳定 serviceID、restorePending 兼容解码、更名按当前名、服务消失移除记录、用户接管停写与 restorePending 防误判；core F7/F8 区分损坏/不可读记录（保留并阻断启动）与已删除服务（不误报）、临时 IO 错误保留记录。 | 改 DNS 前记旧值，退出/换网只恢复仍由本应用写入的值，测试覆盖手改 DNS；macOS 实机验收（未验证）。 | 本次完成 | 部分验证（core 单测通过；macOS 未验证） |
-| 01#20 | 子进程双 Pipe 并发读 | 需要适配后落地 | 中 | macOS 调 networksetup/netstat 的子进程 pipe 可能单线程读塞满 64KB 死锁；第二轮 S6 在两个子 shell 各写 300KiB 并断言 5s 内不丢标记（TunEngineTests.swift:316 testRunToolDrainsLargeStdoutAndStderrConcurrently；旧文档 246-259 属于另一安装脚本测试尾部）。 | stdout/stderr 两 Pipe 并发 async 读再 waitUntilExit，大输出限时不挂、两标记与总字节齐全（无 Swift 工具链，未验证）。 | 本次完成 | 未验证（无 Swift 工具链） |
+| 01#19 | Tunnel DNS 旧值记录与恢复 | 需要适配后落地 | 中 | 第二轮 P16 后 macOS DNS 由 Swift PrimarySystemDNSController 唯一 owner（仅 current==applied 才恢复，stop 还原），core 只留 legacy Saved/restore 供 engine::recover；第三轮 #62 新增 serviceName 只接受可见名不回退 UUID，active=true 且服务缺失/不可见名时保持 idle 不误恢复，换服务 restoreThenApply；第三轮 F9/F10 增加稳定 serviceID、restorePending 兼容解码、更名按当前名、服务消失移除记录、用户接管停写与 restorePending 防误判；core F7/F8 区分损坏/不可读记录（保留并阻断启动）与已删除服务（不误报）、临时 IO 错误保留记录。 | 改 DNS 前记旧值，退出/换网只恢复仍由本应用写入的值，测试覆盖手改 DNS；macOS 实机验收（未验证）。 | 本次完成 | 部分验证（core 单测与 CI XCTest 通过；macOS 未验证） |
+| 01#20 | 子进程双 Pipe 并发读 | 需要适配后落地 | 中 | macOS 调 networksetup/netstat 的子进程 pipe 可能单线程读塞满 64KB 死锁；第二轮 S6 在两个子 shell 各写 300KiB 并断言 5s 内不丢标记（TunEngineTests.swift:316 testRunToolDrainsLargeStdoutAndStderrConcurrently；旧文档 246-259 属于另一安装脚本测试尾部）。 | stdout/stderr 两 Pipe 并发 async 读再 waitUntilExit，大输出限时不挂、两标记与总字节齐全（CI 81 XCTest 通过；真机未验证）。 | 本次完成 | 部分验证（CI XCTest 通过；真机未验证） |
 | 01#21 | Fake-TCP euid 门控 | 需要实验或实机验证 | 强 | 06-review：Darwin 后端 ErrUnsupported，须独立立项；本条为可行性候选。 | 先交 07-macos-faketcp.md 结论；未过立项不改系统防火墙。 | 未实施 | — |
 | 01#22 | 每连接 pf anchor lease | 需要实验或实机验证 | 强 | 06-review：多连接共享固定 PF anchor，不能认定每连接隔离；随 Fake-TCP 立项评估。 | 只做可行性比对，不落实现。 | 未实施 | — |
 | 01#23 | 私有 pf anchor | 需要实验或实机验证 | 强 | 不能 flush 主规则集的做法可参考；须随 Fake-TCP 独立立项。 | 记录风险与前置条件。 | 未实施 | — |
@@ -102,7 +102,7 @@
 | 01#43 | iOS startTunnel 顺序 | 不适用 | 弱 | po0 不做 iOS。 | 不适用。 | 不适用 | — |
 | 01#44 | iOS CIDR subtract 预算 | 不适用 | 弱 | po0 不做 iOS。 | 不适用。 | 不适用 | — |
 | 01#45 | iOS 包流循环 | 不适用 | 弱 | po0 不做 iOS。 | 不适用。 | 不适用 | — |
-| 01#46 | iOS 双路路径监控 | 需要适配后落地 | 中 | macOS NetworkWatcher 已带 isExpensive/isConstrained 与串行 queue；第二轮 P15 修 didWake 重复通知，resume 重新 synchronize baseline。 | macOS 路径监视补 isExpensive 与唤醒重同步，测试覆盖（无 Swift 工具链，未验证）。 | 本次完成 | 未验证（无 Swift 工具链） |
+| 01#46 | iOS 双路路径监控 | 需要适配后落地 | 中 | macOS NetworkWatcher 已带 isExpensive/isConstrained 与串行 queue；第二轮 P15 修 didWake 重复通知，resume 重新 synchronize baseline。 | macOS 路径监视补 isExpensive 与唤醒重同步，测试覆盖（CI 81 XCTest 通过；真实路径事件未验证）。 | 本次完成 | 部分验证（CI XCTest 通过；真实路径事件未验证） |
 | 01#47 | iOS TelemetrySnapshot 小 DTO | 需要适配后落地 | 中 | 与 05#3 同一机制，合并到 TelemetrySnapshot（1 Hz 小 DTO、日志按需）。 | 见 05#3。 | 部分完成 | 部分验证（core 编译/单测通过） |
 | 01#48 | iOS VPNManager 缓存 | 不适用 | 弱 | po0 不做 iOS。 | 不适用。 | 不适用 | — |
 | 01#49 | iOS PSK 派生 Task.detached | 不适用 | 弱 | po0 不做 iOS。 | 不适用。 | 不适用 | — |
@@ -111,29 +111,29 @@
 | 01#52 | TsubasaVerify 独立套件 | 需要实验或实机验证 | 中 | 同上，standalone 验证套件可作跨语言入口。 | 可独立运行并打印 PASS。 | 未实施 | — |
 | 01#53 | Go live oracle 与 NEON | 需要实验或实机验证 | 中 | 以 mihomo Go 出站为 oracle 的 live 对拍已通过；第二轮 P11 将共享 fixture 与 Go 测试放入 patch 0004；第三轮 F5 增加 hysteria2 端口语义用例（8 有效/10 无效）与 links.rs 名称/fragment 对齐，fixture 29 subtests，patch 0004 共 1429 行；干净副本 apply 0001–0004 后 go test 29/29 PASS，ST5 文档命令已修正。 | live 对拍与 29 例 fixture 可重复通过（已跑通 Rust/Go/live）。 | 本次完成 | 已验证（Rust/Go/live） |
 | 01#54 | 测试同仓同 target | 需要实验或实机验证 | 中 | Swift 测试同 target 可直接 swift test。 | 测试不依赖 UI 可独立跑。 | 未实施 | — |
-| 02#1 | 深链导入确认 | 可直接落地 | 强 | Android 仍只有 ACTION_CONNECT，无 tsubasa:// 深链；第二轮 S8 新增 core 只读脱敏 preview API，Android ShareLinkPreview 改为消费 ShareLinkReview，不再本地推断/展示原始凭据；第三轮 #63 导入按钮改为 canImport=validCount>0u；第三轮 S7 将预览提取统一到 profiles::extract_links_with_source，并新增 Android showShareLinkImport 作为 OverrideScreen/SubscriptionsScreen 唯一确认/导入入口，M6 建议关闭。 | 深链先弹确认（字段、SNI 告警），确认前不写盘不连接；粘贴预览已做，深链未做（临时 JDK 下 JVM 53 项通过；完整 Android 未编译）。 | 部分完成 | 部分验证（core 单测通过；Android 部分 JVM 通过） |
-| 02#2 | VpnService 授权续接 | 需要适配后落地 | 中 | MainActivity 已保存 pendingConnectAfterConsent/时间到 savedInstanceState；第二轮 P20 要求 awaiting=true 且 5 分钟内才接受 RESULT_OK，VpnConsentTest 4 例；第三轮 F1 将 Engine.restoreConnection(trigger) 收窄 internal 以消除 public 暴露 internal StartupTrigger 的编译错误（#120 最小复现 rc0）。 | 拒绝授权后状态保留，onActivityResult 同意即续接连接（临时 JDK 17+Kotlin 2.4.21 下 JVM 53 项通过；完整 Android 未验证）。 | 本次完成 | 部分验证（JVM 53 项通过；完整 Android 未编译） |
+| 02#1 | 深链导入确认 | 可直接落地 | 强 | Android 仍只有 ACTION_CONNECT，无 tsubasa:// 深链；第二轮 S8 新增 core 只读脱敏 preview API，Android ShareLinkPreview 改为消费 ShareLinkReview，不再本地推断/展示原始凭据；第三轮 #63 导入按钮改为 canImport=validCount>0u；第三轮 S7 将预览提取统一到 profiles::extract_links_with_source，并新增 Android showShareLinkImport 作为 OverrideScreen/SubscriptionsScreen 唯一确认/导入入口，M6 建议关闭。 | 深链先弹确认（字段、SNI 告警），确认前不写盘不连接；粘贴预览已做，深链未做（JVM 53 项与完整 Gradle/APK 构建通过；真机未验证）。 | 部分完成 | 部分验证（core 单测与 Android JVM/完整构建通过；真机未验证） |
+| 02#2 | VpnService 授权续接 | 需要适配后落地 | 中 | MainActivity 已保存 pendingConnectAfterConsent/时间到 savedInstanceState；第二轮 P20 要求 awaiting=true 且 5 分钟内才接受 RESULT_OK，VpnConsentTest 4 例；第三轮 F1 将 Engine.restoreConnection(trigger) 收窄 internal 以消除 public 暴露 internal StartupTrigger 的编译错误（#120 最小复现 rc0）。 | 拒绝授权后状态保留，onActivityResult 同意即续接连接（JVM 53 项通过；完整 Gradle/APK 构建通过；真机未验证）。 | 本次完成 | 部分验证（JVM 53 项与完整 Gradle/APK 构建通过；真机未验证） |
 | 02#3 | 先启引擎再建 TUN | 需要适配后落地 | 中 | Po0VpnService 启动前序未确认：mihomo 未接管前 establish 抢路由会有短暂黑洞。 | 按「先引擎就绪、再 establish」顺序，失败完整回收。 | 未实施 | — |
-| 02#4 | VpnService 生命周期串行 | 已有实现，无需重复开发 | 弱 | 实例内 start/stop/revoke/destroy/fail 已走同一 serial worker+latestStart/startId 校验（S7/#63）；跨实例竞态已由 #69 进程级 VpnLifecycleState（owner token/latestStart/lastStartId/resourceOwner/tunFd）与独立 processWorker 修复；#77 将状态锁内阻塞调用移出并逐次 owner/generation 复核，P23 关闭；第三轮 F2 修 claimResources 同 owner 已持有 fd 时误置 resourcesInvalid，换 owner 残留才置，VpnLifecycleStateTest 14 例。 | 同一实例与跨实例的 start/destroy/TUN 回收均经串行 worker、owner/generation 校验，旧实例不改新实例资源；阻塞调用不在状态锁内（临时 JDK 下 JVM 53 项通过；完整 Android 未验证）。 | 本次完成 | 部分验证（JVM 53 项通过；完整 Android 未编译） |
+| 02#4 | VpnService 生命周期串行 | 已有实现，无需重复开发 | 弱 | 实例内 start/stop/revoke/destroy/fail 已走同一 serial worker+latestStart/startId 校验（S7/#63）；跨实例竞态已由 #69 进程级 VpnLifecycleState（owner token/latestStart/lastStartId/resourceOwner/tunFd）与独立 processWorker 修复；#77 将状态锁内阻塞调用移出并逐次 owner/generation 复核，P23 关闭；第三轮 F2 修 claimResources 同 owner 已持有 fd 时误置 resourcesInvalid，换 owner 残留才置，VpnLifecycleStateTest 14 例。 | 同一实例与跨实例的 start/destroy/TUN 回收均经串行 worker、owner/generation 校验，旧实例不改新实例资源；阻塞调用不在状态锁内（JVM 53 项与完整 Gradle/APK 构建通过；真机未验证）。 | 本次完成 | 部分验证（JVM 53 项与完整 Gradle/APK 构建通过；真机未验证） |
 | 02#5 | Android API33+ excludeRoute | 已有实现，无需重复开发 | 强 | 已实现：Po0VpnService.kt:221-234 API33 起 addRoute 0/0 + excludeRoute，旧版补集；VpnRoutes.kt:9-11 两个必排 /32 必须保留。 | 不重复开发；回归断言 API33 走 excludeRoute 且 /32 精确保留。 | 已有实现，无需重复开发 | — |
-| 02#6 | setUnderlyingNetworks | 需要实验或实机验证 | 强 | 物理网络回调+1s 防抖/Doze 延迟/乱序 generation 已实现（S6 修复 screenOn 阻断）；第三轮 F3 修 NetworkSwitchTest key（eth→ethernet）、F4 以 pendingGeneration 防旧代次覆盖新路径，NetworkSwitchTest 17 例；仍无 setUnderlyingNetworks，官方语义只声明 VPN 使用网络、不绑定 socket。 | 先测 Wi-Fi、蜂窝、无网恢复时的实际出口、加白与重连次数再决定是否加 setUnderlyingNetworks（Android 临时 JDK 下 JVM 53 项通过；真机未验证）。 | 部分完成 | 部分验证（JVM 53 项通过；真机未验证） |
+| 02#6 | setUnderlyingNetworks | 需要实验或实机验证 | 强 | 物理网络回调+1s 防抖/Doze 延迟/乱序 generation 已实现（S6 修复 screenOn 阻断）；第三轮 F3 修 NetworkSwitchTest key（eth→ethernet）、F4 以 pendingGeneration 防旧代次覆盖新路径，NetworkSwitchTest 17 例；仍无 setUnderlyingNetworks，官方语义只声明 VPN 使用网络、不绑定 socket。 | 先测 Wi-Fi、蜂窝、无网恢复时的实际出口、加白与重连次数再决定是否加 setUnderlyingNetworks（JVM 53 项与完整 Gradle/APK 构建通过；真机未验证）。 | 部分完成 | 部分验证（JVM 53 项与完整 Gradle/APK 构建通过；真机未验证） |
 | 02#7 | 分应用直连三层模型 | 需要适配后落地 | 中 | 只借 preset−excluded+custom 三层模型与仅 RULE 显示；不能把 addDisallowedApplication 当 po0 白名单（ADR 0012）。 | 分应用筛选模型仅规则模式显示，白名单仍走 po0-direct。 | 未实施 | — |
 | 02#8 | 应用选择器 | 需要适配后落地 | 中 | po0 WhitelistScreen 应用选择缺系统应用过滤、IO 加载、已选置顶。 | Dispatchers.IO 加载，过滤系统项，搜索匹配 label/package，已选置顶。 | 未实施 | — |
 | 02#9 | Quick Settings 磁贴 | 需要适配后落地 | 中 | VpnTileService.kt:23 只有 prepare != null → openApp()，缺 requestListeningState 与三态文案。 | 磁贴 state 随连接态刷新，点击走无授权打开 app 的流程。 | 未实施 | — |
 | 02#10 | Compose 根结构 | 收益不足，暂缓 | 弱 | po0 已有完整 Compose 壳，只参考回调提升；不照搬三 tab 与配色。 | 参考。 | 暂缓 | — |
 | 02#11 | Android tsubasa 降级 | 需要适配后落地 | 中 | 非 root Android 无 CAP_NET_RAW，po0 配置层未做 faketcp→tcp 降级与 look 强制 SNI。 | Android 配置生成对 faketcp 降级 tcp 并向用户提示；SNI 强制生效。 | 未实施 | — |
 | 02#12 | Android 14 前台服务类型 | 需要适配后落地 | 中 | 需核对 targetSdk 35 VpnService 的 foregroundServiceType 与配套权限。 | foregroundServiceType=special_use 且权限齐全，API34+ 不抛异常。 | 未实施 | — |
-| 02#13 | Android 安全单测 | 需要适配后落地 | 中 | 可转三类 JVM 断言：toString 脱敏、URI 往返、shell 前校验；CI 未跑 app 单测。 | 单测落地且 :app:testDebugUnitTest 进 CI。 | 未实施 | — |
-| 02#14 | loopback 控制 token 模型 | 需要适配后落地 | 强 | 生产已随机密钥+Bearer，但 mihomo Unix/管道监听传空值，关键在接收端；第二轮 S10 将 Windows 命名管道 ACL 改为 fail-closed（忽略继承 env、SID 缺失报错、读回校验）；第二轮 S2 已将 docs/development/native-windows.md:46-48 修正为每次启动强制覆盖 LISTEN_NAMEDPIPE_SDDL、设置后读回校验、取不到 SID 或失败即退出；M5 清理 controller_acl 单参。 | 先验证 Unix socket 父目录与管道 ACL 的访问权限；不照搬 loopback HTTP（Windows 目标未编译）。 | 本次完成 | 部分验证（纯函数单测通过；Windows 未编译） |
+| 02#13 | Android 安全单测 | 需要适配后落地 | 中 | 可转三类 JVM 断言：toString 脱敏、URI 往返、shell 前校验；CI 已跑 testDebugUnitTest，三类断言仍未补。 | 三类单测落地；:app:testDebugUnitTest 已在 CI 运行。 | 未实施 | — |
+| 02#14 | loopback 控制 token 模型 | 需要适配后落地 | 强 | 生产已随机密钥+Bearer，但 mihomo Unix/管道监听传空值，关键在接收端；第二轮 S10 将 Windows 命名管道 ACL 改为 fail-closed（忽略继承 env、SID 缺失报错、读回校验）；第二轮 S2 已将 docs/development/native-windows.md:46-48 修正为每次启动强制覆盖 LISTEN_NAMEDPIPE_SDDL、设置后读回校验、取不到 SID 或失败即退出；M5 清理 controller_acl 单参。 | 先验证 Unix socket 父目录与管道 ACL 的访问权限；不照搬 loopback HTTP（Windows 目标已编译/安装运行；ACL 越权未单测）。 | 本次完成 | 部分验证（纯函数单测与 CI Windows 构建/安装运行通过；ACL 越权未单测） |
 | 02#15 | HTTP 边界校验 | 不适用 | 中 | po0 走命名管道，HTTP 主机/浏览器边界不能直接套。 | 不适用；若新增 loopback 调试口才用。 | 不适用 | — |
 | 02#16 | 入口 schema 校验 | 需要适配后落地 | 强 | 共享设置入口 crates/core/src/lib.rs:802-835 未先验证，非法路由前缀可触发重载。 | 所有入口先校验再动作，非法路由前缀在保存前报错。 | 未实施 | — |
 | 02#17 | Windows 服务安装安全 | 需要适配后落地 | 中 | po0 无独立服务；可借路径守卫与「复制后再验」顺序到安装/更新命令。 | 安装路径限 ProgramFiles、拒链接、复制后复验，失败保留原样。 | 未实施 | — |
 | 02#18 | wintun 固定 hash 与同目录加载 | 需要实验或实机验证 | 中 | 06-review：Windows 打包 mihomo 并委托 sing-tun，先核实实际依赖加载方式再决定同目录校验。 | 先核实实际依赖加载；有差距再补同目录与 hash 校验。 | 未实施 | — |
-| 02#19 | Windows TUN 路由编排 | 需要实验或实机验证 | 强 | 06-review：保持 mihomo 管路由，不叠加 /1；第二轮 P14 补 InterfaceMetric 排序、TUN LUID 过滤、源地址选择与唤醒间隔判定，Linux 纯函数测试通过。 | 先测 TUN 开启时切换有线 Wi-Fi 的实际出口；按结果再定（Windows 未编译/实机未验证）。 | 本次完成 | 部分验证（纯函数单测通过；Windows 未编译） |
+| 02#19 | Windows TUN 路由编排 | 需要实验或实机验证 | 强 | 06-review：保持 mihomo 管路由，不叠加 /1；第二轮 P14 补 InterfaceMetric 排序、TUN LUID 过滤、源地址选择与唤醒间隔判定，Linux 纯函数测试通过。 | 先测 TUN 开启时切换有线 Wi-Fi 的实际出口；按结果再定（Windows 目标已编译/安装运行；真实切网未验证）。 | 本次完成 | 部分验证（纯函数单测与 CI Windows 构建/安装运行通过；真实切网未验证） |
 | 02#20 | smoltcp 用户态栈 | 收益不足，暂缓 | 中 | 需自研用户态 TCP 栈，po0 无此需求。 | 参考。 | 暂缓 | — |
 | 02#21 | WinDivert 可选 FFI | 需要实验或实机验证 | 弱 | 只在 po0 自做 Fake-TCP 时相关。 | 随 Fake-TCP 立项。 | 未实施 | — |
 | 02#22 | GPUI 应用结构 | 不适用 | 弱 | po0 是 Tauri 2，不照搬 GPUI。 | 不适用。 | 不适用 | — |
-| 02#23 | 系统代理 dirty 恢复 | 需要适配后落地 | 中 | 第二轮 S2/S3/P17：Windows 改读写 ProxyEnable/ProxyServer/ProxyOverride 原始注册表值，macOS 逐服务逐协议+bypass 快照；第三轮 F6 改为字段级恢复计划与 readback 校验（MacRestoreMissed→error，部分失败保留可重试），F7 损坏/不可读 session.json 保留并阻断启动、仅 NotFound 当无记录；Linux 单测 291 passed。 | 有 dirty 标记，启动/重连时恢复此前改过的系统代理，失败可重试（macOS/Windows 分支未编译/实机未验证）。 | 本次完成 | 部分验证（Linux 单测通过；平台分支未编译） |
+| 02#23 | 系统代理 dirty 恢复 | 需要适配后落地 | 中 | 第二轮 S2/S3/P17：Windows 改读写 ProxyEnable/ProxyServer/ProxyOverride 原始注册表值，macOS 逐服务逐协议+bypass 快照；第三轮 F6 改为字段级恢复计划与 readback 校验（MacRestoreMissed→error，部分失败保留可重试），F7 损坏/不可读 session.json 保留并阻断启动、仅 NotFound 当无记录；Linux 单测 291 passed。 | 有 dirty 标记，启动/重连时恢复此前改过的系统代理，失败可重试（Windows smoke 设置/清除通过；macOS networksetup 与失败路径未验证）。 | 本次完成 | 部分验证（Linux 单测与 Windows smoke 设置/清除通过；macOS 与失败路径未验证） |
 | 02#24 | NSIS 安装器 | 需要适配后落地 | 中 | po0 有自己 NSIS 安装器，可借卸载顺序与法务文件全量打包。 | 卸载先调卸载子命令再删目录，license 全量入包。 | 未实施 | — |
 | 02#25 | Windows 边界测试 | 需要适配后落地 | 中 | 可照 401/403/400/413 边界断言组与路由纯函数测试改写。 | 边界单测与路由纯函数测试落地。 | 未实施 | — |
 | 02#26 | UAC ShellExecute | 收益不足，暂缓 | 弱 | po0 以管理员运行，无 helper/service。 | 参考。 | 暂缓 | — |
@@ -154,23 +154,23 @@
 | 03#14 | engineVersion 后缀 | 需要适配后落地 | 弱 | crates/core 的 EngineInfo 未同时报 version/build/protocol_min/max。 | 启动日志与诊断可看版本号。 | 未实施 | — |
 | 03#15 | THREAT-MODEL | 需要适配后落地 | 中 | crates/core 无威胁模型与安全测试回链。 | 按 mechanism+status+test 表写出并补 parser fuzz 入口。 | 未实施 | — |
 | 03#16 | how-it-works | 收益不足，暂缓 | 中 | 无测量不写断言；文档拆分另议。 | 参考。 | 暂缓 | — |
-| 04#1 | CI job 拆分 timeout | 需要适配后落地 | 中 | native workflow 补每 job timeout/顶层最小权限/并发取消；第二轮 S5 将 reusable 子工作流 concurrency 改为独立前缀，避免取消 caller。 | 逐 job timeout-minutes、permissions: contents: read、concurrency cancel（workflow 未云端运行）。 | 本次完成 | 未验证（workflow 未运行） |
-| 04#2 | 工具链版本推导 | 需要适配后落地 | 中 | 第二轮 S4 将 Go 版本统一为 go-version-file: mihomo/tsubasa/go.mod；Rust 1.95.0/--locked/go cache 已有；Java 仍硬编码 17/21，Gradle 缺 cache cleanup。 | go/java 版本读仓库文件；cargo --locked（Go 已修，Java/Gradle 仍缺）。 | 部分完成 | 未验证（workflow 未运行） |
-| 04#3 | hygiene-and-license job | 可直接落地 | 强 | tool/native_licenses.py --check 只覆盖 po0-ffi 依赖；第二轮 P22 补 repo-hygiene 触发路径与全仓 *.sh/*.py 递归检查（30 shell/9 py）。 | 新增 job：bash -n、py_compile、license grep、三份 test -s、禁用数据 grep；本地脚本与 6 cases 通过，workflow 未云端运行。 | 本次完成 | 部分验证（脚本通过；workflow 未运行） |
+| 04#1 | CI job 拆分 timeout | 需要适配后落地 | 中 | native workflow 补每 job timeout/顶层最小权限/并发取消；第二轮 S5 将 reusable 子工作流 concurrency 改为独立前缀，避免取消 caller。 | 逐 job timeout-minutes、permissions: contents: read、concurrency cancel（release run 9 job success；concurrency cancel 未触发）。 | 本次完成 | 部分验证（release run 9 job success；concurrency cancel 未触发） |
+| 04#2 | 工具链版本推导 | 需要适配后落地 | 中 | 第二轮 S4 将 Go 版本统一为 go-version-file: mihomo/tsubasa/go.mod；Rust 1.95.0/--locked/go cache 已有；Java 仍硬编码 17/21，Gradle 缺 cache cleanup。 | go/java 版本读仓库文件；cargo --locked（Go 已修；Java/Gradle 仍缺；release run 已验证 Go/Java 路径）。 | 部分完成 | 部分验证（Go/Java 路径已云端运行；Java/Gradle 仍缺） |
+| 04#3 | hygiene-and-license job | 可直接落地 | 强 | tool/native_licenses.py --check 只覆盖 po0-ffi 依赖；第二轮 P22 补 repo-hygiene 触发路径与全仓 *.sh/*.py 递归检查（30 shell/9 py）。 | 新增 job：bash -n、py_compile、license grep、三份 test -s、禁用数据 grep；本地脚本与 6 cases 通过；release checks job 云端通过。 | 本次完成 | 部分验证（脚本与 release checks job 通过；job 内各断言未单独记录） |
 | 04#4 | self-hosted runner vars | 需要适配后落地 | 中 | 构建机不跑 Actions，可用 vars.MACOS_RUNNER \|\| 'macos-15' 留入口。 | 变量回退写法落地，不影响现有 macOS runner。 | 未实施 | — |
-| 04#5 | CI 跨语言 interop | 需要适配后落地 | 中 | native-core 无跨语言对拍 job；MIHOMO_BIN 可作入口。 | native-core 增跨语言对拍 job，缺依赖显式失败。 | 部分完成 | 部分验证（本地 live 通过；CI 未运行） |
-| 04#6 | 构建 workflow 输入校验 | 需要适配后落地 | 中 | dispatch 参数未校验，版本号从版本真源读；第二轮 R16 在 native-release.yaml:13-16 给 dispatch tag 必填，:39-90 校验 native-v 格式、存在且与 HEAD/versionName 一致；第三轮 S5 核实 :62 已有标签格式正则（旧文档“无独立正则”错误），其余 dispatch 输入仍未校验。 | 正则/枚举校验输入，版本读 tool/bump_version 真源（tag 已校，其他输入未校；workflow 未云端）。 | 部分完成 | 未验证（workflow 未运行） |
-| 04#7 | 构建后强断言 | 可直接落地 | 强 | native-macos 打包后缺 version、codesign、entitlement、法务文件必过 step；第二轮 R19 新增 scripts/verify-macos-native.sh 共用步骤并接入 native-macos/native-release；第三轮 F13 增加逐架构 entitlements 校验（codesign -d --entitlements - --xml --arch），自测 13 cases。 | build 后独立断言 step 通过才 upload（本机 13 cases 通过；workflow 未云端）。 | 本次完成 | 未验证（workflow/平台未运行） |
+| 04#5 | CI 跨语言 interop | 需要适配后落地 | 中 | native-core 无跨语言对拍 job；MIHOMO_BIN 可作入口。 | native-core 增跨语言对拍 job，缺依赖显式失败。 | 部分完成 | 部分验证（本地 live 通过；native-core run core success，不含 live） |
+| 04#6 | 构建 workflow 输入校验 | 需要适配后落地 | 中 | dispatch 参数未校验，版本号从版本真源读；第二轮 R16 在 native-release.yaml:13-16 给 dispatch tag 必填，:39-90 校验 native-v 格式、存在且与 HEAD/versionName 一致；第三轮 S5 核实 :62 已有标签格式正则（旧文档“无独立正则”错误），其余 dispatch 输入仍未校验。 | 正则/枚举校验输入，版本读 tool/bump_version 真源（tag 已校且 release run 通过，其他输入未校）。 | 部分完成 | 部分验证（tag 路径 release run 通过；其他输入未校） |
+| 04#7 | 构建后强断言 | 可直接落地 | 强 | native-macos 打包后缺 version、codesign、entitlement、法务文件必过 step；第二轮 R19 新增 scripts/verify-macos-native.sh 共用步骤并接入 native-macos/native-release；第三轮 F13 增加逐架构 entitlements 校验（codesign -d --entitlements - --xml --arch），自测 13 cases。 | build 后独立断言 step 通过才 upload（本机 13 cases 与 release verify step 云端通过）。 | 本次完成 | 部分验证（verify step 云端通过；本机 13 cases） |
 | 04#8 | 签名材料临时化 | 需要适配后落地 | 中 | Android 签名在构建机脚本，照临时文件+umask+always 清理。 | 签名临时文件 600、always 清理、缺 secret fail-closed。 | 未实施 | — |
-| 04#9 | 外部下载 SHA-256 | 需要适配后落地 | 中 | 构建机下载 NSIS/NDK 未校验 sha256。 | 外部下载固定 SHA-256 不符即失败。 | 本次完成 | 未验证（workflow 未运行） |
-| 04#10 | tag 驱动 release | 可直接落地 | 强 | native-release 无 tag→meta→build 同 ref 的 meta job 结构；第二轮 R16 给 dispatch tag 必填/格式/存在/与 HEAD 和 versionName 一致，push 仅接受 native-v*，tag→version/commit 输出，7 个 job 用 version.commit 检出；第三轮 F14 对 Android APK versionName 提取后全等比较（sed + [[ != ]]）。 | meta job 校验 tag 写 outputs，所有 job needs 它并 checkout 同 ref（本机静态与自测通过；workflow 未云端）。 | 本次完成 | 未验证（workflow 未运行） |
-| 04#11 | publish-release | 可直接落地 | 强 | 缺全绿才发、唯一 contents:write、SHA256SUMS、CHANGELOG notes；第二轮 R18 checks job 纳入 publish needs，R17 ProductVersion 严格比较；第三轮 S3 用 scripts/verify-windows-installer-version.mjs 精确比较安装器 ProductVersion（exit 0/1/2），F14 验包接入与 F13 一致；workflow 未云端。 | verify job 全绿才发，SHA256SUMS 与 notes 生成，可重跑。 | 本次完成 | 未验证（workflow 未运行） |
+| 04#9 | 外部下载 SHA-256 | 需要适配后落地 | 中 | 构建机下载 NSIS/NDK 未校验 sha256。 | 外部下载固定 SHA-256 不符即失败。 | 本次完成 | 未验证（release run 不执行 build.yaml） |
+| 04#10 | tag 驱动 release | 可直接落地 | 强 | native-release 无 tag→meta→build 同 ref 的 meta job 结构；第二轮 R16 给 dispatch tag 必填/格式/存在/与 HEAD 和 versionName 一致，push 仅接受 native-v*，tag→version/commit 输出，7 个 job 用 version.commit 检出；第三轮 F14 对 Android APK versionName 提取后全等比较（sed + [[ != ]]）。 | meta job 校验 tag 写 outputs，所有 job needs 它并 checkout 同 ref（本机静态/自测与 release run 云端通过）。 | 本次完成 | 部分验证（release run 云端通过） |
+| 04#11 | publish-release | 可直接落地 | 强 | 缺全绿才发、唯一 contents:write、SHA256SUMS、CHANGELOG notes；第二轮 R18 checks job 纳入 publish needs，R17 ProductVersion 严格比较；第三轮 S3 用 scripts/verify-windows-installer-version.mjs 精确比较安装器 ProductVersion（exit 0/1/2），F14 验包接入与 F13 一致；release 已云端成功。 | verify job 全绿才发，SHA256SUMS 与 notes 生成，可重跑（发布成功；重跑未验证）。 | 本次完成 | 部分验证（publish 云端成功；重跑未验证） |
 | 04#12 | 每周规则同步 bot | 收益不足，暂缓 | 强 | 06-review：无明确定期更新规则快照前，暂缓周更机器人。 | 不排期。 | 暂缓 | — |
 | 04#13 | 规则生成闸门 | 需要适配后落地 | 中 | 规则生成脚本缺双源 fallback、数量阈值与生成头。 | 双源+阈值+生成头写来源，测试覆盖异常输入。 | 未实施 | — |
 | 04#14 | README 组织 | 收益不足，暂缓 | 中 | README 骨架可选。 | 参考。 | 暂缓 | — |
 | 04#15 | CHANGELOG 规范 | 需要适配后落地 | 中 | po0 的 CHANGELOG 是旧写法，可补 Keep a Changelog/Semver 声明。 | 加声明与 [Unreleased] 并把 release notes 接 CHANGELOG。 | 未实施 | — |
 | 04#16 | 三份治理文档 | 需要适配后落地 | 中 | 缺 CONTRIBUTING/SECURITY/CODE_OF_CONDUCT。 | 三份文档落地，SECURITY 写 out-of-scope。 | 部分完成 | 部分验证（文件存在；无自动验收） |
-| 04#17 | THIRD_PARTY_NOTICES | 可直接落地 | 强 | 有 GPL-3.0 与 tsubasa PolyForm NOTICE，但无 THIRD_PARTY_NOTICES 与随包检查。 | 按八节结构补 THIRD_PARTY_NOTICES，法务文件随包并进发布断言。 | 本次完成 | 部分验证（hygiene 通过；打包未运行） |
+| 04#17 | THIRD_PARTY_NOTICES | 可直接落地 | 强 | 有 GPL-3.0 与 tsubasa PolyForm NOTICE，但无 THIRD_PARTY_NOTICES 与随包检查。 | 按八节结构补 THIRD_PARTY_NOTICES，法务文件随包并进发布断言（Android cmp 与 Windows 安装包存在性断言云端通过；法务复核未完成）。 | 本次完成 | 部分验证（hygiene 与 Android/Windows 打包断言云端通过；THIRD_PARTY_NOTICES 法务复核未完成） |
 | 04#18 | Issue Forms | 需要适配后落地 | 中 | 现有模板是上游 FlClash 泛化中文版，无 PR 模板。 | 按 native 平台重做 issue forms 与 PR 模板。 | 未实施 | — |
 | 04#19 | Monorepo Layout 注释树 | 收益不足，暂缓 | 弱 | 文档可选。 | 参考。 | 暂缓 | — |
 | 04#20 | 打包逻辑放仓库脚本 | 需要适配后落地 | 中 | 构建机脚本可本地复现；Actions 只做入口。 | 打包脚本在 repo 内可本地跑，workflow 只调用。 | 未实施 | — |
@@ -228,27 +228,27 @@
 
 ## 5. 实施结果汇总
 
-2026-12-25 第三轮终审定稿修订（第二轮复审 R1–R22/S1–S8/M1–M6 与第三轮终审 F1–F14/S1–S8 修复后）；逐条状态与验证状态以 §2 总表末两列为准。
+2026-12-25 发布后验证更新（board #144；第三轮终审与之前轮次见 §10–§13 历史）；逐条状态与验证状态以 §2 总表末两列为准，发布后验证事实见 §14。
 
 ### 5.1 本次完成 24 条
 
-- macOS：01#1、01#2、01#10、01#17、01#20、01#46（无 Swift 工具链，未验证）；01#19（core 单测通过，Swift 未验证）。
-- Windows：02#14、02#19（Linux 纯函数测试通过，Windows 目标未编译）；05#5（npm 验收通过）。
-- Android：02#2、02#4（第三轮 F1/F2 修复；临时 JDK 17+Kotlin 2.4.21 下 JVM 53 项通过，完整 Gradle/Android 构建未验证）。
-- core：02#23（Linux 单测通过，macOS/Windows 分支未编译；F6 字段级恢复+readback）。
-- 跨语言协议：01#53、03#4、03#8（Rust/Go/live 已跑通；第三轮 F5 fixture 29 项、S1 live 1 passed、FEC 复跑）。
-- Engineering：04#1、04#3、04#7、04#9、04#10、04#11、04#17（04#3/04#17 部分验证，其余 workflow 未运行；第三轮 F13/F14/S3 已核对）。
+- macOS：01#1、01#2、01#10、01#17、01#20、01#46（release macOS job 编译并运行 81 XCTest / 0 failures；真实安装/DNS/路径未实机）；01#19（core 单测与 CI XCTest 通过，macOS 实机未验证）。
+- Windows：02#14、02#19（Linux 纯函数测试通过，Windows 目标已编译、安装运行与 windows-smoke 11 项通过；ACL 越权/真实切网未验证）；05#5（npm 验收通过）。
+- Android：02#2、02#4（F1/F2 修复；JVM 53 项通过，release Android job 的 `./gradlew testDebugUnitTest assembleRelease assembleDebug assembleDebugAndroidTest --no-daemon` BUILD SUCCESSFUL 4m2s，APK versionName/licenses/apksigner 校验通过，android-motion 模拟器 OK (11 tests)；真机未验证）。
+- core：02#23（Linux 单测通过，Windows smoke 已验证系统代理设置/直连/TUN 切换/停止清除且无残留 mihomo；macOS networksetup 与失败路径未验证；F6 字段级恢复+readback）。
+- 跨语言协议：01#53、03#4、03#8（Rust/Go/live 已跑通；第三轮 F5 fixture 29 项、S1 live 1 passed、FEC 复跑；release macOS job core lib 291 passed / 0 failed / 6 ignored、share_links 1 passed、live_interop 0 passed / 1 ignored，native-release 不执行 darwin ignored 测试）。
+- Engineering：04#1、04#3、04#7、04#9、04#10、04#11、04#17（release run 51766069179 全 9 job success；04#9 的 build.yaml:276 rustup-init SHA-256 校验未被 release run 执行，仍未验证；F13/F14/S3 已核对）。
 - UX：05#12（npm 验收通过）。
 
 ### 5.2 部分完成 11 条
 
 - 01#11：S3 已加逐服务逐协议+bypass 快照/仅恢复匹配值；默认 bypass 仍 7 条且未用 SCDynamicStore 选主服务。
 - 01#47、05#3：TelemetrySnapshot 只读小 DTO 已加（model.rs / ffi Record）；无 RTT/loss/path/pq/harq/uptime，无 1 Hz 定时器。
-- 02#1：S8 core 只读脱敏 preview API + Android 消费已做；第三轮 S7 收口 `profiles::extract_links_with_source` 与 Android `showShareLinkImport` 单入口，M6 建议关闭；无 tsubasa:// 深链。
-- 02#6：物理网络回调/1s 防抖/Doze 延迟/乱序 generation 已做（S6 修复 screenOn 阻断）；第三轮 F3/F4 修复测试 key 与 pendingGeneration，临时 JDK 下 53 项 JVM 通过；缺 setUnderlyingNetworks。
-- 04#2：S4 Go 版本推导已修；Java 仍硬编码 17/21，Gradle 缺 cache cleanup。
-- 04#5：native-core 覆盖 Go+tsubasa live，无 Swift/Kotlin；本地 live 通过，CI 未运行。
-- 04#6：version 从 build.gradle.kts、dispatch tag native-v<version>；native-release.yaml:62 已有标签正则（第三轮 S5 纠正旧表述），R16 另加 dispatch tag 必填与存在/commit/versionName 一致校验；其他 dispatch 输入仍未校验。
+- 02#1：S8 core 只读脱敏 preview API + Android 消费已做；第三轮 S7 收口 `profiles::extract_links_with_source` 与 Android `showShareLinkImport` 单入口，M6 建议关闭；无 tsubasa:// 深链。release：JVM 53 项通过、完整 Gradle/APK 构建通过；真机未验证。
+- 02#6：物理网络回调/1s 防抖/Doze 延迟/乱序 generation 已做（S6 修复 screenOn 阻断）；F3/F4 修复测试 key 与 pendingGeneration；JVM 53 项与完整 Gradle/APK 构建通过；缺 setUnderlyingNetworks，真机未验证。
+- 04#2：S4 Go 版本推导已修；Java 仍硬编码 17/21，Gradle 缺 cache cleanup；release 已跑通 Go/Java 路径。
+- 04#5：native-core 覆盖 Go+tsubasa 单元与 engine，不含 live interop；native-core run 51758974928 core success（2026-12-25T08:56:57Z），本地 live 1 passed；无 Swift/Kotlin。
+- 04#6：version 从 build.gradle.kts、dispatch tag native-v<version>；native-release.yaml:62 已有标签正则，R16 另加 dispatch tag 必填与存在/commit/versionName 一致校验；release tag 路径已跑通；其他 dispatch 输入仍未校验。
 - 04#16：SECURITY+CONTRIBUTING，无 CODE_OF_CONDUCT。
 - 05#7：RuntimeCard 实时派生；ST7 删除无数据项，内核版本/规则库版本/服务在线仍缺现有字段。
 - 05#10：未连接/直连/无策略组空态与可行动错误 banner 已做（P21 修直连误提示）；单路径仍缺字段。
@@ -261,15 +261,15 @@
 
 ### 5.4 验证状态（35 条有代码落地）
 
-- **已验证 7 条**：01#53、03#4、03#8、05#5、05#12、05#7、05#10。
-- **部分验证 15 条**：01#11、01#19、01#47、02#1、02#2、02#4、02#6、02#14、02#19、02#23、04#3、04#5、04#16、04#17、05#3。
-- **未验证 13 条**：01#1、01#2、01#10、01#17、01#20、01#46、04#1、04#2、04#6、04#7、04#9、04#10、04#11。
+- **已验证 7 条**：01#53、03#4、03#8、05#5、05#7、05#10、05#12。
+- **部分验证 27 条**：01#1、01#2、01#10、01#11、01#17、01#19、01#20、01#46、01#47、02#1、02#2、02#4、02#6、02#14、02#19、02#23、04#1、04#2、04#3、04#5、04#6、04#7、04#10、04#11、04#16、04#17、05#3。
+- **未验证 1 条**：04#9。
 
-验证状态定义见 §1；未验证与部分验证均不等于验收通过，具体缺口见 §7、§8、§10、§11、§12、§13。第三轮终审将 02#2、02#4、02#6 从「未验证」升为「部分验证」（Android 临时 JDK17+Kotlin 2.4.21 下 53 项 JVM 测试通过，F1/F2/F3/F4 修复经编译/回归验证；完整 Android 构建与真机未验证）；其余 32 条有代码落地项的验证状态未变。
+验证状态定义见 §1；未验证与部分验证均不等于验收通过，具体缺口见 §7、§8、§10–§14。第三轮终审将 02#2、02#4、02#6 从「未验证」升为「部分验证」（当时仅 JVM 53 项；现完整 Gradle/APK 构建通过、真机未验证）。**发布后（board #144）**将 01#1、01#2、01#10、01#17、01#20、01#46 与 04#1、04#2、04#6、04#7、04#10、04#11 由「未验证」升为「部分验证」；04#9 仍为未验证（release run 不执行 build.yaml 的外部下载校验）。已验证 7 条不变，部分验证 27 条，未验证 1 条。
 
 ## 6. 修改文件范围
 
-各 owner 改代码、配置、测试与文档；audit 第五轮、audit2 第六轮与第三轮终审只复核并修订 07/08（第六轮与第三轮另修订 `docs/development/release.md`），未改代码；未改版本号，未 commit/push/tag。按域（`git status --short`，截至 2026-12-25 第三轮终审复验）：
+各 owner 改代码、配置、测试与文档；audit 第五轮、audit2 第六轮与第三轮终审只复核并修订 07/08（第六轮与第三轮另修订 `docs/development/release.md`），未改代码；未改版本号。上述工作树已由 coordinator 提交为 `dc358f59a49f22337e4aa3d5195c8ab7e08612b5` 并打 tag `native-v8.9.11-tsu` 发布（release 2026-12-25T10:41:59Z）；本轮发布后验证更新只改 07/08，不 commit。按域（第三轮终审时 `git status --short` 的工作树范围；发布后 HEAD 见下）：
 
 - 共享核心：`crates/core/src/engine/{controller,mod,monitor,process,sysdns,sysproxy}.rs`、`lib.rs`、`links.rs`、`logfile.rs`、`model.rs`、`profiles.rs`、`settings.rs`、`tests.rs`、`util.rs`、`whitelist/{client,mod,route}.rs`、`share_link_preview.rs（新）`、`crates/core/Cargo.toml`、`crates/ffi/src/lib.rs`、`crates/core/tests/{tsubasa_live_interop.rs,tsubasa_share_links.rs,tsubasa_share_links.json}`。
 - macOS：`apps/macos/Sources/Po0Clash/{AppModel.swift,Platform.swift,Bridge.swift}`、`apps/macos/Sources/Po0System/{TunEngine.swift,NetworkPathModel.swift（新）,PrivatePermissions.swift（新）,SystemDNSPlanner.swift（新）,SystemDNSRecordStore.swift（新）,PrimarySystemDNSController.swift（新，在 Po0System 不在 Po0Clash）,SettingsSaveDrainer.swift（新）,SystemDNSAutoSwitch.swift（新）}`、`apps/macos/Tests/Po0SystemTests/{TunEngineTests,NetworkPathModelTests,PrivatePermissionsTests,SystemDNSPlannerTests,SystemDNSRecordStoreTests,PrimarySystemDNSControllerTests,SystemDNSAutoSwitchTests,SettingsSaveDrainerTests,MacOSWiringTests}.swift`（共 81 个 `func test`）、`apps/macos/Package.swift`、`apps/macos/scripts/bundle.sh`、`docs/development/native-macos.md`。
@@ -280,11 +280,15 @@
 
 不属于本轮修改，保留原样：`docs/README.md`、`docs/research/yamabiko-slugger/01–06` 等用户未提交文件，以及 `mihomo/upstream` 子模块的 dirty 状态（21 个 tracked 文件修改 + 多项未跟踪；子模块 HEAD 仍 `3f27ef39f8c96bbfbc8b0b9bb10f5c9ef60149d8`，主仓 gitlink 指针未变）。第三轮复验检查：**`mihomo/tsubasa/interopserver` 已删除，不存在构建产物**；`.gitignore:94-95` 增加 `/mihomo/tsubasa/interopserver` 忽略项；`mihomo/tsubasa/cmd/interopserver/main.go` 7437B；未跟踪最大为 `docs/research` 与 `apps/android/app/src/main/assets` 等目录（不含二进制）。
 
-`git status` 快照（第三轮）：68 个 tracked 条目改动（67 个 tracked 文件修改 + 1 个子模块指针），75 个 untracked 文件（`git status --porcelain -uall`；`--short` 因目录折叠计 119 项），含新测试、新模块、patch、法务文档、研究文档；`git diff --cached` 为空。
+`git status` 快照（第三轮）：68 个 tracked 条目改动（67 个 tracked 文件修改 + 1 个子模块指针），75 个 untracked 文件（`git status --porcelain -uall`；`--short` 因目录折叠计 119 项），含新测试、新模块、patch、法务文档、研究文档；`git diff --cached` 为空。**发布后当前状态**：HEAD `dc358f59a49f22337e4aa3d5195c8ab7e08612b5`（2026-12-25T17:52:15+08:00，tag `native-v8.9.11-tsu`）；`git status --short --untracked-files=all` 仅 ` M docs/native-release-notes.md`（coordinator）、` M docs/research/yamabiko-slugger/07-implementation.md`（本轮）、` m mihomo/upstream`（既有 dirty，非本轮）；08 在完成本次文档更新前保持 clean。
 
 ## 7. 测试与验证
 
-2026-12-25 第三轮终审复验（audit2）实际执行记录；标注「前轮」的为此前轮次记录；未执行者明确标注「未验证」。本轮只改文档，未改代码、未 commit。
+2026-12-25 第三轮终审复验（audit2）本地执行记录 + 发布后（board #144）native-v8.9.11-tsu release CI 记录；标注「前轮」的为此前轮次记录；未执行者明确标注「未验证」。本轮只改文档，未改代码、未 commit。
+
+| 范围 | 实际执行 | 结果 |
+|---|---|---|
+| **发布 CI（board #144）** | release workflow run `51766069179`（tag push `native-v8.9.11-tsu`，headSha `dc358f59a49f22337e4aa3d5195c8ab7e08612b5`，9 个 job：version/checks/ui/android/android-motion/windows/windows-smoke/macos/publish） | **全部 9 个 job success，完成 2026-12-25T10:38:47Z**；release `native-v8.9.11-tsu` 已发布（isDraft=false、isPrerelease=false、Latest，8 资产：3 APK、Windows setup exe、macos.zip、install.sh、install.ps1、SHA256SUMS.txt）；本地下载全部资产 `sha256sum -c SHA256SUMS.txt` **7 文件全部 OK**；publish 日志 7 资产 : OK |
 
 | 范围 | 实际执行 | 结果 |
 |---|---|---|
@@ -294,18 +298,29 @@
 | Go / tsubasa fixture | 干净副本 `/tmp/audit2-r3-go.2gPkim/mihomo/upstream`：`git -C mihomo/upstream archive HEAD \| tar -x -C ...`（`git archive HEAD mihomo/upstream` 只导出空目录，因 submodule gitlink；未用子模块 dirty 内容）+ 复制 `mihomo/tsubasa` + `bash mihomo/patches/apply.sh` 应用 0001–0004 + `go test ./common/convert -run '^TestTsubasaShareLinkFixture$' -count=1 -v` + 完整 `go test ./common/convert -count=1` | APPLY_RC=0；**29/29 subtests PASS**（ok 0.013s）；完整 convert 包测试 rc0（ok 0.016s）；crate/testdata/工作区 testdata 三方 fixture sha256 均 `d34b6b6297ddf725d4d014a9c124b9549f18142bc63c44a44fcbe685f2a6bb3b`（diff=0）；Go 测试文件与工作区 `tsubasa_share_fixture_test.go` sha256 均 `6aee62e6c696a101f8aa1f461c503ad7400f23bfc4b791ee96baf2b60700f725`；patch 0004 共 1429 行（2 files/1387 insertions）；`common/convert` 不需要 sibling `../tsubasa`（全量构建/互通另需） |
 | Go / tsubasa live | `MIHOMO_BIN=/tmp/mihomo-tsubasa-debug cargo test -p po0-core --test tsubasa_live_interop -- --ignored --nocapture` | **1 passed / 0 failed**（0.98s）；五节点（UDP/FEC/丢包/no_pq/TCP）×五组载荷逐字节回显，日志 `/tmp/audit2-r3-live.log` |
 | Go / tsubasa FEC | `go test ./internal/fec -run '^TestFECLossWorkload$' -count=1 -v` | **PASS**：packets=25000 payload=1200 lost=2500 delivered=25000 reconstructed=2500 peakDecoder=18000 peakEncoder=2092800 elapsed=30.197605ms throughput=7947.7 Mbps；环境 x86_64、32 线程、AMD Ryzen 9 9950X 16-Core；日志 `/tmp/audit2-r3-fec.log` |
-| Windows | `cargo test -p po0-clash`（Linux 宿主）；`cargo fmt -p po0-clash -- --check` | **14 passed / 0 failed**（controller_acl 5、netwatch_route 7、tray_text 2）；fmt exit 0；Windows 目标缺 `x86_64-w64-mingw32-gcc` 未编译（前轮 `cargo check --target x86_64-pc-windows-gnu` exit 101，不覆盖完整 Tauri crate） |
-| Windows 前端 | `cd apps/windows && npm run typecheck && npm test && npm run build` | typecheck exit 0；**62 tests / 62 pass / 0 fail**；`vite build` 成功（575ms） |
-| macOS | 本机无 Swift/Xcode（`command -v swift swiftc xcodebuild` 为空）；审计 grep `func test`：SettingsSaveDrainerTests 2、SystemDNSRecordStoreTests 9、TunEngineTests 18、MacOSWiringTests 3、PrimarySystemDNSControllerTests 21、NetworkPathModelTests 16、SystemDNSPlannerTests 7、SystemDNSAutoSwitchTests 2、PrivatePermissionsTests 3，共 **81**；`bash -n apps/macos/scripts/bundle.sh`、`bash -n scripts/verify-macos-native.sh` 通过；#132 回报 Python 源码断言模拟 14/14 与 31 Swift 文件分隔符扫描 0 失败（未用 Swift 编译器复跑） | Swift 未编译、XCTest 未跑、真实安装脚本/DNS/路径未实机 |
-| Android | 临时工具链 `/tmp/po0-kotlin-verify`（Amazon Corretto JDK 17.0.21.1.2 + Kotlin 2.4.21 + JUnit 4.13.2 + hamcrest）：编译 6 个测试类 + 6 个生产源 + AndroidStub.kt；`java ... org.junit.runner.JUnitCore NetworkSwitchTest StartupAutoConnectTest VpnConsentTest vpn.VpnLifecycleStateTest vpn.VpnIntentTest vpn.VpnRoutesTest` | **OK（53 tests）**（0.094s）；@Test 实测 NetworkSwitchTest 17、StartupAutoConnectTest 13、VpnConsentTest 4、VpnLifecycleStateTest 14、VpnIntentTest 2、VpnRoutesTest 3；F1 最小复现（public fun + StartupTrigger）kotlinc 报 `'public' function exposes its 'internal' parameter type 'StartupTrigger'.`，改 internal 后 rc0；完整 Gradle/Android SDK/Compose/APK 未运行（#96 `./gradlew --offline` exit 1：`ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.`）；Engine/Po0VpnService/ShareLinkPreview/Override/Subscriptions 未纳入真实编译；`git diff --check -- apps/android` exit 0 |
-| Engineering | `bash tool/check_repo_hygiene.sh` exit 0；`bash tool/check_repo_hygiene_test.sh` → `check_repo_hygiene_test: 6 cases passed`；`bash tool/verify_macos_native_test.sh` → `verify_macos_native_test: 13 cases passed`；`bash tool/native_release_version_test.sh` → `native_release_version_test: 19 cases passed`；`CARGO_NET_OFFLINE=true python3 -B tool/native_licenses.py --check` exit 0；`actionlint`（`/tmp/tmp.HDglLDIKgU/actionlint`）exit 0；`shellcheck` 6 脚本 exit 0；`bash -n` 6 脚本无错；`node --check scripts/verify-windows-installer-version.mjs` exit 0；`git diff --check` exit 0 | 本地全部通过；GitHub Actions 未云端运行；PowerShell 外层（无 pwsh）、真机 macOS codesign 验包与 Windows 安装未验证 |
-| 交付卫生 | `git status --short`、`git status --porcelain -uall`、`git diff --check` | 68 个 tracked 条目改动（67 文件 + 1 子模块指针）；75 untracked（-uall；short 119 项）；`mihomo/tsubasa/interopserver` 不存在（已删除，`.gitignore:94-95` 忽略）；`mihomo/upstream` 子模块 dirty；`git diff --cached` 0 文件；未 commit/push/tag |
+| Windows | `cargo test -p po0-clash`（Linux 宿主）；`cargo fmt -p po0-clash -- --check`；发布后 release Windows job + windows-smoke | **14 passed / 0 failed**（controller_acl 5、netwatch_route 7、tray_text 2）；**Windows 原生构建成功**；Verify installer 用 ProductVersion 精确比较 8.9.11-tsu（`scripts/verify-windows-installer-version.mjs`）通过；**windows-smoke 安装并运行打包应用通过**：saved nodes visible before connecting、system proxy set while running、direct mode applied without a test proxy、traffic overview includes bounded history/connection counts、system proxy cleared in tun mode、tun adapter po0-clash is up、tun adapter owns an IPv4 default route、saved nodes remain visible after disconnecting、system proxy clear after stop、tun adapter removed、no mihomo.exe left；ACL 越权/真实切网/桌面休眠未验证 |
+| Windows 前端 | `cd apps/windows && npm run typecheck && npm test && npm run build`；发布后 ui job `npm test`、`npm run build`、`npm run test:ui` | typecheck exit 0；**62 tests / 62 pass / 0 fail**；`vite build` 成功（575ms）；**发布后 ui job：npm test 62 pass / 0 fail；npm run build 通过；Playwright `test:ui` 36 passed**；未截图 |
+| macOS | 本机无 Swift/Xcode（`command -v swift swiftc xcodebuild` 为空）；审计 grep `func test` 共 **81**；`bash -n apps/macos/scripts/bundle.sh`、`bash -n scripts/verify-macos-native.sh` 通过；**发布后 release macOS job（macos-26-intel）**：`bundle.sh` 编译并运行 9 个 XCTest suite 共 **81 tests，0 failures**（MacOSWiring 3、NetworkPathModel 16、PrimarySystemDNSController 21、PrivatePermissions 3、SettingsSaveDrainer 2、SystemDNSAutoSwitch 2、SystemDNSPlanner 7、SystemDNSRecordStore 9、TunEngine 18）；core lib 291 passed/0 failed/6 ignored；tests/tsubasa_share_links 1 passed；tests/tsubasa_live_interop 0 passed/1 ignored；Verify macOS package 通过；po0-e2e artifact 已上传但未启动运行 GUI/E2E | **XCTest 已编译并全部通过**；真实安装脚本/DNS/系统代理切换未实机；native-release 的 macos job 不含 `native-macos.yaml` 的 `Test core with the darwin engine`，ignored 测试未跑 |
+| Android | 发布后 release Android job：`./gradlew testDebugUnitTest assembleRelease assembleDebug assembleDebugAndroidTest --no-daemon` | **BUILD SUCCESSFUL in 4m 2s**；Verify APKs 断言每个 APK versionName == 8.9.11-tsu、apksigner verify、内嵌 assets/licenses/{LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,mihomo/tsubasa/LICENSE,mihomo/tsubasa/NOTICE} 与源文件 cmp 一致；android-motion/motion 模拟器测试 **OK (11 tests)**；临时 JDK 17 下本地 JVM 53 项仍通过；真机 TUN/授权/切网未验证 |
+| Engineering | `bash tool/check_repo_hygiene.sh` exit 0；`bash tool/check_repo_hygiene_test.sh` → 6 cases passed；`bash tool/verify_macos_native_test.sh` → 13 cases passed；`bash tool/native_release_version_test.sh` → 19 cases passed；`CARGO_NET_OFFLINE=true python3 -B tool/native_licenses.py --check` exit 0；`actionlint` exit 0；`shellcheck` 6 脚本 exit 0；`bash -n` 6 脚本无错；`node --check` exit 0；`git diff --check` exit 0；发布后 release run 9 job success；checks job `tool/check_repo_hygiene.sh` 与 `tool/native_licenses.py --check` 通过 | 本地全部通过；**release workflow 已云端运行**；未运行 `build.yaml`（04#9 外部下载 SHA-256 校验仍未验证）；真机 macOS codesign 验包与 Windows 普通用户休眠/切网未验证 |
+| 交付卫生 | `git status --short`、`git status --porcelain -uall`、`git diff --check` | 发布后 4 项：`M docs/native-release-notes.md`、`M docs/research/yamabiko-slugger/07-implementation.md`、`M docs/research/yamabiko-slugger/08-results.md`、`M mihomo/upstream`；`-uall` 无未跟踪文件；`git diff --cached` 0 文件；HEAD `dc358f59`（tag `native-v8.9.11-tsu`，已发布）；本轮 07/08 改动未 commit/push/tag；`mihomo/tsubasa/interopserver` 不存在（已删除，`.gitignore:94-95` 忽略）；`mihomo/upstream` 子模块 dirty（21 M + 14 ??） |
 
-未做 GUI 视觉截图验证；未跑完整端到端/真机。上表只有实际执行过的结果，未执行者已标注。前轮的 273/60/23 与第六轮的 284/62/26 为当时记录，第三轮实跑为 291/62/29，Android JVM 53 项、macOS grep 81 项、live 1 passed、FEC 30.197605ms。
+未做 GUI 视觉截图验证；未跑完整端到端/真机。上表只有实际执行过的结果，未执行者已标注。前轮的 273/60/23 与第六轮的 284/62/26 为当时记录，第三轮实跑为 291/62/29，Android JVM 53 项、macOS grep 81 项、live 1 passed、FEC 30.197605ms。**发布后（board #144）**：release macOS job 81 XCTest 全部通过、core lib 291 passed/6 ignored；Android 完整 Gradle/APK 构建成功、模拟器 11 tests OK；Windows 构建/安装/11 项 smoke 通过；ui job 62 tests + Playwright 36 passed；publish 8 资产发布。
 
 ## 8. 剩余风险与待实机验证
 
-- 总体：无完整端到端实机验证；macOS 无 Swift/Xcode 工具链（81 个 XCTest 未编译/未跑）；Android 只有临时 JDK 17+Kotlin 2.4.21 下的 53 项 JVM 测试通过，完整 Gradle/Android SDK/Compose/APK 未编译，无真机/模拟器；Windows 目标缺 `x86_64-w64-mingw32-gcc` 未编译；GitHub Actions 未云端运行；无 GUI 截图；性能无产品级实测（§9）；Go 全量测试/互通构建需 sibling `../tsubasa`（`common/convert` fixture 不需要）。
+**发布后当前状态（board #144）**：release run 51766069179 全部 9 个 job success（version/checks/ui/android/android-motion/windows/windows-smoke/macos/publish）；macOS job 编译并运行 81 XCTest / 0 failures；Android 完整 Gradle/APK 构建成功、模拟器 11 tests OK；Windows 原生构建成功、安装器 ProductVersion 精确校验、windows-smoke 11 项通过；ui job npm test 62 + Playwright 36 passed；release 8 资产已发布并本地 `sha256sum -c` 7 文件 OK。**仍未验证**：macOS 真机 GUI/特权安装/DNS 与系统代理切换；Android 真机 TUN/授权/切网；Windows 普通用户桌面休眠与切网；GUI 截图；产品级性能对比（§9）；`build.yaml` 外部下载 SHA-256 校验（04#9）；`native-macos.yaml` 的 darwin engine ignored 测试（release macOS job 不执行）；po0-e2e artifact 未启动。
+
+**发布后仍存风险**：
+- macOS 真机：TunEngine 源预检到提权 shell `cp` 之间 TOCTOU；root shell 不重跑 codesign 与父目录链；`netstat` 失败时回退启发式；interopserver 通过 reflect/unsafe 访问未导出 `relay.Config.noPQ`；sysproxy/sysdns 的真实 `networksetup` 服务名/错误文案/IO 未实机；`autoSetSystemDns` 仅 tun 且 isRunning 接线；F9/F10 更名/接管语义仅单测；81 XCTest 全过但上述未实机。
+- Android 真机：TUN/授权/开机恢复/Always-on/撤销/快速 stop→start/系统销毁重建未验证；未调用 `setUnderlyingNetworks`；P23 低风险残余（fail/revoke 锁外复核与副作用间新 start 到达可能短暂覆盖/一次多余 disconnect；`engine.vpnOptionsLock` 仍跨 core.start 仅 IO；进程立即被杀来不及异步清理）；界面未直接展示 core `warnings` 文本。
+- Windows：真实切网/休眠/ACL 越权未验证；`shell/netwatch.rs` 依赖 TUN 别名 `po0-clash`；`default_routes()` 失败返回空使 `uplink()` 为 None，会触发一次 `core.network_changed()`；netwatch 路由 API 与 controller_acl 为 cfg(windows)；PowerShell 本地无 pwsh；真实 codesign 未运行；Tauri 目标已编译，但 `x86_64-w64-mingw32-gcc` 交叉检查仍缺。
+- core/工程：`build.yaml` 外部下载 SHA-256 校验未由 release run 执行（04#9 未验证）；`mihomo/upstream` 子模块 dirty（非本轮，需确认归属）；`THIRD_PARTY_NOTICES` 有 TODO，GPL-3.0+PolyForm 组合需单独法务；TelemetrySnapshot 无 RTT/loss/path 字段、无 1 Hz 定时器；core cfg 分支未在目标平台逐个编译；ci 只覆盖 native-release，native-core 不含 live interop。
+- 交付：本机无 Swift/Xcode、JDK 17 仅临时；本机 run 53 JVM 仍在，完整 Gradle 由 CI 跑；Go 全量测试/互通构建需 sibling `../tsubasa`（`common/convert` 不需要）；未做 GUI 截图/端到端/真机；无产品级性能对比。
+
+### 8.1 第三轮终审时详细记录（历史，发布后已由 §14 更新）
+
+以下「未编译/未跑/未云端」等为第三轮时点；发布后 release CI 已编译运行 macOS XCTest、Android 完整 Gradle、Windows 构建/安装/smoke 与 Actions，仍存风险以上文「发布后当前状态」为准。
 - **第三轮终审后的残余风险**：macOS TunEngine 从源预检到提权 shell `cp` 之间仍有 TOCTOU 窗口（安装脚本只依赖预检与自身重验）；root shell 只重验属主/大小/模式/链接数与 SHA-256（三次），不重跑 codesign 与父目录链；R9 `netstat` 解析失败时回退为“第一个 Router 非空的候选接口”启发式（非真实默认路由）；interopserver 通过 reflect/unsafe 访问未导出的 `relay.Config.noPQ`（字段/包变化即失败）；`native-release` 的 `checks` 在干净 runner 上跑 `cargo metadata --locked`（`native_licenses.py`）需要网络索引；sysproxy/sysdns 的真实 `networksetup` 服务名、删除服务文案与 IO 未在 macOS 实机验证，macOS/Windows cfg 分支未在目标平台编译；Windows PowerShell 外层未运行（无 pwsh），macOS 真实 codesign 未运行（fake codesign 覆盖）；F14/S3 的 workflow 未云端运行；Android F1–F4/S7 的 53 项 JVM 通过但 Engine/Po0VpnService/ShareLinkPreview/Override/Subscriptions 未纳入真实编译，S7 helper 仅静态，真机未验证；macOS F9/F10 在“其他稳定 ID 服务有记录且 networksetup 读失败”时保守阻断新目标应用，S2 的 Bridge/AppModel 接线为源码断言测试（非运行时端到端），所有 XCTest 未编译/未跑。
 - **第二轮复审修复后的残余风险（保留）**：macOS TunEngine 从源预检到提权 shell `cp` 之间为 TOCTOU 窗口（安装脚本只依赖预检结果与自身重验）；root shell 只重验属主/大小/模式/链接数与 SHA-256（三次），不重跑 codesign 与父目录链预检；R9 `netstat` 解析失败时回退为“第一个 Router 非空的候选接口”启发式（非真实默认路由）；R7/R8 依赖真实 `networksetup` 输出与错误文案，未在 macOS 实机验证；R18 的 `checks` job 在干净 runner 上跑 `cargo metadata --locked`（`native_licenses.py`）需要网络索引；S3/R21 的 interopserver 通过 reflect/unsafe 访问未导出的 `relay.Config.noPQ`（字段/包变化即 `log.Fatal`）；R21 对 `auto+sni+无 look` 标 `tls=true` 只对应 Go 的 TCP 回退，已在 tsubasa 文档注明；Go 全量测试/互通构建需要 sibling `../tsubasa`（`common/convert` 不需要）。
 - **P16 源码缺陷已由 #62 修复，但 Swift 未编译/未实机，第三轮 F9/F10 继续扩展**：`NetworkPathModel.swift:106-116` 新增 `setup` 参数，`:108-114` 只从 `Setup:/Network/Service/<id>` 的 `UserDefinedName` 读取并 trim；`Platform.swift:165-180` 同时读 State IPv4 与 Setup 并传入；第三轮 `SystemDNSPlanner.swift:5-48` 增加稳定 `serviceID`/`restorePending` 兼容解码，`PrimarySystemDNSController.swift:177-207,215-221` 按稳定 ID 解析当前名、更名/消失/用户接管/恢复 pending，测试补 `PrimarySystemDNSControllerTests.swift:276-413`；无 Swift 工具链，Swift 未编译、XCTest 未跑、macOS 未实机。
@@ -575,7 +590,7 @@
 - **Go 归档命令**：`git archive HEAD mihomo/upstream` 因 submodule gitlink 仅导出空目录；审计用 `git -C mihomo/upstream archive HEAD` 完成干净副本，文档命令已按可行方式记录。
 - **01#17/01#20 旧文**：08-results 已恢复 01#17 含 netstat 回退、01#20 含双管道测试；07 §2 相应行同步更新。
 
-### 13.4 131 条计数对账
+### 13.4 131 条计数对账（第三轮历史；发布后计数见 §14.3）
 
 第三轮未新增/删除 131 条；原归类计数保持 **可直接落地 7｜需要适配后落地 57｜需要实验或实机验证 22｜与当前架构冲突 3｜收益不足暂缓 17｜不适用 23｜已有实现 2**（强 30/中 77/弱 24）。实施状态保持 **本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1**；有代码落地 35 条中验证状态改为 **已验证 7、部分验证 15、未验证 13**（02#2/02#4/02#6 由未验证升部分验证）。明细：
 
@@ -587,3 +602,33 @@
 - 未验证 13：01#1、01#2、01#10、01#17、01#20、01#46、04#1、04#2、04#6、04#7、04#9、04#10、04#11。
 
 **第三轮定稿记录**：2026-12-25 audit2（board #134 复验）。只改 `docs/research/yamabiko-slugger/07-implementation.md`、`08-results.md`、`docs/development/release.md`；未改代码、未 commit/push/tag。实测与未验证项见 §7、§8、§9、§13；本机无 Swift/Xcode、无完整 Android Gradle、无 Windows mingw、Actions 未云端运行、无真机/模拟器/GUI 截图。
+
+## 14. 发布后验证更新（2026-12-25，board #144）
+
+native-v8.9.11-tsu 已正式发布并验证；本节覆盖此前「81 XCTest 未编译/未跑」「Windows 未编译/无 PowerShell」「Android 完整 Gradle/APK 未构建」「Actions 未云端」「本机无 Swift/Xcode」等过时验证缺口。仅更新验证事实，不改变 131 条原归类、优先级与实施状态。
+
+### 14.1 发布事实
+
+- Release `native-v8.9.11-tsu`：isDraft=false、isPrerelease=false、Latest，title `po0-clash 8.9.11-tsu`，publishedAt 2026-12-25T10:41:59Z，https://github.com/mowind/po0-clash/releases/tag/native-v8.9.11-tsu；8 个资产（3 APK、Windows setup exe、macos.zip、install.sh、install.ps1、SHA256SUMS.txt）；本地 `sha256sum -c SHA256SUMS.txt` 7 文件全部 OK，publish 日志 7 资产 : OK。
+- Workflow run `51766069179`（tag push `native-v8.9.11-tsu`，headSha `dc358f59a49f22337e4aa3d5195c8ab7e08612b5`）：全部 9 个 job success（version/checks/ui/android/android-motion/motion/windows/windows-smoke/macos/publish），完成 2026-12-25T10:38:47Z，https://github.com/mowind/po0-clash/actions/runs/51766069179。
+- dc358f59 修复两个 Swift 测试：`PrimarySystemDNSControllerTests` 的 resolver 双 ID 与 USB LAN 恢复断言；`TunEngineTests` 的临时根目录安全断言，使 81 XCTest 在 CI 通过（`docs/native-release-notes.md` 由 coordinator 更新）。
+
+### 14.2 发布验证结果（与 §7 一致）
+
+- macOS：macos-26-intel job 编译并运行 9 suite 共 **81 XCTest，0 failures**（MacOSWiring 3、NetworkPathModel 16、PrimarySystemDNSController 21、PrivatePermissions 3、SettingsSaveDrainer 2、SystemDNSAutoSwitch 2、SystemDNSPlanner 7、SystemDNSRecordStore 9、TunEngine 18）；core lib 291 passed/0 failed/6 ignored；tests/tsubasa_share_links 1 passed；tests/tsubasa_live_interop 0 passed/1 ignored；Verify macOS package 通过；po0-e2e artifact 已上传未启动；native-release macos job 不执行 native-macos.yaml 的 `Test core with the darwin engine`。
+- Android：`./gradlew testDebugUnitTest assembleRelease assembleDebug assembleDebugAndroidTest --no-daemon` BUILD SUCCESSFUL in 4m 2s；每个 APK versionName == 8.9.11-tsu、apksigner verify、内嵌 5 个法务 license 与源文件 cmp 一致；android-motion/motion 模拟器 `OK (11 tests)`。
+- Windows：原生 Windows 构建成功；安装器 ProductVersion 精确比较 8.9.11-tsu 通过；windows-smoke 安装并运行打包应用 11 项通过（saved nodes visible before connecting、system proxy set while running、direct mode applied without a test proxy、traffic overview includes bounded history/connection counts、system proxy cleared in tun mode、tun adapter po0-clash is up、tun adapter owns an IPv4 default route、saved nodes remain visible after disconnecting、system proxy clear after stop、tun adapter removed、no mihomo.exe left）。
+- UI：npm test 62 pass/0 fail；npm run build；Playwright `npm run test:ui` 36 passed。checks job：`tool/check_repo_hygiene.sh` 与 `tool/native_licenses.py --check` 通过。
+- 本机补充仍有效：Go fixture 29 项、live interop 1 项、Windows 纯函数单测 14 项、临时 JDK 17 下 Android JVM 53 项。
+
+### 14.3 验证状态升级（12 条）
+
+未验证→部分验证：01#1、01#2、01#10、01#17、01#20、01#46（CI XCTest 通过；真实安装/DNS/路径/SCDynamicStore 未实机）、04#1、04#2、04#6、04#7、04#10、04#11（release workflow 实跑；见 §2 各行）。04#9 仍未验证（`build.yaml:276` 的 rustup-init SHA-256 校验未被 release run 执行）。02#2/02#4/02#6 仍部分验证，但由「仅临时 JDK 53」更新为「完整 Gradle/APK 构建通过、真机未验证」。已验证 7 条不变；部分验证 27 条；未验证 1 条（04#9）。
+
+计数：有代码落地 35 条中 **已验证 7、部分验证 27、未验证 1**；实施状态不变（本次完成 24、部分完成 11、未实施 53、暂缓及不适用 42、已有实现 1）。131 条原归类计数与强/中/弱优先级不变。
+
+### 14.4 仍需保留为未验证
+
+- macOS 真机 GUI、特权安装、DNS 与系统代理切换；Android 真机 TUN/授权/切网；Windows 普通用户桌面休眠与切网；GUI 截图；产品级性能对比。
+- release macOS job 不含 `native-macos.yaml` 的 darwin engine 测试；po0-e2e artifact 未运行；`build.yaml` 外部下载 SHA-256 校验未跑（04#9）。
+- 2026-12-25 audit 发布后验证更新只改 07/08，未改代码、未 commit。
