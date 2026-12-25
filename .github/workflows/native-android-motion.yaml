@@ -82,6 +82,8 @@ jobs:
             if [ -s release-home.xml ] && grep -q 'aerr_close' release-home.xml; then
               adb shell input keyevent 4 || true
               adb shell am start -W -n io.github.yuuukicreation.po0clash/.MainActivity || true
+            elif [ -s release-home.xml ] && grep -q 'Open download page' release-home.xml; then
+              adb shell input keyevent 4 || true
             fi
           done
           grep -q 'Dashboard' release-home.xml
