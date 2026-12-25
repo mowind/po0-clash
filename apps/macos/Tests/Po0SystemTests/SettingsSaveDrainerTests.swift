@@ -8,12 +8,12 @@ final class SettingsSaveDrainerTests: XCTestCase {
         var saved: [Int] = []
         var afterDrainCount = 0
         await SettingsSaveDrainer.drain(
-            takePending: {
+            takePending: { () -> Int? in
                 guard let next = pending else { return nil }
                 pending = nil
                 return next
             },
-            save: { next in
+            save: { (next: Int) in
                 saved.append(next)
             },
             afterDrain: {
@@ -34,12 +34,12 @@ final class SettingsSaveDrainerTests: XCTestCase {
         var pending: Int? = 1
         var saved: [Int] = []
         await SettingsSaveDrainer.drain(
-            takePending: {
+            takePending: { () -> Int? in
                 guard let next = pending else { return nil }
                 pending = nil
                 return next
             },
-            save: { next in
+            save: { (next: Int) in
                 saved.append(next)
                 if next == 1 {
                     pending = 2
