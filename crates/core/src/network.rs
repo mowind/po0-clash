@@ -55,10 +55,10 @@ fn usable(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
-            !v4.is_loopback()
-                && !v4.is_unspecified()
-                && !v4.is_link_local()
-                && !(a == 198 && (b & 0xfe) == 18)
+            !(v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || (a == 198 && (b & 0xfe) == 18))
         }
         IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local(),
     }
